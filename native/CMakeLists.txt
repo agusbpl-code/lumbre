@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.21)
+project(lector_native LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Qt Multimedia is imported by Main.qml, so only its QML module is needed at
+# run time; the controller never links it.
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test Multimedia)
+
+# The default server command is the Lector project beside native/.
+get_filename_component(LECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
+# Everything but main.cpp, shared by the app and the tests.
+file(GLOB lector_native_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
+list(REMOVE_ITEM lector_native_sources ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
+add_library(lector_native_core STATIC ${lector_native_sources})
+target_include_directories(lector_native_core PUBLIC src)
+target_link_libraries(lector_native_core PUBLIC
+  Qt6::Core Qt6::DBus Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Multimedia)
+target_compile_definitions(lector_native_core PUBLIC LECTOR_ROOT="${LECTOR_ROOT}")
+target_compile_options(lector_native_core PUBLIC -Wall -Wextra)
+
+add_executable(lector_native src/main.cpp src/resources.qrc)
+target_link_libraries(lector_native PRIVATE lector_native_core)
+
+# The tests load the real Main.qml, so they carry the resources too.
+enable_testing()
+add_executable(lector_native_tests tests/native_tests.cpp src/resources.qrc)
+target_link_libraries(lector_native_tests PRIVATE lector_native_core Qt6::Test)
+add_test(NAME lector_native_tests COMMAND lector_native_tests)
+set_tests_properties(lector_native_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)

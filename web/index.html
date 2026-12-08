@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="es-AR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lector</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span aria-hidden="true">◒</span> Lector</div>
+  <div class="top-actions">
+    <select id="library" aria-label="Biblioteca"></select>
+    <label class="button secondary import">Importar archivo <input id="file" type="file" accept=".pdf,.epub"></label>
+    <button id="settings" class="secondary">Ajustes</button>
+  </div>
+</header>
+<main class="layout">
+  <section class="document" aria-label="Documento">
+    <header class="docbar">
+      <div><small id="format"></small><h1 id="title">Abriendo biblioteca…</h1></div>
+      <div class="navigation">
+        <button id="view" title="Alternar entre la página y el texto extraído" hidden>Ver texto</button>
+        <button id="previous" aria-label="Página o sección anterior" title="Anterior">←</button>
+        <span id="page"></span>
+        <button id="next" aria-label="Página o sección siguiente" title="Siguiente">→</button>
+      </div>
+    </header>
+    <div id="document" class="paper"></div>
+  </section>
+  <aside class="panel">
+    <section class="player">
+      <div class="playhead"><h2>Narración</h2><span class="state" id="status" role="status"></span></div>
+      <p id="fragment" class="fragment"></p>
+      <progress id="progress" aria-label="Progreso de lectura" max="1" value="0"></progress>
+      <div class="controls">
+        <button class="primary" id="play">Reproducir</button>
+        <button id="question">Preguntar <kbd>Q</kbd></button>
+      </div>
+    </section>
+    <section class="conversation" aria-label="Conversación">
+      <div class="playhead"><h2>Conversación</h2><span id="provider-label" class="mode"></span></div>
+      <div id="conversation" aria-live="polite"><p class="empty">Interrumpí la lectura para preguntar sobre el pasaje.</p></div>
+      <form id="form" hidden>
+        <label for="input">Tu pregunta</label>
+        <textarea id="input" maxlength="600" rows="2" placeholder="¿Podés explicarlo con un ejemplo?"></textarea>
+        <div class="controls">
+          <button type="button" id="mic">Usar micrófono</button>
+          <button class="primary" id="send">Enviar</button>
+        </div>
+        <button class="link" id="resume" type="button">Retomar lectura</button>
+      </form>
+    </section>
+    <p id="error" role="alert" hidden></p>
+  </aside>
+</main>
+<dialog id="preferences">
+  <div class="playhead"><h2>Ajustes</h2><button id="close" aria-label="Cerrar">✕</button></div>
+  <label for="provider">Proveedor de respuestas</label>
+  <select id="provider">
+    <option value="mock">Modo de prueba (local)</option>
+    <option value="chatgpt">Plan de ChatGPT</option>
+    <option value="api">API de OpenAI</option>
+  </select>
+  <p id="account"></p>
+  <a class="button" id="login" href="#preferences">Continuar con ChatGPT</a>
+  <button id="logout" hidden>Desvincular cuenta</button>
+  <p id="voice"></p>
+  <p>Atajos dentro del lector. <kbd>Espacio</kbd> reproduce o pausa. <kbd>Q</kbd> abre una pregunta.</p>
+</dialog>
+</body>
+</html>

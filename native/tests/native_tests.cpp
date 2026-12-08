@@ -1,0 +1,1626 @@
+#include <QAccessible>
+#include <QColor>
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QFont>
+#include <QHostAddress>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
+#include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QSettings>
+#include <QTimer>
+#include <QtTest>
+
+#include <functional>
+#include <algorithm>
+#include <memory>
+
+#include "controller.h"
+#include "filepicker.h"
+#include "theme.h"
+#include "voicecommand.h"
+#include "voiceinput.h"
+
+namespace {
+
+QStringList qmlWarnings;
+
+void messageHandler(QtMsgType type, const QMessageLogContext &, const QString &message) {
+    if (type == QtWarningMsg || type == QtCriticalMsg)
+        qmlWarnings << message;
+    fprintf(stderr, "%s\n", qPrintable(message));
+}
+
+bool write(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// A stand-in for app.py that only prints its readiness line. A script that
+// prints nothing lets the readiness timeout be tested.
+QString startScript(const QString &directory, const QString &line, bool exitAfter = false) {
+    const QString path = directory + "/service";
+    QByteArray script = "#!/bin/sh\n";
+    if (!line.isEmpty())
+        script += "printf '%s\\n' '" + line.toUtf8() + "'\n";
+    script += exitAfter ? "exit 0\n" : "exec sleep 30\n";
+    if (!write(path, script))
+        return {};
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return path;
+}
+
+QJsonObject demoBook() {
+    return QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("demo")},
+        {QStringLiteral("title"), QStringLiteral("Muestra sintética")},
+        {QStringLiteral("kind"), QStringLiteral("demo")},
+        {QStringLiteral("pages"), 2},
+        {QStringLiteral("position"), 0},
+        {QStringLiteral("parts"),
+         QJsonArray{
+             QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Primera frase de prueba.")}},
+             QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Segunda frase de prueba.")}},
+             QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Tercera frase de prueba.")}},
+         }},
+    };
+}
+
+// A one-fragment catalog book used by the voice-command tests.
+QJsonObject syntheticBook(const QString &id, const QString &title,
+                          const QString &kind = QStringLiteral("pdf")) {
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("pages"), 1},
+        {QStringLiteral("position"), 0},
+        {QStringLiteral("parts"),
+         QJsonArray{QJsonObject{{QStringLiteral("page"), 1},
+                                {QStringLiteral("text"), title + QStringLiteral(" texto.")}}}},
+    };
+}
+
+// The smallest HTTP service that answers like app.py does: the sample book,
+// and /speak with a RIFF stand-in that carries the text it was asked to say.
+class FakeService {
+public:
+    FakeService() {
+        catalog.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("demo")},
+                                   {QStringLiteral("title"), QStringLiteral("Muestra sintética")},
+                                   {QStringLiteral("kind"), QStringLiteral("demo")}});
+        QObject::connect(&m_server, &QTcpServer::newConnection, &m_server, [this] { accept(); });
+    }
+
+    bool listen() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    QString url() const { return QStringLiteral("http://127.0.0.1:%1").arg(m_server.serverPort()); }
+
+    void addBook(const QJsonObject &book) {
+        const QString id = book.value(QStringLiteral("id")).toString();
+        catalog.append(QJsonObject{{QStringLiteral("id"), id},
+                                   {QStringLiteral("title"), book.value(QStringLiteral("title"))},
+                                   {QStringLiteral("kind"), book.value(QStringLiteral("kind"))}});
+        extraBooks.insert(id, QJsonDocument(book).toJson(QJsonDocument::Compact));
+    }
+
+    QByteArray book = QJsonDocument(demoBook()).toJson(QJsonDocument::Compact);
+    QJsonArray catalog;
+    QMap<QString, QByteArray> extraBooks;
+    int delayMs = 0;
+    int speechRequests = 0;
+    int narrationDelayMs = 0;
+    QList<int> prefetched;
+    QList<int> storedNarration;
+    QList<int> locatedPositions;
+    bool rejectSpeech = false;
+    bool rejectQuestion = false;
+    int progressPosition = -1;
+    int questionRequests = 0;
+    int booksRequests = 0;
+    int booksDelayMs = 0;
+    QByteArray lastOrigin;
+    QString lastQuestion;
+    QString lastQuestionModel;
+
+    bool wakeAvailable = true;
+    QByteArray wakeAnswer = R"({"wake":false})";
+    int wakeRequests = 0;
+    int wakeStops = 0;
+    int wakeDelayMs = 0;
+    QByteArray lastWakeBody;
+    int configRequests = 0;
+    int pcmTranscriptions = 0;
+    int pcmDelayMs = 0;
+    QString pcmText = QStringLiteral("¿Qué es esto?");
+
+    bool includeOtherBook = false;
+    QByteArray otherBook = QJsonDocument(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("other")},
+        {QStringLiteral("title"), QStringLiteral("Otro libro")},
+        {QStringLiteral("kind"), QStringLiteral("demo")},
+        {QStringLiteral("pages"), 1},
+        {QStringLiteral("position"), 0},
+        {QStringLiteral("parts"), QJsonArray{
+             QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Otro texto.")}}}},
+    }).toJson(QJsonDocument::Compact);
+
+private:
+    static QByteArray header(const QByteArray &head, const QByteArray &name) {
+        for (const QByteArray &line : head.split('\n')) {
+            const QByteArray trimmed = line.trimmed();
+            if (trimmed.toLower().startsWith(name.toLower() + ':'))
+                return trimmed.mid(name.size() + 1).trimmed();
+        }
+        return {};
+    }
+
+    static int contentLength(const QByteArray &head) { return header(head, "content-length").toInt(); }
+
+    void accept() {
+        while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+            auto buffer = std::make_shared<QByteArray>();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                *buffer += socket->readAll();
+                const int headEnd = buffer->indexOf("\r\n\r\n");
+                if (headEnd < 0)
+                    return;
+                const QByteArray head = buffer->left(headEnd);
+                const int length = contentLength(head);
+                if (buffer->size() < headEnd + 4 + length)
+                    return;
+                respond(socket, head, buffer->mid(headEnd + 4, length));
+                buffer->clear();
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    }
+
+    void respond(QTcpSocket *socket, const QByteArray &head, const QByteArray &body) {
+        const QByteArray path = head.split('\n').value(0).split(' ').value(1);
+        QByteArray payload;
+        QByteArray type = "application/json";
+        QByteArray status = "200 OK";
+        if (path == "/books") {
+            ++booksRequests;
+            payload = QJsonDocument(catalog).toJson(QJsonDocument::Compact);
+        } else if (path.startsWith("/books/") && !path.contains("/page/")) {
+            const QString id = QString::fromUtf8(path.mid(int(qstrlen("/books/"))));
+            if (id == QStringLiteral("demo")) {
+                payload = book;
+            } else if (id == QStringLiteral("other") && includeOtherBook) {
+                payload = otherBook;
+            } else if (extraBooks.contains(id)) {
+                payload = extraBooks.value(id);
+            } else {
+                payload = R"({"error":"Libro desconocido."})";
+                status = "404 Not Found";
+            }
+        } else if (path.contains("/locate")) {
+            const QByteArray query = path.split('?').value(1);
+            const int position = query.split('=').value(1).toInt();
+            locatedPositions.append(position);
+            payload = R"({"locatable":true,"x":10,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})";
+        } else if (path.contains("/page/")) {
+            // The synthetic fixtures have no rendered PDF page; return a valid
+            // tiny image so QML's PDF view does not emit decoder warnings.
+            QImage image(1, 1, QImage::Format_ARGB32);
+            image.fill(Qt::white);
+            QBuffer buffer(&payload);
+            buffer.open(QIODevice::WriteOnly);
+            image.save(&buffer, "PNG");
+            type = "image/png";
+        } else if (path == "/narration") {
+            const auto request = QJsonDocument::fromJson(body).object();
+            auto &positions = request.value("mode").toString() == QStringLiteral("save")
+                ? storedNarration : prefetched;
+            positions.append(request.value("position").toInt());
+            payload = R"({"ok":true})";
+        } else if (path == "/speak") {
+            ++speechRequests;
+            lastOrigin = header(head, "origin");
+            payload = QByteArray("RIFF")
+                + QJsonDocument::fromJson(body).object().value(QStringLiteral("text")).toString().toUtf8();
+            type = "audio/wav";
+        } else if (path == "/progress") {
+            progressPosition = QJsonDocument::fromJson(body).object()
+                                   .value(QStringLiteral("position")).toInt(-1);
+            payload = R"({"ok":true})";
+        } else if (path == "/models/api") {
+            payload = R"(["gpt-4.1-mini","gpt-5-nano"])";
+        } else if (path == "/models/chatgpt") {
+            payload = R"(["gpt-6-luna"])";
+        } else if (path == "/ask") {
+            ++questionRequests;
+            const auto question = QJsonDocument::fromJson(body).object();
+            lastQuestion = question.value(QStringLiteral("question")).toString();
+            lastQuestionModel = question.value(QStringLiteral("model")).toString();
+            payload = R"({"answer":"Respuesta sintética."})";
+        } else if (path == "/config") {
+            ++configRequests;
+            payload = QByteArray("{\"wake\":") + (wakeAvailable ? "true" : "false")
+                + ",\"chatgpt\":{\"available\":true,\"connected\":false}}";
+        } else if (path == "/auth/start") {
+            payload = R"({"url":"https://example.invalid/login"})";
+        } else if (path == "/auth/logout") {
+            payload = R"({"revoked":false})";
+        } else if (path == "/transcribe") {
+            payload = R"({"text":"texto sintético"})";
+        } else if (path == "/transcribe/pcm") {
+            ++pcmTranscriptions;
+            payload = QJsonDocument(QJsonObject{
+                {QStringLiteral("text"), pcmText}
+            }).toJson(QJsonDocument::Compact);
+        } else if (path == "/wake") {
+            ++wakeRequests;
+            lastWakeBody = body;
+            payload = wakeAnswer;
+        } else if (path == "/wake/stop") {
+            ++wakeStops;
+            payload = R"({"ok":true})";
+        } else {
+            payload = "{\"error\":\"Ruta desconocida.\"}";
+        }
+        if ((path == "/speak" && rejectSpeech) || (path == "/ask" && rejectQuestion))
+            status = "503 Service Unavailable";
+        const auto send = [socket, payload, type, status] {
+            if (socket->state() != QAbstractSocket::ConnectedState)
+                return;
+            socket->write("HTTP/1.1 " + status + "\r\nContent-Type: " + type
+                          + "\r\nContent-Length: " + QByteArray::number(payload.size())
+                          + "\r\nConnection: close\r\n\r\n" + payload);
+            socket->disconnectFromHost();
+        };
+        if (path == "/speak" && delayMs > 0)
+            QTimer::singleShot(delayMs, socket, send);
+        else if (path == "/narration" && narrationDelayMs > 0)
+            QTimer::singleShot(narrationDelayMs, socket, send);
+        else if (path == "/books" && booksDelayMs > 0)
+            QTimer::singleShot(booksDelayMs, socket, send);
+        else if (path == "/wake" && wakeDelayMs > 0)
+            QTimer::singleShot(wakeDelayMs, socket, send);
+        else if (path == "/transcribe/pcm" && pcmDelayMs > 0)
+            QTimer::singleShot(pcmDelayMs, socket, send);
+        else
+            send();
+    }
+
+    QTcpServer m_server;
+};
+
+// The window's item with this objectName; a layout's or Loader's children are
+// not QObject children of the window.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (QQuickItem *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (QQuickItem *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// Sets a variable for one test and puts the old value back, so the real
+// library path can never leak into another test.
+class EnvironmentVariable {
+public:
+    explicit EnvironmentVariable(const char *name) : m_name(name), m_had(qEnvironmentVariableIsSet(name)) {
+        if (m_had)
+            m_value = qgetenv(name);
+    }
+    ~EnvironmentVariable() {
+        if (m_had)
+            qputenv(m_name, m_value);
+        else
+            qunsetenv(m_name);
+    }
+    void set(const QByteArray &value) { qputenv(m_name, value); }
+
+private:
+    QByteArray m_name;
+    bool m_had = false;
+    QByteArray m_value;
+};
+
+QByteArray audioFile(const QUrl &source) {
+    QFile file(source.toLocalFile());
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+class FixedFilePicker : public FilePicker {
+public:
+    explicit FixedFilePicker(QString path) : m_path(std::move(path)) {}
+    void pickFile(std::function<void(const QString &)> onResult) override { onResult(m_path); }
+private:
+    QString m_path;
+};
+
+// Feeds the controller synthetic 16 kHz PCM without touching a device.
+class FakeVoiceInput : public VoiceInput {
+public:
+    bool available() const override { return availableValue; }
+    bool start() override {
+        ++starts;
+        if (!availableValue)
+            return false;
+        m_running = true;
+        return true;
+    }
+    void stop() override {
+        if (m_running)
+            ++stops;
+        m_running = false;
+    }
+    bool running() const override { return m_running; }
+    void feed(const QByteArray &pcm) {
+        if (m_running)
+            emit audioChunk(pcm);
+    }
+    void fail(const QString &message) {
+        emit inputError(message);
+    }
+
+    bool availableValue = true;
+    int starts = 0;
+    int stops = 0;
+
+private:
+    bool m_running = false;
+};
+
+QByteArray pcmChunk(int amplitude = 0, int bytes = 6400) {
+    QByteArray chunk(bytes, '\0');
+    for (int i = 0; i + 1 < bytes; i += 2) {
+        chunk[i] = char(amplitude & 0xff);
+        chunk[i + 1] = char((amplitude >> 8) & 0xff);
+    }
+    return chunk;
+}
+
+} // namespace
+
+class NativeTests : public QObject {
+    Q_OBJECT
+    QTemporaryDir settingsDirectory;
+
+private slots:
+    void init() {
+        QSettings(QSettings::IniFormat, QSettings::UserScope, "Lumbre", "lector-native").clear();
+    }
+
+    void initTestCase() {
+        QVERIFY(settingsDirectory.isValid());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
+        QQuickStyle::setStyle("Material");
+        qInstallMessageHandler(messageHandler);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                         "accent = \"#112233\"\n"
+                                                         "bg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QVERIFY(theme.light());
+    }
+
+    void loadsTheSampleWhenTheServiceIsReady() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QCOMPARE(controller.title(), QStringLiteral("Muestra sintética"));
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(controller.text(), QStringLiteral("Primera frase de prueba."));
+        QCOMPARE(controller.page(), 1);
+        QCOMPARE(controller.pages(), 2);
+    }
+
+    void rejectsAnAddressThatIsNotLoopback() {
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), QStringLiteral("http://example.com:8765")), {},
+                                    dir.path());
+        controller.setReadinessTimeout(2000);
+
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.error().isEmpty(), 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("error"));
+        QVERIFY(!controller.ready());
+        QVERIFY(controller.error().contains(QStringLiteral("dirección inválida")));
+        // The owned process does not outlive the failure.
+        QProcess *process = controller.findChild<QProcess *>();
+        QVERIFY(process);
+        QTRY_COMPARE(process->state(), QProcess::NotRunning);
+    }
+
+    void reportsAReadinessTimeout() {
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), QString()), {}, dir.path());
+        controller.setReadinessTimeout(300);
+
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.error().contains(QStringLiteral("arranque")), 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("error"));
+    }
+
+    void narratesTheCurrentFragment() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.toggle();
+        QCOMPARE(controller.mode(), QStringLiteral("reading"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QVERIFY(controller.hasAudio());
+        const QByteArray wav = audioFile(controller.audioSource());
+        QVERIFY(wav.startsWith("RIFF"));
+        QVERIFY(wav.contains("Primera frase de prueba."));
+        QCOMPARE(service.speechRequests, 1);
+        // The server only accepts a POST whose Origin is its own address.
+        QCOMPARE(service.lastOrigin, service.url().toUtf8());
+    }
+
+    void highlightsTheCurrentFragmentWhenFollowing() {
+        FakeService service;
+        QVERIFY(service.listen());
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 1, 3000);
+        QCOMPARE(controller.followReader(), false);
+        // Abrir un libro PDF ya pide el resaltado del fragmento actual.
+        QTRY_VERIFY_WITH_TIMEOUT(service.locatedPositions.contains(0), 3000);
+        controller.toggleFollowReader();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.followReader(), 3000);
+        // Cambiar de fragmento pide el resaltado del nuevo pasaje.
+        controller.seek(1);
+        QTRY_VERIFY_WITH_TIMEOUT(service.locatedPositions.contains(1), 3000);
+        QCOMPARE(controller.followReader(), true);
+        controller.toggleFollowReader();
+        QCOMPARE(controller.followReader(), false);
+    }
+
+    void savesProgressAndNarratesWrittenQuestions() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 1, 3000);
+
+        controller.seek(1);
+        QTRY_COMPARE_WITH_TIMEOUT(service.progressPosition, 1, 3000);
+        controller.ask(QStringLiteral("¿Qué explica este fragmento?"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.questionRequests, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.answer(), QStringLiteral("Respuesta sintética."), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.audioSource().toString().size() > 0, 3000);
+        QVERIFY(audioFile(controller.audioSource()).contains("Respuesta sintética."));
+        QCOMPARE(service.lastOrigin, service.url().toUtf8());
+    }
+
+    // The microphone path hands /transcribe's answer to handleTranscript;
+    // these rows feed that same entry point with synthetic transcripts.
+    void voiceCommandGrammarIsExplicit() {
+        QVERIFY(!VoiceCommand::parseOpenCommand(QStringLiteral("¿Abrí el PDF de física?")).isCommand);
+        QVERIFY(!VoiceCommand::parseOpenCommand(QStringLiteral("Hoy abrí el PDF de física.")).isCommand);
+        QVERIFY(!VoiceCommand::parseOpenCommand(QStringLiteral("Me gustaría abrir el PDF.")).isCommand);
+        QVERIFY(!VoiceCommand::parseOpenCommand(QStringLiteral("")).isCommand);
+
+        const VoiceCommand::OpenRequest request =
+            VoiceCommand::parseOpenCommand(QStringLiteral("¡Abrime el PDF de Física.pdf!"));
+        QVERIFY(request.isCommand);
+        QCOMPARE(request.query, QStringLiteral("fisica"));
+        QCOMPARE(request.extension, QStringLiteral("pdf"));
+
+        const QVariantList library{
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("1")},
+                        {QStringLiteral("title"), QStringLiteral("Física I")},
+                        {QStringLiteral("kind"), QStringLiteral("pdf")}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("2")},
+                        {QStringLiteral("title"), QStringLiteral("Física II")},
+                        {QStringLiteral("kind"), QStringLiteral("pdf")}},
+        };
+        const VoiceCommand::OpenRequest ambiguous =
+            VoiceCommand::parseOpenCommand(QStringLiteral("abrí el pdf de física"));
+        const VoiceCommand::Resolution shared = VoiceCommand::resolveOpen(ambiguous, library);
+        QCOMPARE(shared.status, VoiceCommand::Resolution::Ambiguous);
+        QCOMPARE(shared.candidates.size(), 2);
+
+        const VoiceCommand::Resolution exact = VoiceCommand::resolveOpen(
+            VoiceCommand::parseOpenCommand(QStringLiteral("abrí física ii")), library);
+        QCOMPARE(exact.status, VoiceCommand::Resolution::Match);
+        QCOMPARE(exact.id, QStringLiteral("2"));
+    }
+
+    void voiceOpensWithSpanishVariants_data() {
+        QTest::addColumn<QString>("transcript");
+        QTest::newRow("voseo-extension") << QStringLiteral("Abrí el PDF Física del Sonido.pdf");
+        QTest::newRow("voseo-pronoun") << QStringLiteral("abrime la física del sonido");
+        QTest::newRow("accents-punctuation") << QStringLiteral("¡ABRÍ «FÍSICA DEL SONIDO» EPUB!");
+        QTest::newRow("politeness") << QStringLiteral("che, abrí el libro de física del sonido");
+        QTest::newRow("post-verb-politeness") << QStringLiteral("Abrí, por favor, el PDF Física del Sonido");
+        QTest::newRow("infinitive") << QStringLiteral("Abrir física del sonido");
+        QTest::newRow("explicit-request") << QStringLiteral("quiero abrir el documento física del sonido");
+    }
+
+    void voiceOpensWithSpanishVariants() {
+        QFETCH(QString, transcript);
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("fisica"), QStringLiteral("Física del Sonido")));
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+
+        controller.handleTranscript(transcript);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("fisica"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.title(), QStringLiteral("Física del Sonido"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.text(), QStringLiteral("Física del Sonido texto."), 3000);
+        QVERIFY(controller.commandFeedback().contains(QStringLiteral("Abriendo")));
+        QVERIFY(controller.commandFeedback().contains(QStringLiteral("Física del Sonido")));
+        QCOMPARE(service.questionRequests, 0);
+        QVERIFY(controller.transcript().isEmpty());
+    }
+
+    void voiceMatchesTitlesWithOrWithoutExtension() {
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("algebra"), QStringLiteral("Manual de Álgebra.pdf")));
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+
+        // The catalog title carries the extension; the command does not.
+        controller.handleTranscript(QStringLiteral("Abrí el PDF manual de álgebra"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("algebra"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.title(), QStringLiteral("Manual de Álgebra.pdf"), 3000);
+
+        controller.openBook(QStringLiteral("demo"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("demo"), 3000);
+        // Both sides carry it; neither part reaches the title query.
+        controller.handleTranscript(QStringLiteral("abrí manual de algebra.pdf"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("algebra"), 3000);
+    }
+
+    void voiceReportsAmbiguityAndMissingBooks() {
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("f1"), QStringLiteral("Física I")));
+        service.addBook(syntheticBook(QStringLiteral("f2"), QStringLiteral("Física II")));
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 3, 3000);
+
+        controller.handleTranscript(QStringLiteral("Abrí el PDF de física"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.commandFeedback().contains(QStringLiteral("varios")), 3000);
+        QVERIFY(controller.commandFeedback().contains(QStringLiteral("Física I")));
+        QVERIFY(controller.commandFeedback().contains(QStringLiteral("Física II")));
+        QCOMPARE(controller.bookId(), QStringLiteral("demo"));
+        QCOMPARE(controller.title(), QStringLiteral("Muestra sintética"));
+        QCOMPARE(service.questionRequests, 0);
+
+        // An exact title wins over the shared prefix.
+        controller.handleTranscript(QStringLiteral("abrí el pdf física ii"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("f2"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.title(), QStringLiteral("Física II"), 3000);
+        QVERIFY(controller.commandFeedback().contains(QStringLiteral("Abriendo")));
+
+        controller.handleTranscript(QStringLiteral("abrí el pdf de química"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.commandFeedback().contains(QStringLiteral("No encontré")), 3000);
+        QCOMPARE(controller.bookId(), QStringLiteral("f2"));
+        QCOMPARE(service.questionRequests, 0);
+    }
+
+    void voiceLeavesQuestionsAndDictationAlone() {
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("fisica"), QStringLiteral("Física")));
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+
+        const QStringList ordinary{
+            QStringLiteral("¿Podés abrir el PDF de física?"),
+            QStringLiteral("¿Qué dice la página?"),
+            QStringLiteral("Hoy abrí el PDF de física y leí dos capítulos."),
+            QStringLiteral("Me gustaría entender la física del sonido."),
+        };
+        for (const QString &text : ordinary) {
+            controller.handleTranscript(text);
+            QCOMPARE(controller.transcript(), text);
+            QVERIFY(controller.commandFeedback().isEmpty());
+            QCOMPARE(controller.bookId(), QStringLiteral("demo"));
+        }
+        QCOMPARE(service.questionRequests, 0);
+
+        // The existing written-question path is untouched by the command.
+        controller.ask(controller.transcript());
+        QTRY_COMPARE_WITH_TIMEOUT(service.questionRequests, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.answer(), QStringLiteral("Respuesta sintética."), 3000);
+    }
+
+    void refreshesTheCatalogPeriodicallyWithoutDuplicatingRequests() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 1, 3000);
+
+        controller.setLibraryRefreshInterval(80);
+        service.addBook(syntheticBook(QStringLiteral("nuevo"), QStringLiteral("Nuevo Libro")));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+        // The periodic read preserves the open book and its controls.
+        QCOMPARE(controller.bookId(), QStringLiteral("demo"));
+        QCOMPARE(controller.title(), QStringLiteral("Muestra sintética"));
+        QCOMPARE(controller.position(), 0);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+
+        // One request at a time: overlapping refreshes share the in-flight GET.
+        controller.setLibraryRefreshInterval(60000);
+        QTest::qWait(500);
+        service.booksDelayMs = 300;
+        const int before = service.booksRequests;
+        for (int i = 0; i < 5; ++i)
+            controller.refreshLibrary();
+        QTest::qWait(50);
+        QCOMPARE(service.booksRequests, before + 1);
+        QTest::qWait(400);
+        QCOMPARE(service.booksRequests, before + 1);
+        QCOMPARE(controller.library().size(), 2);
+        QCOMPARE(controller.bookId(), QStringLiteral("demo"));
+    }
+
+    void windowShowsVoiceCommandFeedbackWithoutOverwritingTheQuestion() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("calculo"), QStringLiteral("Cálculo I")));
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        Theme theme(dir.path());
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+        auto *question = item(window->contentItem(), QStringLiteral("question"));
+        auto *feedback = item(window->contentItem(), QStringLiteral("commandFeedback"));
+        auto *library = item(window->contentItem(), QStringLiteral("library"));
+        QVERIFY(question && feedback && library);
+        QVERIFY(!feedback->isVisible());
+        QVERIFY(question->setProperty("text", QStringLiteral("¿Qué dice el capítulo?")));
+
+        controller.handleTranscript(QStringLiteral("Abrí el PDF Cálculo I.pdf"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("calculo"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(feedback->isVisible(), 3000);
+        QVERIFY(feedback->property("text").toString().contains(QStringLiteral("Abriendo")));
+        // Neither the question nor the selection is overwritten by a command.
+        QCOMPARE(question->property("text").toString(), QStringLiteral("¿Qué dice el capítulo?"));
+        QTRY_COMPARE_WITH_TIMEOUT(library->property("currentText").toString(),
+                                  QStringLiteral("Cálculo I"), 3000);
+
+        // Ordinary dictation keeps the existing behavior.
+        controller.handleTranscript(QStringLiteral("Hoy abrí el PDF y leí dos capítulos."));
+        QTRY_COMPARE_WITH_TIMEOUT(question->property("text").toString(),
+                                  QStringLiteral("Hoy abrí el PDF y leí dos capítulos."), 3000);
+        QTRY_VERIFY(!feedback->isVisible());
+        QCOMPARE(controller.bookId(), QStringLiteral("calculo"));
+
+        // A catalog refresh keeps the open book selected.
+        service.addBook(syntheticBook(QStringLiteral("otro"), QStringLiteral("Otro Libro")));
+        controller.refreshLibrary();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(library->property("currentText").toString(),
+                                  QStringLiteral("Cálculo I"), 3000);
+        QCOMPARE(controller.bookId(), QStringLiteral("calculo"));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+    }
+
+    void providerSelectionAndUntrustedAuthUrlAreSafe() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 3000);
+        controller.setProvider(QStringLiteral("api"));
+        QCOMPARE(controller.provider(), QStringLiteral("api"));
+        controller.setProvider(QStringLiteral("invalid"));
+        QCOMPARE(controller.provider(), QStringLiteral("api"));
+        controller.connectChatGPT();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.error().isEmpty(), 3000);
+        QVERIFY(controller.error().contains(QStringLiteral("inválida")));
+        controller.stop();
+    }
+
+    void restoresTheSelectedModelAndUsesItForQuestions() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        const auto command = startScript(dir.path(), service.url());
+        {
+            Controller controller;
+            controller.setServerCommand(command, {}, dir.path());
+            controller.start();
+            QTRY_VERIFY(controller.ready());
+            controller.setProvider("api");
+            QTRY_VERIFY(controller.models().contains("gpt-5-nano"));
+            controller.setSelectedModel("gpt-5-nano");
+            controller.setProvider("chatgpt");
+            QTRY_VERIFY(controller.models().contains("gpt-6-luna"));
+            controller.setSelectedModel("gpt-6-luna");
+            controller.setVoiceMode("cloud");
+            controller.stop();
+        }
+
+        Controller controller;
+        QCOMPARE(controller.provider(), QStringLiteral("chatgpt"));
+        QCOMPARE(controller.selectedModel(), QStringLiteral("gpt-6-luna"));
+        QCOMPARE(controller.voiceMode(), QStringLiteral("cloud"));
+        controller.setServerCommand(command, {}, dir.path());
+        controller.start();
+        QTRY_VERIFY(controller.models().contains("gpt-6-luna"));
+        QTRY_VERIFY(controller.size() > 0);
+        controller.ask("Pregunta de prueba");
+        QTRY_COMPARE(service.lastQuestionModel, QStringLiteral("gpt-6-luna"));
+
+        controller.setProvider("api");
+        QCOMPARE(controller.selectedModel(), QStringLiteral("gpt-5-nano"));
+        controller.setSelectedModel({});
+        Controller reopened;
+        QCOMPARE(reopened.provider(), QStringLiteral("api"));
+        QVERIFY(reopened.selectedModel().isEmpty());
+        controller.stop();
+    }
+
+    void discardsNarrationFromAPausedRevision() {
+        FakeService service;
+        QVERIFY(service.listen());
+        service.delayMs = 400;
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.toggle();
+        controller.toggle();
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QTest::qWait(700);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QVERIFY(controller.audioSource().isEmpty());
+        QVERIFY(!controller.hasAudio());
+    }
+
+    void discardsNarrationFromAStaleSeek() {
+        FakeService service;
+        QVERIFY(service.listen());
+        service.delayMs = 300;
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.toggle();
+        controller.seek(1);
+        QCOMPARE(controller.position(), 1);
+        QCOMPARE(controller.mode(), QStringLiteral("reading"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        const QByteArray wav = audioFile(controller.audioSource());
+        QVERIFY(wav.contains("Segunda frase de prueba."));
+        QVERIFY(!wav.contains("Primera frase de prueba."));
+    }
+
+    void prefetchesAndSavesNarrationWithoutBlockingPlayback() {
+        FakeService service;
+        QVERIFY(service.listen());
+        auto epub = demoBook();
+        epub[QStringLiteral("kind")] = QStringLiteral("epub");
+        epub[QStringLiteral("position")] = 1;
+        auto parts = epub.value(QStringLiteral("parts")).toArray();
+        while (parts.size() < 6)
+            parts.append(parts.last());
+        epub[QStringLiteral("parts")] = parts;
+        service.book = QJsonDocument(epub).toJson(QJsonDocument::Compact);
+        service.narrationDelayMs = 300;
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE(service.prefetched.size(), 1);
+        QCOMPARE(service.prefetched.first(), 1);
+
+        controller.play();
+        QTRY_VERIFY(!controller.audioSource().isEmpty());
+        QCOMPARE(service.speechRequests, 1);
+        controller.pause();
+        QTRY_COMPARE(service.prefetched, (QList<int>{1, 2, 3, 4, 5}));
+
+        controller.toggleSaveNarration();
+        QTRY_COMPARE(service.storedNarration, (QList<int>{0}));
+        controller.toggleSaveNarration();
+        QTest::qWait(350);
+        QVERIFY(!controller.savingNarration());
+        QCOMPARE(service.storedNarration, (QList<int>{0}));
+        controller.toggleSaveNarration();
+        QTRY_VERIFY(controller.narrationSaved());
+        QCOMPARE(service.storedNarration, (QList<int>{0, 0, 1, 2, 3, 4, 5}));
+    }
+
+    void canRetryNarrationAfterAFailedBackwardSeek() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        controller.seek(1);
+        controller.play();
+        QTRY_VERIFY(!controller.audioSource().isEmpty());
+
+        service.rejectSpeech = true;
+        controller.previousPart();
+        QTRY_VERIFY(!controller.error().isEmpty());
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QVERIFY(controller.ready());
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(controller.audioSource().isEmpty());
+
+        service.rejectSpeech = false;
+        controller.play();
+        QTRY_VERIFY(!controller.audioSource().isEmpty());
+        QVERIFY(audioFile(controller.audioSource()).contains("Primera frase de prueba."));
+        QVERIFY(controller.error().isEmpty());
+    }
+
+    void advancesWhenTheAudioFinishes() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.toggle();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        const QUrl first = controller.audioSource();
+
+        controller.audioFinished();
+        QCOMPARE(controller.position(), 1);
+        QCOMPARE(controller.mode(), QStringLiteral("reading"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.audioSource() != first && !controller.audioSource().isEmpty(), 3000);
+        QVERIFY(audioFile(controller.audioSource()).contains("Segunda frase de prueba."));
+
+        controller.audioFinished();
+        QCOMPARE(controller.position(), 2);
+        controller.audioFinished();
+        QCOMPARE(controller.mode(), QStringLiteral("finished"));
+        QVERIFY(controller.audioSource().isEmpty());
+    }
+
+    void keepsTheServiceAliveAcrossAPause() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QProcess *process = controller.findChild<QProcess *>();
+        QVERIFY(process);
+
+        controller.toggle();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        controller.pause();
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QVERIFY(controller.ready());
+        QCOMPARE(process->state(), QProcess::Running);
+    }
+
+    void voiceConversationRequiresTheLocalModelAndMicrophone() {
+        {
+            FakeService service;
+            service.wakeAvailable = false;
+            QVERIFY(service.listen());
+            QTemporaryDir dir;
+            Controller controller;
+            FakeVoiceInput input;
+            controller.setVoiceInput(&input);
+            controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+            controller.start();
+            QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 3000);
+            QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+            controller.setConversationEnabled(true);
+            QVERIFY(!controller.conversationEnabled());
+            QVERIFY(controller.conversationStatus().contains(QStringLiteral("modelo")));
+            QVERIFY(controller.error().contains(QStringLiteral("modelo")));
+            QCOMPARE(input.starts, 0);
+            controller.stop();
+        }
+        {
+            FakeService service;
+            QVERIFY(service.listen());
+            QTemporaryDir dir;
+            Controller controller;
+            FakeVoiceInput input;
+            input.availableValue = false;
+            controller.setVoiceInput(&input);
+            controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+            controller.start();
+            QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 3000);
+            QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+            controller.setConversationEnabled(true);
+            QVERIFY(!controller.conversationEnabled());
+            QVERIFY(controller.conversationStatus().contains(QStringLiteral("micrófono")));
+            QVERIFY(controller.error().contains(QStringLiteral("micrófono")));
+            QCOMPARE(input.starts, 0);
+            controller.stop();
+        }
+    }
+
+    void voiceConversationInterruptsAndResumesFromTheSameFragment() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true,"text":"espera"})";
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        QVERIFY(controller.conversationEnabled());
+        QCOMPARE(controller.conversationState(), QStringLiteral("waiting"));
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(input.running(), 3000);
+
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(service.wakeRequests, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.mode(), QStringLiteral("paused"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("question"), 3000);
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(input.running());
+
+        input.feed(pcmChunk(2000));
+        for (int i = 0; i < 5; ++i)
+            input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(service.pcmTranscriptions, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.questionRequests, 1, 3000);
+        QCOMPARE(service.lastQuestion, QStringLiteral("¿Qué es esto?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QVERIFY(audioFile(controller.audioSource()).contains("Respuesta sintética."));
+        QCOMPARE(controller.conversationState(), QStringLiteral("answering"));
+        QVERIFY(!input.running());
+        QVERIFY(service.wakeStops > 0);
+
+        // The answer cannot reach the recognizer: capture is closed while it
+        // plays, so its own voice cannot interrupt the book a second time.
+        const int wakeRequests = service.wakeRequests;
+        input.feed(pcmChunk(0));
+        QCOMPARE(service.wakeRequests, wakeRequests);
+
+        controller.audioFinished();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.mode(), QStringLiteral("reading"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(input.running(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QVERIFY(audioFile(controller.audioSource()).contains("Primera frase de prueba."));
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(input.starts >= 2);
+        controller.stop();
+    }
+
+    void manualPauseDoesNotResumeAnOldVoiceConversation() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true})";
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("question"), 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+
+        controller.pause();
+        QCOMPARE(controller.conversationState(), QStringLiteral("waiting"));
+        QVERIFY(!input.running());
+        const int transcriptions = service.pcmTranscriptions;
+        input.feed(pcmChunk(2000));
+        for (int i = 0; i < 5; ++i)
+            input.feed(pcmChunk(0));
+        QTest::qWait(200);
+        QCOMPARE(service.pcmTranscriptions, transcriptions);
+        QCOMPARE(service.questionRequests, 0);
+
+        controller.audioFinished();
+        QTest::qWait(200);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QVERIFY(controller.audioSource().isEmpty());
+        controller.stop();
+    }
+
+    void voiceErrorDoesNotResumeAnOldReading() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true})";
+        service.rejectQuestion = true;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("question"), 3000);
+        input.feed(pcmChunk(2000));
+        for (int i = 0; i < 5; ++i)
+            input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(service.questionRequests, 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.error().isEmpty(), 3000);
+        QCOMPARE(controller.conversationState(), QStringLiteral("waiting"));
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+
+        const int speechRequests = service.speechRequests;
+        controller.audioFinished();
+        QTest::qWait(200);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(service.speechRequests, speechRequests);
+        QVERIFY(controller.audioSource().isEmpty());
+        controller.stop();
+    }
+
+    void microphoneDisconnectDoesNotResumeAnInterruptedReading() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true})";
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("question"), 3000);
+
+        input.fail(QStringLiteral("Micrófono desconectado."));
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(controller.conversationState(), QStringLiteral("off"));
+        QVERIFY(!input.running());
+        QVERIFY(controller.audioSource().isEmpty());
+        QVERIFY(controller.error().contains(QStringLiteral("desconectado")));
+        controller.audioFinished();
+        QTest::qWait(200);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(service.pcmTranscriptions, 0);
+        QCOMPARE(service.questionRequests, 0);
+        controller.stop();
+    }
+
+    void changingTheBookCancelsThePendingVoiceReturn() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true})";
+        service.includeOtherBook = true;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("question"), 3000);
+        const int speechRequests = service.speechRequests;
+
+        controller.openBook(QStringLiteral("other"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.title(), QStringLiteral("Otro libro"), 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(controller.conversationState(), QStringLiteral("waiting"));
+        controller.audioFinished();
+        QTest::qWait(200);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(service.speechRequests, speechRequests);
+        controller.stop();
+    }
+
+    void staleWakeReplyIsDiscardedAfterAPause() {
+        FakeService service;
+        service.wakeAnswer = R"({"wake":true})";
+        service.wakeDelayMs = 250;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.conversationState(), QStringLiteral("listening"), 3000);
+        input.feed(pcmChunk(0));
+        QTRY_COMPARE_WITH_TIMEOUT(service.wakeRequests, 1, 3000);
+        controller.pause();
+        QTest::qWait(400);
+        QCOMPARE(controller.conversationState(), QStringLiteral("waiting"));
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QCOMPARE(service.pcmTranscriptions, 0);
+        QCOMPARE(service.questionRequests, 0);
+        QVERIFY(!input.running());
+        controller.stop();
+    }
+
+    void disablingTheConversationReleasesTheMicrophone() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.configRequests, 1, 3000);
+
+        controller.setConversationEnabled(true);
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(input.running(), 3000);
+        QVERIFY(input.starts > 0);
+        controller.setConversationEnabled(false);
+        QVERIFY(!controller.conversationEnabled());
+        QVERIFY(!input.running());
+        QVERIFY(input.stops > 0);
+        QCOMPARE(controller.conversationState(), QStringLiteral("off"));
+        QVERIFY(controller.conversationStatus().isEmpty());
+        controller.stop();
+    }
+
+    void stopsTheOwnedService() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 3000);
+        QProcess *process = controller.findChild<QProcess *>();
+        QVERIFY(process);
+
+        controller.stop();
+        QVERIFY(!controller.ready());
+        QCOMPARE(process->state(), QProcess::NotRunning);
+    }
+
+    void reportsAServiceThatExits() {
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), QStringLiteral("http://127.0.0.1:1"), true), {},
+                                    dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.error().isEmpty(), 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("error"));
+    }
+
+    // The real service, with a temporary library: it must still answer the
+    // sample and synthesize a WAV through /speak.
+    void opensTheRealSampleThroughPython() {
+        const QString app = QStringLiteral(LECTOR_ROOT "/app.py");
+        QVERIFY2(QFileInfo::exists(app), qPrintable(app));
+        QTemporaryDir data;
+        QVERIFY(data.isValid());
+        EnvironmentVariable environment("LECTOR_DATA");
+        environment.set(data.path().toUtf8());
+
+        Controller controller;
+        controller.setReadinessTimeout(8000);
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.size() > 0, 10000);
+        QVERIFY(controller.title().contains(QStringLiteral("Una pregunta")));
+
+        controller.play();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 20000);
+        QCOMPARE(audioFile(controller.audioSource()).left(4), QByteArray("RIFF"));
+        controller.stop();
+    }
+
+    void importsBooksThroughInjectedPickerAndPersistsProgress() {
+        const QString fixtures = QStringLiteral(LECTOR_ROOT "/tests/fixtures.py");
+        QVERIFY(QFileInfo::exists(fixtures));
+        QTemporaryDir generated;
+        QVERIFY(generated.isValid());
+        for (const QString &format : {QStringLiteral("epub"), QStringLiteral("pdf")}) {
+            const QString path = generated.path() + "/Prueba ñ (100%)." + format;
+            QProcess python;
+            python.start(QStringLiteral("python3"),
+                         {QStringLiteral("-c"),
+                          QStringLiteral("import sys; sys.path.insert(0, sys.argv[1]); "
+                                         "import fixtures; sys.stdout.buffer.write(fixtures.%1())")
+                              .arg(format),
+                          QFileInfo(fixtures).absolutePath()});
+            QVERIFY(python.waitForStarted());
+            QVERIFY(python.waitForFinished(10000));
+            QCOMPARE(python.exitCode(), 0);
+            QVERIFY(write(path, python.readAllStandardOutput()));
+
+            QTemporaryDir data;
+            QVERIFY(data.isValid());
+            {
+                EnvironmentVariable environment("LECTOR_DATA");
+                environment.set(data.path().toUtf8());
+                Controller controller;
+                FixedFilePicker picker(path);
+                controller.setFilePicker(&picker);
+                controller.setReadinessTimeout(8000);
+                controller.start();
+                QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 10000);
+                controller.importBook();
+                QTRY_VERIFY_WITH_TIMEOUT(!controller.bookId().isEmpty()
+                                             && controller.bookId() != QStringLiteral("demo"),
+                                         15000);
+                const QString id = controller.bookId();
+                QTRY_COMPARE_WITH_TIMEOUT(controller.format(), format, 10000);
+                QTRY_VERIFY_WITH_TIMEOUT(controller.size() > 1, 10000);
+                QVERIFY(controller.text().contains(format == QStringLiteral("epub")
+                                                       ? QStringLiteral("Primer capítulo.")
+                                                       : QStringLiteral("La primera frase.")));
+                const auto catalogContainsBook = [&controller, &id]() {
+                    const QVariantList library = controller.library();
+                    return std::any_of(library.cbegin(), library.cend(),
+                                       [&id](const QVariant &entry) {
+                                           return entry.toMap().value(QStringLiteral("id")).toString() == id;
+                    });
+                };
+                QTRY_VERIFY_WITH_TIMEOUT(catalogContainsBook(), 10000);
+                controller.seek(1);
+                QCOMPARE(controller.position(), 1);
+                const auto persisted = [&data, &id]() {
+                    QProcess query;
+                    query.start(QStringLiteral("python3"),
+                                {QStringLiteral("-c"),
+                                 QStringLiteral("import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                                                "r=c.execute('select position from books where id=?', "
+                                                "(sys.argv[2],)).fetchone(); sys.exit(0 if r and r[0]==1 else 1)"),
+                                 data.path() + QStringLiteral("/library.sqlite3"), id});
+                    return query.waitForStarted() && query.waitForFinished(3000) && query.exitCode() == 0;
+                };
+                QTRY_VERIFY_WITH_TIMEOUT(persisted(), 10000);
+                controller.stop();
+
+                Controller reopened;
+                reopened.setReadinessTimeout(8000);
+                reopened.start();
+                QTRY_VERIFY_WITH_TIMEOUT(reopened.ready(), 10000);
+                reopened.openBook(id);
+                QTRY_COMPARE_WITH_TIMEOUT(reopened.bookId(), id, 10000);
+                QTRY_COMPARE_WITH_TIMEOUT(reopened.position(), 1, 10000);
+                QCOMPARE(reopened.format(), format);
+                QVERIFY(reopened.text().contains(format == QStringLiteral("epub")
+                                                     ? QStringLiteral("Otra frase.")
+                                                     : QStringLiteral("La segunda frase.")));
+                reopened.stop();
+            }
+        }
+    }
+
+    void windowShowsTheSampleAndMovesThroughIt() {
+        qmlWarnings.clear();
+        FakeService service;
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        FakeVoiceInput input;
+        controller.setVoiceInput(&input);
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        Theme theme(dir.path());
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QQuickItem *fragment = item(window->contentItem(), QStringLiteral("fragment"));
+        QVERIFY(fragment);
+        QCOMPARE(fragment->property("text").toString(), QStringLiteral("Primera frase de prueba."));
+        QCOMPARE(window->title(), QStringLiteral("Muestra sintética"));
+
+        auto *reader = item(window->contentItem(), "readerView");
+        auto *pageImage = item(window->contentItem(), "pageImage");
+        auto *toolbar = item(window->contentItem(), "toolbar");
+        auto *questionPanel = item(window->contentItem(), "questionPanel");
+        auto *question = item(window->contentItem(), "question");
+        auto *conversation = item(window->contentItem(), "conversation");
+        auto *conversationIndicator = item(window->contentItem(), "conversationIndicator");
+        QVERIFY(reader && pageImage && toolbar && questionPanel && question);
+        QVERIFY(conversation && conversationIndicator);
+        QVERIFY(!conversationIndicator->isVisible());
+        QTRY_VERIFY(pageImage->isVisible());
+        window->resize(560, 540);
+        QTRY_COMPARE(window->contentItem()->width(), qreal(560));
+        const qreal initialPageWidth = pageImage->width();
+        QVERIFY(initialPageWidth > 0);
+        const qreal initialPageHeight = pageImage->height();
+        QTest::keyClick(window, Qt::Key_Plus);
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 1);
+        QTRY_VERIFY(pageImage->width() > initialPageWidth && pageImage->height() > initialPageHeight);
+        QVERIFY(reader->property("contentWidth").toReal() > reader->width());
+        QVERIFY(reader->property("contentHeight").toReal() > reader->height());
+        const qreal rightEdge = reader->property("contentWidth").toReal() - reader->width();
+        QVERIFY(reader->setProperty("contentX", rightEdge));
+        QCOMPARE(reader->property("contentX").toReal(), rightEdge);
+        QTest::keyClick(window, Qt::Key_H);
+        QTRY_VERIFY(reader->property("contentX").toReal() < rightEdge);
+        QTest::keyClick(window, Qt::Key_L);
+        QTRY_COMPARE(reader->property("contentX").toReal(), rightEdge);
+        QTest::keyClick(window, Qt::Key_L);
+        QCOMPARE(reader->property("contentX").toReal(), rightEdge);
+        QTest::keyClick(window, Qt::Key_J);
+        QTRY_VERIFY(reader->property("contentY").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_K);
+        QTRY_COMPARE(reader->property("contentY").toReal(), qreal(0));
+        QTest::keyClick(window, Qt::Key_Minus);
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 0);
+
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(!toolbar->isVisible() && !questionPanel->isVisible());
+        QVERIFY(pageImage->isVisible());
+        QTest::keyClick(window, Qt::Key_Plus);
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 1);
+        const qreal focusX = reader->property("contentX").toReal();
+        QTest::keyClick(window, Qt::Key_H);
+        QTRY_VERIFY(reader->property("contentX").toReal() < focusX);
+        QTest::keyClick(window, Qt::Key_L);
+        QTRY_COMPARE(reader->property("contentX").toReal(), focusX);
+        QTest::keyClick(window, Qt::Key_J);
+        QTRY_VERIFY(reader->property("contentY").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_K);
+        QTRY_COMPARE(reader->property("contentY").toReal(), qreal(0));
+        QCOMPARE(controller.position(), 0);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 0);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(toolbar->isVisible() && questionPanel->isVisible());
+
+        auto *zoomIn = item(window->contentItem(), "zoomIn");
+        QVERIFY(zoomIn);
+        QVERIFY(QMetaObject::invokeMethod(zoomIn, "click"));
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_COMPARE(reader->property("zoomLevel").toInt(), 0);
+
+        controller.toggleTextView();
+        QTRY_VERIFY(fragment->isVisible());
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(!toolbar->isVisible() && fragment->isVisible());
+        const int initialFontSize = fragment->property("font").value<QFont>().pixelSize();
+        QTest::keyClick(window, Qt::Key_Plus);
+        QTRY_VERIFY(fragment->property("font").value<QFont>().pixelSize() > initialFontSize);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_COMPARE(fragment->property("font").value<QFont>().pixelSize(), initialFontSize);
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(toolbar->isVisible());
+
+        for (int width : {560, 920}) {
+            window->resize(width, 540);
+            QTRY_COMPARE(window->contentItem()->width(), qreal(width));
+            for (const QStringList &row : {
+                     QStringList{"library", "import", "textMode", "zoomOut", "zoomIn", "zoomReset",
+                                 "focusMode", "previous", "play", "next"},
+                     QStringList{"question", "conversation", "record", "send", "settings", "saveNarration"}}) {
+                qreal previousRight = 0;
+                for (const QString &name : row) {
+                    auto *control = item(window->contentItem(), name);
+                    QVERIFY2(control && control->isVisible(), qPrintable(name));
+                    const auto bounds = control->mapRectToItem(window->contentItem(), control->boundingRect());
+                    QVERIFY2(bounds.left() >= previousRight && bounds.right() <= width, qPrintable(name));
+                    QVERIFY2(bounds.top() >= 0 && bounds.bottom() <= window->height(), qPrintable(name));
+                    previousRight = bounds.right();
+                }
+            }
+        }
+
+        auto *settingsButton = item(window->contentItem(), "settings");
+        auto *settingsDialog = window->findChild<QObject *>("settingsDialog");
+        QVERIFY(settingsButton && settingsDialog);
+        QVERIFY(!settingsDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+        QTRY_VERIFY(settingsDialog->property("opened").toBool());
+        auto *settingsContent = settingsDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+        QVERIFY(item(settingsContent, "provider")->isVisible());
+        controller.setProvider("api");
+        QTRY_VERIFY(item(settingsContent, "modelSelector")->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settingsDialog->property("visible").toBool());
+
+        QAccessibleInterface *conversationAccessible = QAccessible::queryAccessibleInterface(conversation);
+        QVERIFY(conversationAccessible);
+        QVERIFY(conversationAccessible->text(QAccessible::Name).contains(QStringLiteral("conversación")));
+
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          conversation->mapToScene(conversation->boundingRect().center()).toPoint());
+        QTRY_VERIFY(controller.conversationEnabled());
+        QTRY_VERIFY(conversationIndicator->isVisible());
+        QVERIFY(controller.conversationStatus().contains(QStringLiteral("Conversación activada")));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          conversation->mapToScene(conversation->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!controller.conversationEnabled());
+        QTRY_VERIFY(!conversationIndicator->isVisible());
+
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(controller.position(), 1);
+        QCOMPARE(fragment->property("text").toString(), QStringLiteral("Segunda frase de prueba."));
+        controller.toggleTextView();
+        QTRY_VERIFY(pageImage->isVisible());
+        question->forceActiveFocus();
+        QTRY_VERIFY(question->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Z);
+        QTest::keyClick(window, Qt::Key_0);
+        for (const auto key : {Qt::Key_H, Qt::Key_J, Qt::Key_K, Qt::Key_L})
+            QTest::keyClick(window, key);
+        QCOMPARE(question->property("text").toString(), QStringLiteral("z0hjkl"));
+        QVERIFY(toolbar->isVisible());
+
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+    }
+
+    void windowShowsAServiceFailure() {
+        qmlWarnings.clear();
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), QStringLiteral("http://example.com:8765")), {},
+                                    dir.path());
+        controller.setReadinessTimeout(1500);
+        Theme theme(dir.path());
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.error().isEmpty(), 3000);
+        QQuickItem *error = item(window->contentItem(), QStringLiteral("error"));
+        QVERIFY(error);
+        QTRY_VERIFY(error->isVisible());
+        QVERIFY(error->property("text").toString().contains(QStringLiteral("dirección inválida")));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+    }
+};
+
+QTEST_MAIN(NativeTests)
+#include "native_tests.moc"

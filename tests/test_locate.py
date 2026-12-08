@@ -1,0 +1,175 @@
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from books import fragment_location, extract  # noqa: E402
+
+
+# PDF de dos páginas con la misma frase repetida en ambas páginas y un
+# fragmento distinto por página. Sirve para probar páginas repetidas y
+# fragmentos distintos que comparten página.
+TWO_PAGES = b"""%PDF-1.4
+1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
+2 0 obj<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>endobj
+3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>endobj
+4 0 obj<< /Length %d >>stream
+BT /F1 19 Tf 50 720 Td (La primera frase. La segunda frase.) Tj ET
+endstream endobj
+5 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>endobj
+6 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj
+7 0 obj<< /Length %d >>stream
+BT /F1 19 Tf 50 720 Td (La primera frase. Una frase distinta.) Tj ET
+endstream endobj
+xref
+0 8
+0000000000 65535 f
+%s
+trailer<< /Size 8 /Root 1 0 R >>
+startxref
+%s
+%%%%EOF
+"""  # lugar de los offsets se rellena abajo
+
+
+def build_two_pages_pdf():
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>',
+        b'<< /Length 73 >>stream\nBT /F1 19 Tf 50 720 Td (La primera frase. La segunda frase.) Tj ET\nendstream',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        b'<< /Length 77 >>stream\nBT /F1 19 Tf 50 720 Td (La primera frase. Una frase distinta.) Tj ET\nendstream',
+    ]
+    out = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n%s\nendobj\n' % (i, obj)
+    xref = len(out)
+    out += b'xref\n0 8\n0000000000 65535 f \n' + b''.join(
+        b'%010d 00000 n \n' % o for o in offsets)
+    out += b'trailer<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref
+    return out
+
+
+class LocateTests(unittest.TestCase):
+    def setUp(self):
+        self.pdf = build_two_pages_pdf()
+
+    def test_locate_each_fragment_on_two_pages(self):
+        expected = {
+            0: (1, 'La primera frase.', 94.8, 110.5, 272.2),
+            1: (1, 'La segunda frase.', 377.0, 110.5, 288.3),
+            2: (2, 'La primera frase.', 94.8, 110.5, 272.2),
+            3: (2, 'Una frase distinta.', 377.0, 110.5, 290.2),
+        }
+        for position, (page, text, ex, ey, ew) in expected.items():
+            loc = fragment_location(self.pdf, page, text)
+            self.assertIsNotNone(loc, 'fragmento %d no localizado' % position)
+            self.assertAlmostEqual(loc['x'], ex, places=0, msg=text)
+            self.assertAlmostEqual(loc['y'], ey, places=0, msg=text)
+            self.assertAlmostEqual(loc['width'], ew, places=0, msg=text)
+            self.assertEqual(loc['imageWidth'], 1160)
+            self.assertEqual(loc['imageHeight'], 1500)
+
+    def test_repeated_page_same_fragment_same_rect(self):
+        loc_a = fragment_location(self.pdf, 1, 'La primera frase.')
+        loc_b = fragment_location(self.pdf, 2, 'La primera frase.')
+        self.assertIsNotNone(loc_a)
+        self.assertIsNotNone(loc_b)
+        self.assertAlmostEqual(loc_a['x'], loc_b['x'])
+        self.assertAlmostEqual(loc_a['width'], loc_b['width'])
+
+    def test_different_fragments_same_page_differ(self):
+        loc_a = fragment_location(self.pdf, 1, 'La primera frase.')
+        loc_b = fragment_location(self.pdf, 1, 'La segunda frase.')
+        self.assertIsNotNone(loc_a)
+        self.assertIsNotNone(loc_b)
+        self.assertNotAlmostEqual(loc_a['x'], loc_b['x'])
+
+    def test_honest_degradation_when_text_not_located(self):
+        self.assertIsNone(fragment_location(self.pdf, 1, 'Frase que no existe en esta pagina.'))
+
+    def test_endpoint_locate_returns_coords_and_degrades(self):
+        directory = tempfile.mkdtemp(prefix='lector-locate-')
+        try:
+            env = dict(__import__('os').environ, LECTOR_DATA=directory)
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent.parent / 'app.py'), '--desktop'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            url = None
+            for _ in range(200):
+                line = proc.stdout.readline()
+                if line:
+                    url = line.strip()
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(url, 'servidor no arranco')
+            origin = url
+
+            def get(path):
+                return urllib.request.urlopen(url + path, timeout=15).read()
+
+            def post(path, body=b'', headers={}):
+                h = dict(headers)
+                h['Origin'] = origin
+                req = urllib.request.Request(url + path, data=body, headers=h, method='POST')
+                return urllib.request.urlopen(req, timeout=30).read()
+
+            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tf:
+                tf.write(self.pdf)
+                pdf_path = tf.name
+            try:
+                with open(pdf_path, 'rb') as f:
+                    resp = json.loads(post('/import', f.read(),
+                                            {'X-Book-Name': 'two_pages.pdf'}))
+                book_id = resp['id']
+            finally:
+                import os
+                os.unlink(pdf_path)
+
+            time.sleep(0.3)
+            book = json.loads(get('/books/' + book_id))
+            self.assertEqual(book['pages'], 2)
+
+            locs = []
+            for position, part in enumerate(book['parts']):
+                loc = json.loads(
+                    get('/books/%s/page/%d/locate?position=%d' % (book_id, part['page'], position)))
+                self.assertTrue(loc['locatable'])
+                self.assertIn('imageWidth', loc)
+                self.assertIn('imageHeight', loc)
+                self.assertGreaterEqual(loc['x'], 0)
+                self.assertGreaterEqual(loc['y'], 0)
+                self.assertLessEqual(loc['x'] + loc['width'], loc['imageWidth'])
+                self.assertLessEqual(loc['y'] + loc['height'], loc['imageHeight'])
+                locs.append(loc)
+
+            # misma frase en pagina 1 y 2 -> mismo rect
+            self.assertAlmostEqual(locs[0]['x'], locs[2]['x'])
+            self.assertAlmostEqual(locs[0]['width'], locs[2]['width'])
+            # fragmentos distintos de la misma pagina difieren
+            self.assertNotAlmostEqual(locs[0]['x'], locs[1]['x'])
+
+            # posicion invalida -> 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                get('/books/%s/page/1/locate?position=99' % book_id)
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            import shutil
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,339 @@
+#pragma once
+
+#include <QObject>
+#include <QPointer>
+#include <QSet>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QUrl>
+#include <QVariantList>
+#include <QDesktopServices>
+
+class QNetworkAccessManager;
+class QNetworkReply;
+class QProcess;
+class FilePicker;
+class VoiceInput;
+
+// Owns the local Lector service and narrates the sample through it.
+//
+// The service is a child process started the way ./lector starts it: Python
+// running app.py --desktop, readiness taken from the first stdout line. Only
+// the exact loopback address that line names is accepted, and POSTs carry that
+// address as Origin, which is what the server validates.
+//
+// Every narration request belongs to a revision. A reply that arrives after a
+// pause, a seek, or a newer request is discarded instead of overwriting what
+// the window shows.
+class Controller : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString mode READ mode NOTIFY modeChanged)
+    Q_PROPERTY(QString title READ title NOTIFY titleChanged)
+    Q_PROPERTY(QString text READ text NOTIFY textChanged)
+    Q_PROPERTY(int position READ position NOTIFY positionChanged)
+    Q_PROPERTY(int size READ size NOTIFY sizeChanged)
+    Q_PROPERTY(int page READ page NOTIFY pageChanged)
+    Q_PROPERTY(int pages READ pages NOTIFY pagesChanged)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+    Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
+    Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(QUrl audioSource READ audioSource NOTIFY audioSourceChanged)
+    // Stays true once any narration has arrived, so the QML Loader that holds
+    // the media player stays loaded instead of being recreated.
+    Q_PROPERTY(bool hasAudio READ hasAudio NOTIFY hasAudioChanged)
+    Q_PROPERTY(QVariantList library READ library NOTIFY libraryChanged)
+    Q_PROPERTY(QString answer READ answer NOTIFY answerChanged)
+    // Modo de lectura: texto del fragmento o página renderizada del PDF.
+    Q_PROPERTY(bool textView READ textView NOTIFY textViewChanged)
+    Q_PROPERTY(QString format READ format NOTIFY formatChanged)
+    Q_PROPERTY(QUrl pageImageUrl READ pageImageUrl NOTIFY pageImageUrlChanged)
+    Q_PROPERTY(QString bookId READ bookId NOTIFY bookIdChanged)
+    Q_PROPERTY(QString voiceMode READ voiceMode NOTIFY voiceModeChanged)
+    Q_PROPERTY(QString provider READ provider NOTIFY providerChanged)
+    Q_PROPERTY(QStringList models READ models NOTIFY modelsChanged)
+    Q_PROPERTY(QString selectedModel READ selectedModel NOTIFY modelsChanged)
+    Q_PROPERTY(QString accountStatus READ accountStatus NOTIFY accountStatusChanged)
+    Q_PROPERTY(bool recording READ recording NOTIFY recordingChanged)
+    Q_PROPERTY(QString transcript READ transcript NOTIFY transcriptChanged)
+    // Result of "Abrí tal PDF": empty, "Abriendo…" or a clear reason for an
+    // ambiguous, missing or still-empty catalog.
+    Q_PROPERTY(QString commandFeedback READ commandFeedback NOTIFY commandFeedbackChanged)
+
+    // Modo "seguir lector": mientras está activo, el pasaje actual se resalta
+    // sobre la página PDF y se centra al cambiar de fragmento, incluso con zoom
+    // y en modo foco.
+    Q_PROPERTY(bool followReader READ followReader NOTIFY followReaderChanged)
+    // Rect del pasaje actual en píxeles de la imagen renderizada (JSON), o
+    // {"locatable":false} cuando el texto no se puede localizar.
+    Q_PROPERTY(QString highlight READ highlight NOTIFY highlightChanged)
+
+    // Conversación por voz opcional durante la narración. El micrófono solo se
+    // abre con el modo activado y la lectura en curso.
+    Q_PROPERTY(bool conversationEnabled READ conversationEnabled NOTIFY conversationChanged)
+    Q_PROPERTY(bool conversationAvailable READ conversationAvailable NOTIFY conversationChanged)
+    Q_PROPERTY(QString conversationState READ conversationState NOTIFY conversationChanged)
+    Q_PROPERTY(QString conversationStatus READ conversationStatus NOTIFY conversationChanged)
+
+    Q_PROPERTY(bool savingNarration READ savingNarration NOTIFY narrationSaveChanged)
+    Q_PROPERTY(bool narrationSaved READ narrationSaved NOTIFY narrationSaveChanged)
+    Q_PROPERTY(int narrationProgress READ narrationProgress NOTIFY narrationSaveChanged)
+
+public:
+    explicit Controller(QObject *parent = nullptr);
+    ~Controller() override;
+
+    bool followReader() const { return m_followReader; }
+    QString highlight() const { return m_highlight; }
+    Q_INVOKABLE void toggleFollowReader();
+
+    // Defaults to the Lector project beside this build. Tests point it at a
+    // script that prints a readiness line.
+    void setServerCommand(const QString &program, const QStringList &arguments, const QString &directory);
+    void setReadinessTimeout(int milliseconds);
+    // Light periodic GET /books; tests shorten it to observe the refresh.
+    void setLibraryRefreshInterval(int milliseconds);
+
+    QString mode() const { return m_mode; }
+    QString title() const { return m_title; }
+    QString text() const;
+    int position() const { return m_position; }
+    int size() const { return m_parts.size(); }
+    int page() const;
+    int pages() const { return m_pages; }
+    QString error() const { return m_error; }
+    bool ready() const { return m_ready; }
+    bool playing() const { return m_playing; }
+    QUrl audioSource() const { return m_audioSource; }
+    bool hasAudio() const { return m_hasAudio; }
+    QVariantList library() const { return m_library; }
+    QString answer() const { return m_answer; }
+    bool textView() const { return m_textView; }
+    QString format() const { return m_format; }
+    QUrl pageImageUrl() const { return m_pageImageUrl; }
+    QString bookId() const { return m_bookId; }
+    QString voiceMode() const { return m_voiceMode; }
+    QString provider() const { return m_provider; }
+    QStringList models() const { return m_models; }
+    QString selectedModel() const { return m_selectedModel; }
+    QString accountStatus() const { return m_accountStatus; }
+    bool recording() const { return m_recording; }
+    QString transcript() const { return m_transcript; }
+    QString commandFeedback() const { return m_commandFeedback; }
+    bool conversationEnabled() const { return m_conversationEnabled; }
+    bool conversationAvailable() const;
+    QString conversationState() const { return m_conversationState; }
+    QString conversationStatus() const { return m_conversationStatus; }
+
+    bool savingNarration() const { return m_saveIndex >= 0; }
+    bool narrationSaved() const { return m_narrationSaved; }
+    int narrationProgress() const { return qMax(0, m_saveIndex); }
+    Q_INVOKABLE void toggleSaveNarration();
+    Q_INVOKABLE void start();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void toggle();
+    Q_INVOKABLE void play();
+    Q_INVOKABLE void pause();
+    Q_INVOKABLE void seek(int position);
+    Q_INVOKABLE void nextPart();
+    Q_INVOKABLE void previousPart();
+    // Reported by the window's media player.
+    Q_INVOKABLE void audioStarted();
+    Q_INVOKABLE void audioFinished();
+    Q_INVOKABLE void audioFailed();
+    Q_INVOKABLE void refreshLibrary();
+    Q_INVOKABLE void openBook(const QString &id);
+    Q_INVOKABLE void ask(const QString &question);
+    Q_INVOKABLE void importBook();
+    Q_INVOKABLE void toggleTextView();
+    Q_INVOKABLE void refreshModels();
+    Q_INVOKABLE void setVoiceMode(const QString &mode);
+    Q_INVOKABLE void setSelectedModel(const QString &model);
+    Q_INVOKABLE void setProvider(const QString &provider);
+    Q_INVOKABLE void connectChatGPT();
+    Q_INVOKABLE void disconnectChatGPT();
+    Q_INVOKABLE void startRecording();
+    Q_INVOKABLE void stopRecording();
+    // Real entry point for a transcript: /transcribe's reply calls it, and
+    // tests pass synthetic text through the same path. An open command is
+    // resolved only against m_library; anything else keeps the previous
+    // behavior of filling the question field.
+    void handleTranscript(const QString &text);
+    Q_INVOKABLE void toggleConversation();
+    Q_INVOKABLE void setConversationEnabled(bool enabled);
+    // Inyecta un seleccionador de archivos (las pruebas usan uno falso); por
+    // defecto se crea PortalFilePicker, que habla con xdg-desktop-portal.
+    void setFilePicker(FilePicker *picker);
+    // Inyecta una fuente de audio (las pruebas usan una falsa). No se toma
+    // propiedad de la instancia.
+    void setVoiceInput(VoiceInput *input);
+
+signals:
+    void modeChanged();
+    void titleChanged();
+    void textChanged();
+    void positionChanged();
+    void sizeChanged();
+    void pageChanged();
+    void pagesChanged();
+    void errorChanged();
+    void readyChanged();
+    void playingChanged();
+    void audioSourceChanged();
+    void hasAudioChanged();
+    void libraryChanged();
+    void answerChanged();
+    void textViewChanged();
+    void formatChanged();
+    void pageImageUrlChanged();
+    void bookIdChanged();
+    void voiceModeChanged();
+    void providerChanged();
+    void modelsChanged();
+    void accountStatusChanged();
+    void recordingChanged();
+    void transcriptChanged();
+    void commandFeedbackChanged();
+    void conversationChanged();
+    void audioRequested(const QUrl &source);
+    void playbackStarted();
+    void serverStopped();
+    void narrationSaveChanged();
+    void followReaderChanged();
+    void highlightChanged();
+
+private:
+    void readReadiness();
+    void loadSample();
+    void loadBook(const QString &id);
+    void saveProgress();
+    void requestNarration();
+    void pumpNarration();
+    void resetNarration();
+    QNetworkReply *postNarration(const QString &path, int index, const QString &mode);
+    bool writeAudio(const QByteArray &wav);
+    void clearAudio();
+    void fail(const QString &message);
+    void stopServer();
+    void refreshAccountStatus();
+
+    void setMode(const QString &mode);
+    void setTitle(const QString &title);
+    void setParts(const QVariantList &parts);
+    void setPosition(int position);
+    void setPages(int pages);
+    void setError(const QString &error);
+    void setReady(bool ready);
+    void setPlaying(bool playing);
+    void setAudioSource(const QUrl &source);
+    void setTextView(bool textView);
+    void setFormat(const QString &format);
+    void setPageImageUrl(const QUrl &url);
+    void setBookId(const QString &id);
+    void setCommandFeedback(const QString &feedback);
+    void requestHighlight(int page, int position);
+    void setHighlight(const QString &highlight);
+    void importBook(const QString &path);
+    void syncConversationWithMode();
+
+    void setConversationState(const QString &state);
+    void setConversationStatus(const QString &status);
+    void refreshConversationStatus();
+    void beginConversationListening();
+    void endConversationListening();
+    void cancelConversation(bool keepEnabled);
+    void cancelWakeRequest();
+    void stopWakeSession();
+    void onVoiceChunk(const QByteArray &pcm);
+    void onVoiceInputError(const QString &message);
+    void pumpWake();
+    void beginVoiceQuestion();
+    void handleQuestionChunk(const QByteArray &pcm);
+    void endVoiceQuestion();
+    void requestQuestionTranscription(const QByteArray &pcm, int epoch);
+    void askByVoice(const QString &question, int epoch);
+    void finishVoiceAnswer();
+    void resumeAfterConversation();
+
+    QProcess *m_server = nullptr;
+    QTimer m_readyTimeout;
+    QByteArray m_stdout;
+    QString m_program;
+    QStringList m_arguments;
+    QString m_directory;
+    QNetworkAccessManager *m_network = nullptr;
+    QPointer<QNetworkReply> m_speech;
+    QTimer m_libraryRefresh;
+    QPointer<QNetworkReply> m_libraryReply;
+    QUrl m_base;
+    QTimer m_narrationRetry;
+    QPointer<QNetworkReply> m_backgroundNarration;
+    QString m_narrationBook;
+    QSet<int> m_prefetched;
+    QSet<QString> m_savedVoices;
+    int m_prepareIndex = 0;
+    bool m_prepareFailed = false;
+    bool m_prepareStarted = false;
+    int m_saveIndex = -1;
+    int m_saveGeneration = 0;
+    bool m_narrationSaved = false;
+
+    bool m_starting = false;
+    bool m_stopping = false;
+    bool m_ready = false;
+    bool m_playing = false;
+    bool m_hasAudio = false;
+
+    QString m_mode = QStringLiteral("loading");
+    QString m_title;
+    QString m_error;
+    QVariantList m_parts;
+    QVariantList m_library;
+    QString m_bookId = QStringLiteral("demo");
+    QStringList m_models;
+    QString m_selectedModel;
+    int m_modelsRevision = 0;
+    QString m_voiceMode = QStringLiteral("local");
+    QString m_provider = QStringLiteral("mock");
+    QString m_accountStatus;
+    QString m_answer;
+    int m_position = 0;
+    int m_pages = 1;
+    int m_revision = 0;
+
+    QTemporaryDir m_audioDirectory;
+    QUrl m_audioSource;
+    QString m_audioPath;
+    FilePicker *m_filePicker = nullptr;
+    bool m_textView = false;
+    bool m_recording = false;
+    QString m_transcript;
+    QString m_commandFeedback;
+    QPointer<QIODevice> m_captureDevice;
+    class QAudioSource *m_audioCapture = nullptr;
+    QByteArray m_pcm;
+    QTimer m_captureLimit;
+    QString m_format;
+    QUrl m_pageImageUrl;
+
+    bool m_followReader = false;
+    QString m_highlight;
+    QPointer<QNetworkReply> m_highlightReply;
+    VoiceInput *m_voiceInput = nullptr;
+    bool m_wakeAvailable = false;
+    bool m_conversationEnabled = false;
+    QString m_conversationState = QStringLiteral("off");
+    QString m_conversationStatus;
+    int m_conversationEpoch = 0;
+    QString m_conversationBook;
+    int m_conversationPosition = 0;
+    bool m_conversationReturnPending = false;
+    QString m_wakeSession;
+    QByteArray m_wakeBuffer;
+    QList<QByteArray> m_wakeQueue;
+    QPointer<QNetworkReply> m_wakeReply;
+    QByteArray m_questionPcm;
+    int m_questionElapsedMs = 0;
+    int m_questionSilenceMs = 0;
+    bool m_questionHeardSpeech = false;
+    QTimer m_questionLimit;
+};

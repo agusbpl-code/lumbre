@@ -1,0 +1,27 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file>icons/settings.svg</file>
+        <file>icons/minimize.svg</file>
+        <file>icons/follow.svg</file>
+        <file>icons/import.svg</file>
+        <file>icons/page.svg</file>
+        <file>icons/text.svg</file>
+        <file>icons/previous.svg</file>
+        <file>icons/next.svg</file>
+        <file>icons/play.svg</file>
+        <file>icons/pause.svg</file>
+        <file>icons/mic.svg</file>
+        <file>icons/stop.svg</file>
+        <file>icons/connect.svg</file>
+        <file>icons/disconnect.svg</file>
+        <file>icons/send.svg</file>
+        <file>icons/zoom-in.svg</file>
+        <file>icons/zoom-out.svg</file>
+        <file>icons/zoom-reset.svg</file>
+        <file>icons/focus.svg</file>
+        <file>icons/save-audio.svg</file>
+        <file>icons/saved.svg</file>
+        <file>icons/conversation.svg</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,139 @@
+import QtQuick
+import QtQuick.Layouts
+import Quickshell.Services.Mpris
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "lumbre.player"
+
+  readonly property var player: (Mpris.players?.values ?? []).find(
+    player => player.dbusName === "org.mpris.MediaPlayer2.Lumbre") ?? null
+  readonly property string bookTitle: player?.trackTitle?.slice(0, 256) ?? ""
+  readonly property bool playing: player?.isPlaying ?? false
+  readonly property bool canToggle: player?.canTogglePlaying ?? false
+  readonly property int fragment: player?.metadata?.["lumbre:fragment"] ?? 0
+  readonly property int totalFragments: player?.metadata?.["lumbre:fragments"] ?? 0
+  property bool popupOpen: false
+
+  visible: player !== null
+  implicitWidth: visible ? controls.implicitWidth : 0
+  implicitHeight: visible ? controls.implicitHeight : 0
+
+  function close() { popupOpen = false }
+  onPlayerChanged: if (!player) close()
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  GridLayout {
+    id: controls
+    columns: root.bar?.vertical ? 1 : 2
+    rowSpacing: 0
+    columnSpacing: 0
+
+    WidgetButton {
+      bar: root.bar
+      text: root.playing ? "󰏤" : "󰐊"
+      centerFigures: false
+      interactive: root.canToggle
+      tooltipText: strings.t(root.playing ? "pause" : "play")
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      onPressed: function(button) {
+        if (button === Qt.RightButton) root.popupOpen = !root.popupOpen
+        else if (button === Qt.LeftButton && root.canToggle) root.player.togglePlaying()
+      }
+    }
+
+    WidgetButton {
+      bar: root.bar
+      text: "󰅀"
+      centerFigures: false
+      tooltipText: strings.t("panel")
+      Accessible.role: Accessible.Button
+      Accessible.name: tooltipText
+      onPressed: function(button) {
+        if (button === Qt.LeftButton || button === Qt.RightButton)
+          root.popupOpen = !root.popupOpen
+      }
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen && root.player !== null
+    contentWidth: popup.fittedContentWidth(Style.space(300))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(8)
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.bookTitle || "Lumbre"
+        elide: Text.ElideRight
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.subtitle
+        font.bold: true
+      }
+
+      Text {
+        visible: root.totalFragments > 0
+        textFormat: Text.PlainText
+        text: strings.t("progress").arg(Commons.I18n.formatNumber(root.fragment))
+                                   .arg(Commons.I18n.formatNumber(root.totalFragments))
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Row {
+        spacing: Style.space(6)
+        anchors.horizontalCenter: parent.horizontalCenter
+        LayoutMirroring.enabled: false
+
+        Button {
+          iconText: "󰒮"
+          foreground: Commons.Color.popups.text
+          Accessible.name: strings.t("previous")
+          enabled: root.player?.canGoPrevious ?? false
+          onClicked: root.player.previous()
+        }
+        Button {
+          iconText: root.playing ? "󰏤" : "󰐊"
+          foreground: Commons.Color.popups.text
+          Accessible.name: strings.t(root.playing ? "pause" : "play")
+          enabled: root.canToggle
+          onClicked: root.player.togglePlaying()
+        }
+        Button {
+          iconText: "󰒭"
+          foreground: Commons.Color.popups.text
+          Accessible.name: strings.t("next")
+          enabled: root.player?.canGoNext ?? false
+          onClicked: root.player.next()
+        }
+      }
+
+      Button {
+        width: parent.width
+        text: strings.t("return")
+        foreground: Commons.Color.popups.text
+        enabled: root.player?.canRaise ?? false
+        onClicked: {
+          root.player.raise()
+          root.close()
+        }
+      }
+    }
+  }
+}

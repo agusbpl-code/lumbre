@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+python=python3
+if [[ -x .venv/bin/python ]]; then python=.venv/bin/python; fi
+if [[ ${1:-} == --servidor ]]; then
+  shift
+  exec "$python" app.py "$@"
+fi
+args=(--desktop)
+if [[ -n ${LECTOR_PORT:-} ]]; then args=(--port "$LECTOR_PORT"); fi
+exec {startup_fd}< <(exec "$python" app.py "${args[@]}")
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+trap 'exit 0' INT TERM
+if IFS= read -r -n 32 -t 5 -u "$startup_fd" url; then
+  exec {startup_fd}<&-
+else
+  if (( $? > 128 )); then echo 'El servidor local no confirmó el arranque a tiempo.' >&2; fi
+  exit 1
+fi
+if [[ ! $url =~ ^http://127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] ||
+   (( BASH_REMATCH[1] > 65535 )); then
+  echo 'El servidor local comunicó una dirección inválida.' >&2
+  exit 1
+fi
+if command -v chromium >/dev/null; then
+  chromium --app="$url" &
+else
+  xdg-open "$url" &
+fi
+echo 'El lector está abierto. Para apagar el servidor, pulsá Ctrl+C.'
+wait "$server"

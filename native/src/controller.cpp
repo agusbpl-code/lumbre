@@ -1,0 +1,1786 @@
+#include "controller.h"
+#include "filepicker.h"
+#include "microphoneinput.h"
+#include "portalfilepicker.h"
+#include "voicecommand.h"
+#include "voiceinput.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QDesktopServices>
+#include <QAudioSource>
+#include <QAudioFormat>
+#include <QMediaDevices>
+#include <QIODevice>
+#include <QUuid>
+#include <QtEndian>
+
+#ifdef Q_OS_LINUX
+#include <csignal>
+#include <sys/prctl.h>
+#endif
+
+namespace {
+
+QSettings readerSettings() {
+    return QSettings(QSettings::IniFormat, QSettings::UserScope,
+                     QStringLiteral("Lumbre"), QStringLiteral("lector-native"));
+}
+
+bool validProvider(const QString &provider) {
+    return provider == QStringLiteral("mock") || provider == QStringLiteral("api")
+        || provider == QStringLiteral("chatgpt");
+}
+
+QString modelSetting(const QString &provider) {
+    return QStringLiteral("models/") + provider;
+}
+
+// The launcher waits five seconds for the same line.
+constexpr int defaultReadinessTimeout = 5000;
+
+// Voice conversation tuning. The capture is already mono 16 kHz signed 16-bit,
+// so 6400 bytes are 200 ms and 32000 bytes are one second.
+constexpr int wakeChunkBytes = 6400;
+constexpr int wakeQueueLimit = 25;
+constexpr int questionSilenceMs = 900;
+constexpr int questionNoSpeechMs = 5000;
+constexpr int questionMaximumMs = 13000;
+constexpr int questionLevel = 300;
+
+int averageLevel(const QByteArray &pcm) {
+    const int samples = pcm.size() / 2;
+    if (samples <= 0)
+        return 0;
+    qint64 total = 0;
+    const char *data = pcm.constData();
+    for (int i = 0; i < samples; ++i)
+        total += qAbs(qFromLittleEndian<qint16>(data + 2 * i));
+    return int(total / samples);
+}
+
+int durationMs(int bytes) {
+    return bytes * 1000 / 32000;
+}
+
+} // namespace
+
+Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetworkAccessManager(this)) {
+    auto settings = readerSettings();
+    if (settings.value(QStringLiteral("voiceMode")).toString() == QStringLiteral("cloud"))
+        m_voiceMode = QStringLiteral("cloud");
+    const QString provider = settings.value(QStringLiteral("provider")).toString();
+    if (validProvider(provider))
+        m_provider = provider;
+    m_selectedModel = settings.value(modelSetting(m_provider)).toString();
+
+    const QString root = QString::fromUtf8(LECTOR_ROOT);
+    QString python = root + QStringLiteral("/.venv/bin/python");
+    if (!QFileInfo::exists(python))
+        python = QStringLiteral("python3");
+    m_program = python;
+    m_arguments = {root + QStringLiteral("/app.py"), QStringLiteral("--desktop")};
+    m_directory = root;
+
+    m_server = new QProcess(this);
+    m_server->setProcessChannelMode(QProcess::SeparateChannels);
+#ifdef Q_OS_LINUX
+    // If this window dies without running its destructor (a compositor logout,
+    // SIGKILL), the kernel terminates the service too, so a closed window never
+    // leaves the library locked.
+    m_server->setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGTERM); });
+#endif
+    connect(m_server, &QProcess::readyReadStandardOutput, this, &Controller::readReadiness);
+    connect(m_server, &QProcess::finished, this, [this] {
+        if (m_stopping)
+            return;
+        const QString detail = QString::fromUtf8(m_server->readAllStandardError()).trimmed();
+        fail(detail.isEmpty() ? tr("El servidor local se cerró.") : detail);
+    });
+    connect(m_server, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart && !m_stopping)
+            fail(tr("No se pudo iniciar el servicio local."));
+    });
+
+    m_readyTimeout.setSingleShot(true);
+    m_readyTimeout.setInterval(defaultReadinessTimeout);
+    connect(&m_readyTimeout, &QTimer::timeout, this, [this] {
+        fail(tr("El servidor local no confirmó el arranque a tiempo."));
+    });
+
+    m_narrationRetry.setSingleShot(true);
+    m_narrationRetry.setInterval(500);
+    connect(&m_narrationRetry, &QTimer::timeout, this, &Controller::pumpNarration);
+    // A light periodic catalog read so books imported by another process show
+    // up without touching the open book or its controls.
+    m_libraryRefresh.setInterval(30000);
+    connect(&m_libraryRefresh, &QTimer::timeout, this, &Controller::refreshLibrary);
+    m_questionLimit.setSingleShot(true);
+    connect(&m_questionLimit, &QTimer::timeout, this, &Controller::endVoiceQuestion);
+    m_audioDirectory.setAutoRemove(true);
+    m_filePicker = new PortalFilePicker(this);
+    m_voiceInput = new MicrophoneInput(this);
+    connect(m_voiceInput, &VoiceInput::audioChunk, this, &Controller::onVoiceChunk);
+    connect(m_voiceInput, &VoiceInput::inputError, this, &Controller::onVoiceInputError);
+}
+
+Controller::~Controller() {
+    cancelConversation(false);
+    stopRecording();
+    stopServer();
+}
+
+void Controller::startRecording() {
+    if (!m_ready || m_recording)
+        return;
+    if (m_conversationState != QStringLiteral("waiting")
+        && m_conversationState != QStringLiteral("off"))
+        cancelConversation(true);
+    ++m_revision;
+    QAudioFormat format;
+    format.setSampleRate(16000);
+    format.setChannelCount(1);
+    format.setSampleFormat(QAudioFormat::Int16);
+    const QAudioDevice device = QMediaDevices::defaultAudioInput();
+    if (device.isNull() || !device.isFormatSupported(format)) {
+        setError(tr("No hay un micrófono compatible disponible."));
+        return;
+    }
+    m_pcm.clear();
+    m_audioCapture = new QAudioSource(device, format, this);
+    m_captureDevice = m_audioCapture->start();
+    if (!m_captureDevice) {
+        delete m_audioCapture;
+        m_audioCapture = nullptr;
+        setError(tr("No se pudo iniciar la captura del micrófono."));
+        return;
+    }
+    connect(m_captureDevice, &QIODevice::readyRead, this, [this] {
+        if (!m_captureDevice)
+            return;
+        const QByteArray chunk = m_captureDevice->readAll();
+        constexpr qsizetype maxBytes = 640000; // 20 s at 16 kHz, mono, signed 16-bit.
+        if (m_pcm.size() + chunk.size() > maxBytes) {
+            m_pcm += chunk.left(maxBytes - m_pcm.size());
+            stopRecording();
+            return;
+        }
+        m_pcm += chunk;
+    });
+    m_captureLimit.setSingleShot(true);
+    connect(&m_captureLimit, &QTimer::timeout, this, &Controller::stopRecording);
+    m_captureLimit.start(20000);
+    m_recording = true;
+    emit recordingChanged();
+    setError({});
+}
+
+void Controller::stopRecording() {
+    if (m_captureDevice) {
+        disconnect(m_captureDevice, nullptr, this, nullptr);
+        m_captureDevice->close();
+        m_captureDevice = nullptr;
+    }
+    m_captureLimit.stop();
+    if (m_audioCapture) {
+        m_audioCapture->stop();
+        m_audioCapture->deleteLater();
+        m_audioCapture = nullptr;
+    }
+    if (m_recording) {
+        m_recording = false;
+        emit recordingChanged();
+    }
+    if (!m_pcm.isEmpty() && m_ready) {
+        const int revision = ++m_revision;
+        QProcess *encoder = new QProcess(this);
+        connect(encoder, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, [this, encoder, revision](int code, QProcess::ExitStatus status) {
+            const QByteArray webm = encoder->readAllStandardOutput();
+            const QString failure = QString::fromUtf8(encoder->readAllStandardError()).trimmed();
+            encoder->deleteLater();
+            if (revision != m_revision || !m_ready)
+                return;
+            if (code != 0 || status != QProcess::NormalExit || webm.isEmpty()) {
+                setError(failure.isEmpty() ? tr("No se pudo preparar el audio del micrófono.") : failure);
+                return;
+            }
+            QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/transcribe"))));
+            request.setTransferTimeout(30000);
+            request.setRawHeader("Origin", m_base.toString().toUtf8());
+            QNetworkReply *reply = m_network->post(request, webm);
+            connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
+                reply->deleteLater();
+                if (revision != m_revision || !m_ready)
+                    return;
+                if (reply->error() != QNetworkReply::NoError) {
+                    setError(tr("No se pudo transcribir el audio."));
+                    return;
+                }
+                const QString text = QJsonDocument::fromJson(reply->readAll()).object()
+                                         .value(QStringLiteral("text")).toString();
+                handleTranscript(text);
+                if (m_conversationEnabled && m_mode == QStringLiteral("reading")
+                    && m_conversationState == QStringLiteral("waiting"))
+                    beginConversationListening();
+            });
+        });
+        encoder->start(QStringLiteral("ffmpeg"), {QStringLiteral("-nostdin"), QStringLiteral("-hide_banner"),
+            QStringLiteral("-loglevel"), QStringLiteral("error"), QStringLiteral("-f"), QStringLiteral("s16le"),
+            QStringLiteral("-ar"), QStringLiteral("16000"), QStringLiteral("-ac"), QStringLiteral("1"),
+            QStringLiteral("-i"), QStringLiteral("pipe:0"), QStringLiteral("-c:a"), QStringLiteral("libopus"),
+            QStringLiteral("-f"), QStringLiteral("webm"), QStringLiteral("pipe:1")});
+        connect(encoder, &QProcess::started, encoder, [encoder, pcm = std::move(m_pcm)] {
+            encoder->write(pcm);
+            encoder->closeWriteChannel();
+        });
+    }
+    m_pcm.clear();
+}
+
+void Controller::handleTranscript(const QString &text) {
+    if (!m_ready) {
+        if (m_transcript != text) {
+            m_transcript = text;
+            emit transcriptChanged();
+        }
+        return;
+    }
+
+    const VoiceCommand::OpenRequest request = VoiceCommand::parseOpenCommand(text);
+    if (!request.isCommand) {
+        // Ordinary dictation keeps its previous path: the editable question
+        // field receives the text and nothing is sent automatically.
+        if (m_transcript != text) {
+            m_transcript = text;
+            emit transcriptChanged();
+        }
+        setCommandFeedback({});
+        return;
+    }
+
+    // A command is not dictation: leave the question field (and any selection
+    // inside it) untouched by publishing an empty transcript.
+    if (!m_transcript.isEmpty()) {
+        m_transcript.clear();
+        emit transcriptChanged();
+    }
+
+    const VoiceCommand::Resolution resolution = VoiceCommand::resolveOpen(request, m_library);
+    switch (resolution.status) {
+    case VoiceCommand::Resolution::Match:
+        openBook(resolution.id);
+        setCommandFeedback(tr("Abriendo «%1».").arg(resolution.title));
+        break;
+    case VoiceCommand::Resolution::Ambiguous: {
+        QString names = resolution.candidates.mid(0, 3).join(QStringLiteral(", "));
+        if (resolution.candidates.size() > 3)
+            names += tr(" y %1 más").arg(resolution.candidates.size() - 3);
+        setCommandFeedback(tr("Hay varios libros que coinciden con «%1»: %2. Decí el título completo.")
+                               .arg(resolution.query, names));
+        break;
+    }
+    case VoiceCommand::Resolution::NoMatch:
+        setCommandFeedback(tr("No encontré «%1» en la biblioteca local.").arg(resolution.query));
+        break;
+    case VoiceCommand::Resolution::NoQuery:
+        setCommandFeedback(tr("Decí el título del libro después de «abrí»."));
+        break;
+    case VoiceCommand::Resolution::NoCatalog:
+        setCommandFeedback(tr("La biblioteca local todavía no tiene libros."));
+        break;
+    case VoiceCommand::Resolution::NotACommand:
+        break;
+    }
+}
+
+void Controller::setFilePicker(FilePicker *picker) {
+    m_filePicker = picker;
+}
+
+void Controller::setVoiceInput(VoiceInput *input) {
+    if (!input || input == m_voiceInput)
+        return;
+    cancelConversation(false);
+    disconnect(m_voiceInput, nullptr, this, nullptr);
+    m_voiceInput = input;
+    connect(m_voiceInput, &VoiceInput::audioChunk, this, &Controller::onVoiceChunk);
+    connect(m_voiceInput, &VoiceInput::inputError, this, &Controller::onVoiceInputError);
+    emit conversationChanged();
+}
+
+bool Controller::conversationAvailable() const {
+    return m_ready && m_wakeAvailable && m_voiceInput && m_voiceInput->available();
+}
+
+void Controller::setServerCommand(const QString &program, const QStringList &arguments, const QString &directory) {
+    m_program = program;
+    m_arguments = arguments;
+    m_directory = directory;
+}
+
+void Controller::setReadinessTimeout(int milliseconds) {
+    m_readyTimeout.setInterval(milliseconds);
+}
+
+void Controller::setLibraryRefreshInterval(int milliseconds) {
+    m_libraryRefresh.setInterval(milliseconds);
+}
+
+QString Controller::text() const {
+    return m_parts.value(m_position).toMap().value(QStringLiteral("text")).toString();
+}
+
+int Controller::page() const {
+    return m_parts.value(m_position).toMap().value(QStringLiteral("page")).toInt();
+}
+
+void Controller::start() {
+    if (m_starting || m_ready)
+        return;
+    m_starting = true;
+    m_stopping = false;
+    cancelConversation(false);
+    m_stdout.clear();
+    resetNarration();
+    clearAudio();
+    setError({});
+    setTitle({});
+    setPages(1);
+    setParts({});
+    setPosition(0);
+    setMode(QStringLiteral("loading"));
+    setCommandFeedback({});
+    setHighlight(QStringLiteral("{\"locatable\":false}"));
+
+    m_server->setWorkingDirectory(m_directory);
+    m_server->start(m_program, m_arguments);
+    m_readyTimeout.start();
+}
+
+void Controller::stop() {
+    m_stopping = true;
+    m_starting = false;
+    cancelConversation(false);
+    setReady(false);
+    resetNarration();
+    if (m_backgroundNarration)
+        m_backgroundNarration->abort();
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+    stopServer();
+    emit serverStopped();
+}
+
+void Controller::stopServer() {
+    m_stopping = true;
+    m_readyTimeout.stop();
+    m_libraryRefresh.stop();
+    if (m_libraryReply) {
+        m_libraryReply->abort();
+        m_libraryReply = nullptr;
+    }
+    if (m_highlightReply) {
+        m_highlightReply->abort();
+        m_highlightReply = nullptr;
+    }
+    if (m_server->state() == QProcess::NotRunning)
+        return;
+    m_server->terminate();
+    if (!m_server->waitForFinished(1500)) {
+        m_server->kill();
+        m_server->waitForFinished(500);
+    }
+}
+
+void Controller::readReadiness() {
+    if (m_ready)
+        return;
+    m_stdout += m_server->readAllStandardOutput();
+    const int end = m_stdout.indexOf('\n');
+    if (end < 0)
+        return;
+    const QByteArray line = m_stdout.left(end).trimmed();
+    m_stdout.clear();
+
+    // Only the exact loopback address the server bound is accepted, as the
+    // launcher requires; anything else is a service we do not talk to.
+    static const QRegularExpression address(QStringLiteral("^http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})$"));
+    const auto match = address.match(QString::fromUtf8(line));
+    const int port = match.hasMatch() ? match.captured(1).toInt() : 0;
+    if (port < 1 || port > 65535) {
+        fail(tr("El servidor local comunicó una dirección inválida."));
+        return;
+    }
+
+    m_readyTimeout.stop();
+    m_starting = false;
+    m_base = QUrl(QString::fromUtf8(line));
+    setReady(true);
+    m_libraryRefresh.start();
+    refreshAccountStatus();
+    refreshModels();
+    loadSample();
+}
+
+void Controller::refreshAccountStatus() {
+    if (!m_ready)
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/config"))));
+    request.setTransferTimeout(15000);
+    auto *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (!m_ready || reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonObject config = QJsonDocument::fromJson(reply->readAll()).object();
+        const bool wake = config.value(QStringLiteral("wake")).toBool();
+        if (wake != m_wakeAvailable) {
+            m_wakeAvailable = wake;
+            emit conversationChanged();
+            if (!wake && m_conversationEnabled)
+                cancelConversation(true);
+            else
+                refreshConversationStatus();
+        }
+        const QJsonObject account = config.value(QStringLiteral("chatgpt")).toObject();
+        const QString status = account.value(QStringLiteral("connected")).toBool()
+            ? tr("Conectado: %1").arg(account.value(QStringLiteral("email")).toString())
+            : (account.value(QStringLiteral("available")).toBool()
+                   ? tr("Cuenta de ChatGPT no conectada") : tr("Inicio de sesión no disponible"));
+        if (status != m_accountStatus) {
+            m_accountStatus = status;
+            emit accountStatusChanged();
+        }
+    });
+}
+
+void Controller::loadSample() {
+    refreshLibrary();
+    loadBook(m_bookId);
+}
+
+void Controller::refreshLibrary() {
+    // One catalog request at a time. The periodic timer and an explicit
+    // refresh that overlap share the request already in flight.
+    if (!m_ready || m_libraryReply)
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/books"))));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    m_libraryReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (m_libraryReply == reply)
+            m_libraryReply = nullptr;
+        if (!m_ready || reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonArray books = QJsonDocument::fromJson(reply->readAll()).array();
+        QVariantList loaded;
+        for (const QJsonValue &value : books) {
+            const QJsonObject book = value.toObject();
+            loaded.append(QVariantMap{{QStringLiteral("id"), book.value(QStringLiteral("id")).toString()},
+                                      {QStringLiteral("title"), book.value(QStringLiteral("title")).toString()},
+                                      {QStringLiteral("kind"), book.value(QStringLiteral("kind")).toString()}});
+        }
+        // Replacing the model only when it changed keeps the current combo
+        // selection, the open book and every reader control untouched.
+        if (loaded == m_library)
+            return;
+        m_library = loaded;
+        emit libraryChanged();
+    });
+}
+
+void Controller::openBook(const QString &id) {
+    if (id.isEmpty())
+        return;
+    setCommandFeedback({});
+    if (id == m_bookId)
+        return;
+    cancelConversation(true);
+    ++m_revision;
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+    resetNarration();
+    setMode(QStringLiteral("loading"));
+    setParts({});
+    setHighlight(QStringLiteral("{\"locatable\":false}"));
+    setBookId(id);
+    loadBook(id);
+}
+
+void Controller::loadBook(const QString &id) {
+    const QString path = QStringLiteral("/books/%1").arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            fail(tr("No se pudo abrir el libro."));
+            return;
+        }
+        const QJsonObject book = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonArray parts = book.value(QStringLiteral("parts")).toArray();
+        if (parts.isEmpty()) {
+            fail(tr("El libro de muestra no tiene texto."));
+            return;
+        }
+        QVariantList loaded;
+        for (const QJsonValue &part : parts) {
+            const QJsonObject object = part.toObject();
+            loaded.append(QVariantMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
+                                      {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}});
+        }
+        setBookId(id);
+        setTitle(book.value(QStringLiteral("title")).toString());
+        setPages(qMax(1, book.value(QStringLiteral("pages")).toInt(1)));
+        setParts(loaded);
+        setPosition(qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1));
+        setBookId(id);
+        setFormat(book.value(QStringLiteral("kind")).toString());
+        setPageImageUrl(m_base.resolved(QUrl(QString("/books/%1/page/%2").arg(m_bookId).arg(page()))));
+        setMode(QStringLiteral("paused"));
+        if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
+            m_narrationBook = id;
+            if (book.value(QStringLiteral("narrationSaved")).toBool())
+                m_savedVoices.insert(QStringLiteral("local"));
+            if (book.value(QStringLiteral("cloudNarrationSaved")).toBool())
+                m_savedVoices.insert(QStringLiteral("cloud"));
+            m_narrationSaved = m_savedVoices.contains(m_voiceMode);
+            m_prepareIndex = m_position;
+            emit narrationSaveChanged();
+            pumpNarration();
+        }
+        if (m_format == QStringLiteral("pdf") && !m_textView)
+            requestHighlight(page(), m_position);
+    });
+}
+
+void Controller::saveProgress() {
+    if (!m_ready || m_parts.isEmpty())
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/progress"))));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("id"), m_bookId}, {QStringLiteral("position"), m_position}
+    }).toJson(QJsonDocument::Compact));
+}
+
+void Controller::ask(const QString &question) {
+    const QString prompt = question.trimmed();
+    if (!m_ready || prompt.isEmpty() || prompt.size() > 600 || m_parts.isEmpty())
+        return;
+    setCommandFeedback({});
+    // A written question must not fight the microphone or let its own answer
+    // activate conversation mode again.
+    if (m_conversationState != QStringLiteral("waiting")
+        && m_conversationState != QStringLiteral("off"))
+        cancelConversation(true);
+    const int revision = ++m_revision;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/ask"))));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("id"), m_bookId}, {QStringLiteral("position"), m_position},
+        {QStringLiteral("question"), prompt},
+        {QStringLiteral("provider"), m_provider},
+        {QStringLiteral("model"), m_selectedModel}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
+        reply->deleteLater();
+        if (revision != m_revision || !m_ready)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo responder la pregunta."));
+            return;
+        }
+        m_answer = QJsonDocument::fromJson(reply->readAll()).object()
+                       .value(QStringLiteral("answer")).toString();
+        emit answerChanged();
+        if (!m_answer.isEmpty()) {
+            QNetworkRequest speech(m_base.resolved(QUrl(QStringLiteral("/speak"))));
+            speech.setTransferTimeout(m_voiceMode == QStringLiteral("cloud") ? 45000 : 15000);
+            speech.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+            speech.setRawHeader("Origin", m_base.toString().toUtf8());
+            QNetworkReply *audio = m_network->post(speech, QJsonDocument(QJsonObject{
+                {QStringLiteral("text"), m_answer}, {QStringLiteral("voiceMode"), m_voiceMode}
+            }).toJson(QJsonDocument::Compact));
+            connect(audio, &QNetworkReply::finished, this, [this, audio, revision] {
+                audio->deleteLater();
+                if (revision != m_revision || !m_ready)
+                    return;
+                if (audio->error() != QNetworkReply::NoError) {
+                    const auto detail = QJsonDocument::fromJson(audio->readAll()).object()
+                                            .value(QStringLiteral("error")).toString();
+                    if (!detail.isEmpty())
+                        setError(detail);
+                    return;
+                }
+                const QByteArray wav = audio->readAll();
+                if (!wav.startsWith("RIFF") || !writeAudio(wav))
+                    return;
+                if (!m_hasAudio) {
+                    m_hasAudio = true;
+                    emit hasAudioChanged();
+                }
+                setAudioSource(QUrl::fromLocalFile(m_audioPath));
+                emit audioRequested(m_audioSource);
+            });
+        }
+    });
+}
+
+void Controller::setVoiceMode(const QString &mode) {
+    if ((mode != QStringLiteral("local") && mode != QStringLiteral("cloud")) || mode == m_voiceMode)
+        return;
+
+    cancelConversation(false);
+    if (m_mode == QStringLiteral("reading"))
+        setMode(QStringLiteral("paused"));
+    ++m_revision;
+    m_voiceMode = mode;
+    readerSettings().setValue(QStringLiteral("voiceMode"), mode);
+    m_prefetched.clear();
+    m_prepareIndex = m_position;
+    m_prepareStarted = false;
+    m_prepareFailed = false;
+    m_narrationRetry.stop();
+    m_saveIndex = -1;
+    ++m_saveGeneration;
+    m_narrationSaved = m_savedVoices.contains(mode);
+    if (m_speech) {
+        auto *pending = m_speech.data();
+        m_speech = nullptr;
+        pending->abort();
+    }
+    clearAudio();
+    setError({});
+    emit voiceModeChanged();
+    emit narrationSaveChanged();
+}
+
+void Controller::setProvider(const QString &provider) {
+    if (!validProvider(provider) || m_provider == provider)
+        return;
+    auto settings = readerSettings();
+    settings.setValue(QStringLiteral("provider"), provider);
+    m_provider = provider;
+    m_selectedModel = settings.value(modelSetting(provider)).toString();
+    m_models.clear();
+    emit providerChanged();
+    emit modelsChanged();
+    refreshModels();
+}
+
+void Controller::setSelectedModel(const QString &model) {
+    if (m_selectedModel == model || (!model.isEmpty() && !m_models.contains(model)))
+        return;
+    readerSettings().setValue(modelSetting(m_provider), model);
+    m_selectedModel = model;
+    emit modelsChanged();
+}
+
+void Controller::refreshModels() {
+    const int revision = ++m_modelsRevision;
+    if (!m_ready || m_provider == QStringLiteral("mock"))
+        return;
+
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/models/") + m_provider)));
+    request.setTransferTimeout(25000);
+    auto *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
+        reply->deleteLater();
+        if (!m_ready || revision != m_modelsRevision)
+            return;
+        const auto response = QJsonDocument::fromJson(reply->readAll());
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString detail = response.object().value(QStringLiteral("error")).toString();
+            setError(detail.isEmpty() ? tr("No se pudieron cargar los modelos.") : detail);
+            return;
+        }
+        QStringList models;
+        for (const auto &entry : response.array())
+            models.append(entry.toString());
+        m_models = models;
+        if (!m_models.isEmpty() && !m_selectedModel.isEmpty() && !m_models.contains(m_selectedModel))
+            setSelectedModel({});
+        else
+            emit modelsChanged();
+    });
+}
+
+void Controller::connectChatGPT() {
+    if (!m_ready)
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/auth/start"))));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    auto *reply = m_network->post(request, QByteArrayLiteral("{}"));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo iniciar la conexión con ChatGPT."));
+            return;
+        }
+        const QString url = QJsonDocument::fromJson(reply->readAll()).object()
+                                .value(QStringLiteral("url")).toString();
+        const QUrl parsed(url);
+        if (parsed.scheme() != QStringLiteral("https") || parsed.host() != QStringLiteral("auth.openai.com")) {
+            setError(tr("El servicio devolvió una dirección de inicio de sesión inválida."));
+            return;
+        }
+        if (!QDesktopServices::openUrl(parsed))
+            setError(tr("No se pudo abrir el navegador del sistema."));
+        else
+            m_accountStatus = tr("Esperando autorización en el navegador");
+        emit accountStatusChanged();
+    });
+}
+
+void Controller::disconnectChatGPT() {
+    if (!m_ready)
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/auth/logout"))));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    auto *reply = m_network->post(request, QByteArrayLiteral("{}"));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply->error() == QNetworkReply::NoError) {
+            readerSettings().remove(modelSetting(QStringLiteral("chatgpt")));
+            if (m_provider == QStringLiteral("chatgpt")) {
+                ++m_modelsRevision;
+                m_models.clear();
+                m_selectedModel.clear();
+                emit modelsChanged();
+            }
+        }
+        refreshAccountStatus();
+    });
+}
+
+void Controller::toggle() {
+    if (m_mode == QStringLiteral("reading"))
+        pause();
+    else
+        play();
+}
+
+void Controller::play() {
+    if (!m_ready || m_parts.isEmpty() || m_mode == QStringLiteral("reading"))
+        return;
+    if (m_conversationState == QStringLiteral("question")
+        || m_conversationState == QStringLiteral("thinking")
+        || m_conversationState == QStringLiteral("answering"))
+        cancelConversation(true);
+    if (m_mode == QStringLiteral("finished"))
+        setPosition(0);
+    setError({});
+    setPlaying(false);
+    m_prepareStarted = true;
+    m_prepareFailed = false;
+    setMode(QStringLiteral("reading"));
+    ++m_revision;
+    requestNarration();
+}
+
+void Controller::pause() {
+    if (m_conversationState == QStringLiteral("question")
+        || m_conversationState == QStringLiteral("thinking")
+        || m_conversationState == QStringLiteral("answering")
+        || m_conversationReturnPending) {
+        cancelConversation(true);
+        return;
+    }
+    if (m_mode != QStringLiteral("reading"))
+        return;
+    setMode(QStringLiteral("paused"));
+    // A reply still on its way belongs to the reading that just ended.
+    ++m_revision;
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+}
+
+void Controller::seek(int position) {
+    if (m_parts.isEmpty())
+        return;
+    const int target = qBound(0, position, m_parts.size() - 1);
+    if (target == m_position && m_mode != QStringLiteral("finished"))
+        return;
+    if (m_conversationState != QStringLiteral("waiting")
+        && m_conversationState != QStringLiteral("off"))
+        cancelConversation(true);
+    const bool reading = m_mode == QStringLiteral("reading");
+    setPosition(target);
+    m_prepareIndex = target;
+    ++m_revision;
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+    setMode(reading ? QStringLiteral("reading") : QStringLiteral("paused"));
+    if (reading)
+        requestNarration();
+    else
+        pumpNarration();
+}
+
+void Controller::nextPart() {
+    seek(m_position + 1);
+}
+
+void Controller::previousPart() {
+    seek(m_position - 1);
+}
+
+void Controller::requestNarration() {
+    const int revision = m_revision;
+    const QString spoken = text();
+    if (spoken.isEmpty())
+        return;
+
+    if (m_speech)
+        m_speech->abort();
+    QNetworkReply *reply = postNarration(QStringLiteral("/speak"), m_position, {});
+    m_speech = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
+        reply->deleteLater();
+        if (m_speech == reply)
+            m_speech = nullptr;
+        QTimer::singleShot(0, this, &Controller::pumpNarration);
+        // Cancelled, stale, or no longer reading: the answer belongs to a
+        // narration the window has already left behind.
+        if (revision != m_revision || m_mode != QStringLiteral("reading"))
+            return;
+        const QByteArray wav = reply->readAll();
+        QString error;
+        if (reply->error() != QNetworkReply::NoError) {
+            error = QJsonDocument::fromJson(wav).object().value(QStringLiteral("error")).toString();
+            if (error.isEmpty())
+                error = tr("No se pudo generar la voz. Volvé a pulsar reproducir para reintentar.");
+            m_prepareFailed = true;
+        }
+        else if (!wav.startsWith("RIFF"))
+            error = tr("El servicio local no devolvió audio.");
+        else if (!writeAudio(wav))
+            error = tr("No se pudo preparar el audio.");
+        if (!error.isEmpty()) {
+            audioFailed();
+            setError(error);
+            return;
+        }
+        if (!m_hasAudio) {
+            m_hasAudio = true;
+            emit hasAudioChanged();
+        }
+        setAudioSource(QUrl::fromLocalFile(m_audioPath));
+        emit audioRequested(m_audioSource);
+    });
+}
+
+QNetworkReply *Controller::postNarration(const QString &path, int index, const QString &mode) {
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(mode.isEmpty() && m_voiceMode == QStringLiteral("local") ? 15000 : 60000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QJsonObject payload{{QStringLiteral("id"), m_bookId}, {QStringLiteral("position"), index},
+                        {QStringLiteral("voiceMode"), m_voiceMode}};
+    if (mode.isEmpty())
+        payload.insert(QStringLiteral("text"), text());
+    else
+        payload.insert(QStringLiteral("mode"), mode);
+    return m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+}
+
+void Controller::resetNarration() {
+    m_narrationBook.clear();
+    m_prefetched.clear();
+    m_savedVoices.clear();
+    m_prepareIndex = 0;
+    m_prepareFailed = false;
+    m_prepareStarted = false;
+    m_narrationRetry.stop();
+    m_saveIndex = -1;
+    ++m_saveGeneration;
+    m_narrationSaved = false;
+    emit narrationSaveChanged();
+}
+
+void Controller::toggleSaveNarration() {
+    if (!m_ready || m_narrationBook.isEmpty() || m_narrationSaved)
+        return;
+    ++m_saveGeneration;
+    m_saveIndex = savingNarration() ? -1 : 0;
+    emit narrationSaveChanged();
+    pumpNarration();
+}
+
+void Controller::pumpNarration() {
+    if (!m_ready || m_narrationBook.isEmpty() || m_backgroundNarration || m_speech
+        || m_narrationRetry.isActive() || m_narrationSaved)
+        return;
+
+    const bool saving = savingNarration();
+    if (!saving) {
+        if (m_prepareFailed || (!m_prepareStarted && m_voiceMode == QStringLiteral("cloud")))
+            return;
+        while (m_prepareIndex < size() && m_prefetched.contains(m_prepareIndex))
+            ++m_prepareIndex;
+        if (m_prepareIndex >= size())
+            return;
+    }
+
+    const int index = saving ? m_saveIndex : m_prepareIndex;
+    const QString book = m_narrationBook;
+    const QString voice = m_voiceMode;
+    const int generation = m_saveGeneration;
+    auto *reply = postNarration(QStringLiteral("/narration"), index,
+                                saving ? QStringLiteral("save") : QStringLiteral("prepare"));
+    m_backgroundNarration = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, voice, index, saving, generation] {
+        reply->deleteLater();
+        m_backgroundNarration = nullptr;
+        if (m_ready && book == m_narrationBook && voice == m_voiceMode && generation == m_saveGeneration) {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status == 409) {
+                m_narrationRetry.start();
+            } else if (!saving) {
+                if (reply->error() == QNetworkReply::NoError)
+                    m_prefetched.insert(index);
+                else {
+                    m_prepareFailed = true;
+                    if (voice == QStringLiteral("cloud")) {
+                        const auto detail = QJsonDocument::fromJson(reply->readAll()).object()
+                                                .value(QStringLiteral("error")).toString();
+                        setError(detail.isEmpty() ? tr("No se pudo preparar la voz online.") : detail);
+                    }
+                }
+            } else if (reply->error() != QNetworkReply::NoError) {
+                m_saveIndex = -1;
+                const auto detail = QJsonDocument::fromJson(reply->readAll()).object()
+                                        .value(QStringLiteral("error")).toString();
+                setError(detail.isEmpty() ? tr("No se pudo guardar la narración.") : detail);
+                emit narrationSaveChanged();
+            } else {
+                ++m_saveIndex;
+                if (m_saveIndex == size()) {
+                    m_saveIndex = -1;
+                    m_narrationSaved = true;
+                    m_savedVoices.insert(m_voiceMode);
+                }
+                emit narrationSaveChanged();
+            }
+        }
+        pumpNarration();
+    });
+}
+
+bool Controller::writeAudio(const QByteArray &wav) {
+    if (!m_audioDirectory.isValid())
+        return false;
+    const QString path = m_audioDirectory.filePath(QStringLiteral("speech-%1.wav").arg(m_revision));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(wav) != wav.size())
+        return false;
+    file.close();
+    if (!m_audioPath.isEmpty() && m_audioPath != path)
+        QFile::remove(m_audioPath);
+    m_audioPath = path;
+    return true;
+}
+
+void Controller::clearAudio() {
+    setAudioSource(QUrl());
+    setPlaying(false);
+    if (!m_audioPath.isEmpty()) {
+        QFile::remove(m_audioPath);
+        m_audioPath.clear();
+    }
+}
+
+void Controller::audioStarted() {
+    if (m_conversationState == QStringLiteral("answering")) {
+        if (!m_playing) {
+            setPlaying(true);
+            emit playbackStarted();
+        }
+        return;
+    }
+    if (m_mode != QStringLiteral("reading") || m_playing)
+        return;
+    setPlaying(true);
+    emit playbackStarted();
+}
+
+void Controller::audioFinished() {
+    setPlaying(false);
+    if (m_conversationState == QStringLiteral("answering")) {
+        finishVoiceAnswer();
+        return;
+    }
+    if (m_mode != QStringLiteral("reading"))
+        return;
+    ++m_revision;
+    clearAudio();
+    if (m_position + 1 < m_parts.size()) {
+        setPosition(m_position + 1);
+        requestNarration();
+    } else {
+        setMode(QStringLiteral("finished"));
+    }
+}
+
+void Controller::audioFailed() {
+    if (m_conversationState == QStringLiteral("answering")) {
+        ++m_revision;
+        clearAudio();
+        setMode(QStringLiteral("paused"));
+        setError(tr("No se pudo reproducir la respuesta de voz."));
+        cancelConversation(true);
+        return;
+    }
+    if (m_mode != QStringLiteral("reading"))
+        return;
+    setMode(QStringLiteral("paused"));
+    ++m_revision;
+    clearAudio();
+    setError(tr("No se pudo reproducir la voz."));
+}
+
+void Controller::toggleConversation() {
+    setConversationEnabled(!m_conversationEnabled);
+}
+
+void Controller::setConversationEnabled(bool enabled) {
+    if (enabled == m_conversationEnabled) {
+        refreshConversationStatus();
+        return;
+    }
+    if (!enabled) {
+        const bool answering = m_conversationState == QStringLiteral("answering");
+        cancelConversation(false);
+        if (answering) {
+            ++m_revision;
+            clearAudio();
+        }
+        return;
+    }
+    if (!m_ready) {
+        setConversationStatus(tr("El servicio local todavía no está listo."));
+        return;
+    }
+    if (!m_wakeAvailable) {
+        setError(tr("Falta el modelo local de voz. Ejecutá ./setup.sh --voz e intentá de nuevo."));
+        setConversationStatus(tr("Conversación por voz no disponible: falta el modelo local."));
+        return;
+    }
+    if (!m_voiceInput || !m_voiceInput->available()) {
+        setError(tr("No hay un micrófono compatible disponible."));
+        setConversationStatus(tr("Conversación por voz no disponible: no hay micrófono."));
+        return;
+    }
+    m_conversationEnabled = true;
+    setConversationState(m_mode == QStringLiteral("reading") ? QStringLiteral("listening")
+                                                            : QStringLiteral("waiting"));
+    if (m_mode == QStringLiteral("reading"))
+        beginConversationListening();
+    else
+        refreshConversationStatus();
+    emit conversationChanged();
+}
+
+void Controller::setConversationState(const QString &state) {
+    if (m_conversationState == state)
+        return;
+    m_conversationState = state;
+    emit conversationChanged();
+}
+
+void Controller::setConversationStatus(const QString &status) {
+    if (m_conversationStatus == status)
+        return;
+    m_conversationStatus = status;
+    emit conversationChanged();
+}
+
+void Controller::refreshConversationStatus() {
+    if (!m_conversationEnabled) {
+        setConversationStatus({});
+        return;
+    }
+    if (!m_ready) {
+        setConversationStatus(tr("El servicio local todavía no está listo."));
+        return;
+    }
+    if (!m_wakeAvailable) {
+        setConversationStatus(tr("Falta el modelo local de voz (./setup.sh --voz)."));
+        return;
+    }
+    if (!m_voiceInput || !m_voiceInput->available()) {
+        setConversationStatus(tr("No hay un micrófono compatible disponible."));
+        return;
+    }
+    if (m_conversationState == QStringLiteral("listening")) {
+        setConversationStatus(tr("Escuchando «esperá»…"));
+    } else if (m_conversationState == QStringLiteral("question")) {
+        setConversationStatus(tr("Te escucho. Preguntá…"));
+    } else if (m_conversationState == QStringLiteral("thinking")) {
+        setConversationStatus(tr("Entendiendo la pregunta…"));
+    } else if (m_conversationState == QStringLiteral("answering")) {
+        setConversationStatus(tr("Respondiendo…"));
+    } else if (m_mode == QStringLiteral("finished")) {
+        setConversationStatus(tr("La lectura terminó. La conversación queda lista."));
+    } else {
+        setConversationStatus(tr("Conversación activada. Reproducí para escuchar «esperá»."));
+    }
+}
+
+void Controller::syncConversationWithMode() {
+    if (!m_conversationEnabled)
+        return;
+    if (m_mode == QStringLiteral("reading")) {
+        if (m_conversationState == QStringLiteral("waiting")
+            || m_conversationState == QStringLiteral("off"))
+            beginConversationListening();
+    } else if (m_conversationState == QStringLiteral("listening")) {
+        endConversationListening();
+    } else if (m_conversationState == QStringLiteral("waiting")
+               || m_conversationState == QStringLiteral("off")) {
+        refreshConversationStatus();
+    }
+}
+
+void Controller::beginConversationListening() {
+    if (!m_conversationEnabled || !m_ready || m_mode != QStringLiteral("reading"))
+        return;
+    if (m_conversationState == QStringLiteral("listening") && m_voiceInput && m_voiceInput->running())
+        return;
+    if (!m_wakeAvailable || !m_voiceInput || !m_voiceInput->available()) {
+        setConversationState(QStringLiteral("waiting"));
+        refreshConversationStatus();
+        return;
+    }
+
+    cancelWakeRequest();
+    m_wakeBuffer.clear();
+    m_wakeQueue.clear();
+    m_questionPcm.clear();
+    m_questionElapsedMs = 0;
+    m_questionSilenceMs = 0;
+    m_questionHeardSpeech = false;
+    m_questionLimit.stop();
+    m_wakeSession = QString::fromLatin1(QUuid::createUuid().toRfc4122().toHex());
+    ++m_conversationEpoch;
+
+    if (!m_voiceInput->start()) {
+        m_voiceInput->stop();
+        stopWakeSession();
+        setError(tr("No se pudo iniciar el micrófono para la conversación por voz."));
+        m_conversationEnabled = false;
+        setConversationState(QStringLiteral("off"));
+        setConversationStatus(tr("No se pudo iniciar el micrófono."));
+        return;
+    }
+    setConversationState(QStringLiteral("listening"));
+    refreshConversationStatus();
+}
+
+void Controller::endConversationListening() {
+    ++m_conversationEpoch;
+    m_questionLimit.stop();
+    cancelWakeRequest();
+    m_wakeBuffer.clear();
+    m_wakeQueue.clear();
+    if (m_voiceInput)
+        m_voiceInput->stop();
+    stopWakeSession();
+    if (m_conversationState == QStringLiteral("listening"))
+        setConversationState(QStringLiteral("waiting"));
+    refreshConversationStatus();
+}
+
+void Controller::cancelConversation(bool keepEnabled) {
+    ++m_conversationEpoch;
+    m_questionLimit.stop();
+    cancelWakeRequest();
+    m_wakeBuffer.clear();
+    m_wakeQueue.clear();
+    m_questionPcm.clear();
+    m_questionElapsedMs = 0;
+    m_questionSilenceMs = 0;
+    m_questionHeardSpeech = false;
+    if (m_voiceInput)
+        m_voiceInput->stop();
+    stopWakeSession();
+    m_conversationReturnPending = false;
+    m_conversationBook.clear();
+    m_conversationPosition = 0;
+    if (!keepEnabled) {
+        m_conversationEnabled = false;
+        setConversationState(QStringLiteral("off"));
+        setConversationStatus({});
+    } else {
+        setConversationState(QStringLiteral("waiting"));
+        refreshConversationStatus();
+    }
+}
+
+void Controller::cancelWakeRequest() {
+    if (!m_wakeReply)
+        return;
+    QNetworkReply *reply = m_wakeReply;
+    m_wakeReply = nullptr;
+    disconnect(reply, nullptr, this, nullptr);
+    reply->abort();
+    reply->deleteLater();
+}
+
+void Controller::stopWakeSession() {
+    if (m_wakeSession.isEmpty())
+        return;
+    const QString session = m_wakeSession;
+    m_wakeSession.clear();
+    if (!m_ready || m_base.isEmpty())
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/wake/stop"))));
+    request.setTransferTimeout(3000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("session"), session}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+}
+
+void Controller::onVoiceChunk(const QByteArray &pcm) {
+    if (!m_conversationEnabled || pcm.isEmpty())
+        return;
+    if (m_conversationState == QStringLiteral("listening")) {
+        m_wakeBuffer += pcm;
+        while (m_wakeBuffer.size() >= wakeChunkBytes) {
+            m_wakeQueue.append(m_wakeBuffer.left(wakeChunkBytes));
+            m_wakeBuffer.remove(0, wakeChunkBytes);
+        }
+        while (m_wakeQueue.size() > wakeQueueLimit)
+            m_wakeQueue.removeFirst();
+        pumpWake();
+    } else if (m_conversationState == QStringLiteral("question")) {
+        handleQuestionChunk(pcm);
+    }
+}
+
+void Controller::onVoiceInputError(const QString &message) {
+    const bool interrupted = m_conversationReturnPending
+        || m_conversationState == QStringLiteral("question")
+        || m_conversationState == QStringLiteral("thinking")
+        || m_conversationState == QStringLiteral("answering");
+    if (interrupted) {
+        ++m_revision;
+        if (m_speech) {
+            m_speech->abort();
+            m_speech = nullptr;
+        }
+        clearAudio();
+        setMode(QStringLiteral("paused"));
+    }
+    cancelConversation(false);
+    setError(message.isEmpty() ? tr("Se desconectó el micrófono durante la conversación.") : message);
+}
+
+void Controller::pumpWake() {
+    if (m_wakeReply || m_wakeQueue.isEmpty() || !m_ready || m_wakeSession.isEmpty()
+        || m_conversationState != QStringLiteral("listening"))
+        return;
+    const int epoch = m_conversationEpoch;
+    const QByteArray chunk = m_wakeQueue.takeFirst();
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/wake"))));
+    request.setTransferTimeout(5000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/octet-stream"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    request.setRawHeader("X-Wake-Session", m_wakeSession.toUtf8());
+    QNetworkReply *reply = m_network->post(request, chunk);
+    m_wakeReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, epoch] {
+        reply->deleteLater();
+        if (m_wakeReply == reply)
+            m_wakeReply = nullptr;
+        if (!m_ready || epoch != m_conversationEpoch
+            || m_conversationState != QStringLiteral("listening")) {
+            pumpWake();
+            return;
+        }
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo escuchar la palabra de activación."));
+            endConversationListening();
+            return;
+        }
+        const bool wake = QJsonDocument::fromJson(reply->readAll()).object()
+                              .value(QStringLiteral("wake")).toBool();
+        if (wake)
+            beginVoiceQuestion();
+        else
+            pumpWake();
+    });
+}
+
+void Controller::beginVoiceQuestion() {
+    if (m_conversationState != QStringLiteral("listening")
+        || !m_conversationEnabled || m_mode != QStringLiteral("reading")) {
+        endConversationListening();
+        return;
+    }
+    m_conversationBook = m_bookId;
+    m_conversationPosition = m_position;
+    m_conversationReturnPending = true;
+    ++m_conversationEpoch;
+    cancelWakeRequest();
+    m_wakeBuffer.clear();
+    m_wakeQueue.clear();
+    stopWakeSession();
+    m_questionPcm.clear();
+    m_questionElapsedMs = 0;
+    m_questionSilenceMs = 0;
+    m_questionHeardSpeech = false;
+
+    ++m_revision;
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+    setError({});
+    setConversationState(QStringLiteral("question"));
+    setMode(QStringLiteral("paused"));
+    refreshConversationStatus();
+    m_questionLimit.start(questionMaximumMs + 1000);
+}
+
+void Controller::handleQuestionChunk(const QByteArray &pcm) {
+    if (m_conversationState != QStringLiteral("question") || pcm.isEmpty())
+        return;
+    m_questionPcm += pcm;
+    m_questionElapsedMs += durationMs(pcm.size());
+    if (averageLevel(pcm) >= questionLevel) {
+        m_questionHeardSpeech = true;
+        m_questionSilenceMs = 0;
+        setConversationStatus(tr("Escuchando la pregunta…"));
+    } else if (m_questionHeardSpeech) {
+        m_questionSilenceMs += durationMs(pcm.size());
+    }
+
+    if (m_questionHeardSpeech && m_questionSilenceMs >= questionSilenceMs) {
+        endVoiceQuestion();
+        return;
+    }
+    if (!m_questionHeardSpeech && m_questionElapsedMs >= questionNoSpeechMs) {
+        m_questionPcm.clear();
+        endConversationListening();
+        resumeAfterConversation();
+        return;
+    }
+    if (m_questionElapsedMs >= questionMaximumMs)
+        endVoiceQuestion();
+}
+
+void Controller::endVoiceQuestion() {
+    if (m_conversationState != QStringLiteral("question"))
+        return;
+    m_questionLimit.stop();
+    if (m_voiceInput)
+        m_voiceInput->stop();
+    ++m_conversationEpoch;
+    const int epoch = m_conversationEpoch;
+    const QByteArray pcm = m_questionPcm;
+    m_questionPcm.clear();
+    m_questionElapsedMs = 0;
+    m_questionSilenceMs = 0;
+    m_questionHeardSpeech = false;
+    m_wakeBuffer.clear();
+    m_wakeQueue.clear();
+    stopWakeSession();
+    if (pcm.isEmpty()) {
+        setError(tr("No se escuchó una pregunta."));
+        cancelConversation(true);
+        return;
+    }
+    setConversationState(QStringLiteral("thinking"));
+    refreshConversationStatus();
+    requestQuestionTranscription(pcm, epoch);
+}
+
+void Controller::requestQuestionTranscription(const QByteArray &pcm, int epoch) {
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/transcribe/pcm"))));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/octet-stream"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, pcm);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, epoch] {
+        reply->deleteLater();
+        if (!m_ready || epoch != m_conversationEpoch
+            || m_conversationState != QStringLiteral("thinking"))
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo entender la pregunta."));
+            cancelConversation(true);
+            return;
+        }
+        const QString question = QJsonDocument::fromJson(reply->readAll()).object()
+                                     .value(QStringLiteral("text")).toString().trimmed();
+        if (question.isEmpty()) {
+            setError(tr("No se entendió la pregunta."));
+            cancelConversation(true);
+            return;
+        }
+        askByVoice(question, epoch);
+    });
+}
+
+void Controller::askByVoice(const QString &question, int epoch) {
+    if (!m_ready || epoch != m_conversationEpoch
+        || m_conversationState != QStringLiteral("thinking"))
+        return;
+    const int revision = ++m_revision;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/ask"))));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("id"), m_conversationBook},
+        {QStringLiteral("position"), m_conversationPosition},
+        {QStringLiteral("question"), question},
+        {QStringLiteral("provider"), m_provider},
+        {QStringLiteral("model"), m_selectedModel}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, epoch, revision] {
+        reply->deleteLater();
+        if (!m_ready || epoch != m_conversationEpoch || revision != m_revision
+            || m_conversationState != QStringLiteral("thinking"))
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo responder la pregunta por voz."));
+            cancelConversation(true);
+            return;
+        }
+        const QString answer = QJsonDocument::fromJson(reply->readAll()).object()
+                                   .value(QStringLiteral("answer")).toString();
+        if (answer.isEmpty()) {
+            setError(tr("La respuesta de voz quedó vacía."));
+            cancelConversation(true);
+            return;
+        }
+        m_answer = answer;
+        emit answerChanged();
+
+        setConversationState(QStringLiteral("answering"));
+        refreshConversationStatus();
+        QNetworkRequest speech(m_base.resolved(QUrl(QStringLiteral("/speak"))));
+        speech.setTransferTimeout(m_voiceMode == QStringLiteral("cloud") ? 45000 : 15000);
+        speech.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        speech.setRawHeader("Origin", m_base.toString().toUtf8());
+        QNetworkReply *audio = m_network->post(speech, QJsonDocument(QJsonObject{
+            {QStringLiteral("text"), answer}, {QStringLiteral("voiceMode"), m_voiceMode}
+        }).toJson(QJsonDocument::Compact));
+        connect(audio, &QNetworkReply::finished, this, [this, audio, epoch, revision] {
+            audio->deleteLater();
+            if (!m_ready || epoch != m_conversationEpoch || revision != m_revision
+                || m_conversationState != QStringLiteral("answering"))
+                return;
+            const QByteArray wav = audio->readAll();
+            if (audio->error() != QNetworkReply::NoError || !wav.startsWith("RIFF")
+                || !writeAudio(wav)) {
+                setError(tr("No se pudo generar la respuesta de voz."));
+                cancelConversation(true);
+                return;
+            }
+            if (!m_hasAudio) {
+                m_hasAudio = true;
+                emit hasAudioChanged();
+            }
+            setAudioSource(QUrl::fromLocalFile(m_audioPath));
+            emit audioRequested(m_audioSource);
+        });
+    });
+}
+
+void Controller::finishVoiceAnswer() {
+    if (m_conversationState != QStringLiteral("answering"))
+        return;
+    ++m_revision;
+    clearAudio();
+    resumeAfterConversation();
+}
+
+void Controller::resumeAfterConversation() {
+    if (!m_conversationReturnPending) {
+        refreshConversationStatus();
+        return;
+    }
+    const bool valid = m_conversationEnabled && m_ready
+        && m_mode == QStringLiteral("paused") && m_bookId == m_conversationBook
+        && m_error.isEmpty();
+    m_conversationReturnPending = false;
+    if (!valid) {
+        setConversationState(m_conversationEnabled ? QStringLiteral("waiting")
+                                                   : QStringLiteral("off"));
+        refreshConversationStatus();
+        return;
+    }
+    const int position = m_conversationPosition;
+    setConversationState(QStringLiteral("waiting"));
+    ++m_revision;
+    setError({});
+    if (position != m_position)
+        setPosition(position);
+    setMode(QStringLiteral("reading"));
+    requestNarration();
+}
+
+void Controller::fail(const QString &message) {
+    cancelConversation(false);
+    setError(message);
+    setMode(QStringLiteral("error"));
+    setReady(false);
+    m_starting = false;
+    ++m_revision;
+    if (m_speech) {
+        m_speech->abort();
+        m_speech = nullptr;
+    }
+    clearAudio();
+    stopServer();
+}
+
+void Controller::setMode(const QString &mode) {
+    if (m_mode == mode)
+        return;
+    m_mode = mode;
+    emit modeChanged();
+    syncConversationWithMode();
+}
+
+void Controller::setTitle(const QString &title) {
+    if (m_title == title)
+        return;
+    m_title = title;
+    emit titleChanged();
+}
+
+void Controller::setParts(const QVariantList &parts) {
+    m_parts = parts;
+    emit sizeChanged();
+    emit textChanged();
+    emit pageChanged();
+}
+
+void Controller::setPosition(int position) {
+    if (m_position == position)
+        return;
+    m_position = position;
+    emit positionChanged();
+    emit textChanged();
+    emit pageChanged();
+    setPageImageUrl(m_base.resolved(QUrl(QString("/books/%1/page/%2").arg(m_bookId).arg(page()))));
+    saveProgress();
+    if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
+        requestHighlight(page(), m_position);
+}
+
+void Controller::setPages(int pages) {
+    if (m_pages == pages)
+        return;
+    m_pages = pages;
+    emit pagesChanged();
+}
+
+void Controller::setError(const QString &error) {
+    if (m_error == error)
+        return;
+    m_error = error;
+    emit errorChanged();
+}
+
+void Controller::setReady(bool ready) {
+    if (m_ready == ready)
+        return;
+    m_ready = ready;
+    emit readyChanged();
+    emit conversationChanged();
+}
+
+void Controller::setPlaying(bool playing) {
+    if (m_playing == playing)
+        return;
+    m_playing = playing;
+    emit playingChanged();
+}
+
+void Controller::setAudioSource(const QUrl &source) {
+    if (m_audioSource == source)
+        return;
+    m_audioSource = source;
+    emit audioSourceChanged();
+}
+
+void Controller::setTextView(bool textView) {
+    if (m_textView == textView)
+        return;
+    m_textView = textView;
+    emit textViewChanged();
+    if (m_format == QStringLiteral("pdf") && !m_parts.isEmpty()) {
+        if (textView)
+            setHighlight(QStringLiteral("{\"locatable\":false}"));
+        else
+            requestHighlight(page(), m_position);
+    }
+}
+
+void Controller::setFormat(const QString &format) {
+    if (m_format == format)
+        return;
+    m_format = format;
+    emit formatChanged();
+}
+
+void Controller::setPageImageUrl(const QUrl &url) {
+    if (m_pageImageUrl == url)
+        return;
+    m_pageImageUrl = url;
+    emit pageImageUrlChanged();
+}
+
+void Controller::setBookId(const QString &id) {
+    if (m_bookId == id)
+        return;
+    m_bookId = id;
+    emit bookIdChanged();
+}
+
+void Controller::setCommandFeedback(const QString &feedback) {
+    if (m_commandFeedback == feedback)
+        return;
+    m_commandFeedback = feedback;
+    emit commandFeedbackChanged();
+}
+
+void Controller::toggleFollowReader() {
+    m_followReader = !m_followReader;
+    emit followReaderChanged();
+    if (m_followReader && m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
+        requestHighlight(page(), m_position);
+}
+
+void Controller::setHighlight(const QString &highlight) {
+    if (m_highlight == highlight)
+        return;
+    m_highlight = highlight;
+    emit highlightChanged();
+}
+
+void Controller::requestHighlight(int page, int position) {
+    if (!m_ready || m_format != QStringLiteral("pdf") || m_textView || m_parts.isEmpty()) {
+        setHighlight(QStringLiteral("{\"locatable\":false}"));
+        return;
+    }
+    if (m_highlightReply) {
+        m_highlightReply->abort();
+        m_highlightReply = nullptr;
+    }
+    QUrl url = m_base.resolved(QUrl(QString("/books/%1/page/%2/locate?position=%3")
+        .arg(m_bookId).arg(page).arg(position)));
+    QNetworkRequest request(url);
+    request.setTransferTimeout(15000);
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    m_highlightReply = m_network->get(request);
+    connect(m_highlightReply, &QNetworkReply::finished, this, [this] {
+        QNetworkReply *reply = m_highlightReply;
+        m_highlightReply = nullptr;
+        reply->deleteLater();
+        if (!m_ready)
+            return;
+        setHighlight(QString::fromUtf8(reply->readAll()));
+    });
+}
+
+void Controller::toggleTextView() {
+    setTextView(!m_textView);
+}
+
+void Controller::importBook() {
+    if (!m_ready)
+        return;
+    if (!m_filePicker) {
+        fail(tr("No hay seleccionador de archivos disponible."));
+        return;
+    }
+    m_filePicker->pickFile([this](const QString &path) {
+        if (path.isEmpty())
+            return;
+        QMetaObject::invokeMethod(this, [this, path] { importBook(path); });
+    });
+}
+
+void Controller::importBook(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setError(tr("No se pudo leer el archivo seleccionado."));
+        return;
+    }
+    const QByteArray data = file.readAll();
+    file.close();
+    const QString name = QFileInfo(path).fileName();
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/import"))));
+    request.setTransferTimeout(15000);
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/octet-stream"));
+    request.setRawHeader("X-Book-Name", QUrl::toPercentEncoding(name));
+    QNetworkReply *reply = m_network->post(request, data);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (!m_ready)
+            return;
+        const auto response = QJsonDocument::fromJson(reply->readAll()).object();
+        if (reply->error() != QNetworkReply::NoError) {
+            const auto detail = response.value(QStringLiteral("error")).toString();
+            setError(detail.isEmpty() ? tr("No se pudo importar el libro.") : detail);
+            return;
+        }
+        const QString id = response.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) {
+            setError(tr("El servicio no devolvió el libro importado."));
+            return;
+        }
+        setError({});
+        refreshLibrary();
+        openBook(id);
+    });
+}

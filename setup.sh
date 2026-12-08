@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+voice=false
+if [[ ${1:-} == --voz ]]; then
+  voice=true
+elif [[ $# -ne 0 ]]; then
+  echo "Uso: ./setup.sh [--voz]" >&2
+  exit 2
+fi
+for command in python3 pdftotext pdftoppm espeak-ng curl; do
+  command -v "$command" >/dev/null || {
+    echo "Falta $command. En Arch: sudo pacman -S --needed python poppler espeak-ng chromium curl" >&2
+    exit 1
+  }
+done
+python3 -m venv .venv
+.venv/bin/python -m pip install 'PyJWT[crypto]>=2.10,<3'
+if "$voice"; then
+  for command in ffmpeg curl unzip; do
+    command -v "$command" >/dev/null || {
+      echo "Falta $command. En Arch: sudo pacman -S --needed ffmpeg curl unzip" >&2
+      exit 1
+    }
+  done
+  .venv/bin/python -m pip install 'vosk==0.3.45'
+  directory="${LECTOR_DATA:-$HOME/.local/share/lector-omarchy}"
+  model="vosk-model-small-es-0.42"
+  mkdir -p "$directory"
+  if [[ ! -d "$directory/$model" ]]; then
+    temporary="$(mktemp -d)"
+    trap 'rm -rf -- "$temporary"' EXIT
+    curl --fail --location --retry 2 "https://alphacephei.com/vosk/models/$model.zip" -o "$temporary/model.zip"
+    unzip -q "$temporary/model.zip" -d "$temporary"
+    mv -- "$temporary/$model" "$directory/$model"
+  fi
+fi
+echo 'Lector listo. Ejecutá ./lector.'

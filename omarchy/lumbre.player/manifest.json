@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "lumbre.player",
+  "name": "Lumbre",
+  "version": "1.0.0",
+  "author": "Lumbre",
+  "description": "Controls Lumbre audiobook playback",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Lumbre",
+    "description": "Play, pause and return to the document",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,817 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+import QtMultimedia
+
+ApplicationWindow {
+    id: win
+    width: 920
+    height: 660
+    minimumWidth: 560
+    minimumHeight: 420
+    visible: true
+    title: backend.title.length > 0 ? backend.title : qsTr("Lumbre")
+    color: theme.background
+    onWidthChanged: refreshHighlightGeometry()
+    onHeightChanged: refreshHighlightGeometry()
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    property bool focusMode: false
+    property bool barControlsAvailable: false
+    readonly property bool readerShortcuts: backend.size > 0 && !question.activeFocus && !library.popup.visible
+                                           && !settingsDialog.opened && !help.opened
+
+    readonly property bool pdfNavigationEnabled: readerShortcuts && view.showingPdf
+
+    component IconButton: ToolButton {
+        required property string glyph
+        property bool followed: false
+        display: AbstractButton.IconOnly
+        icon.source: "qrc:/icons/" + glyph + ".svg"
+        icon.width: 22
+        icon.height: 22
+        Layout.preferredWidth: 44
+        Layout.minimumWidth: 44
+        Layout.preferredHeight: 44
+        Material.roundedScale: theme.radius
+        focusPolicy: Qt.TabFocus
+        Accessible.name: text
+        ToolTip.visible: hovered
+        ToolTip.delay: 400
+        ToolTip.text: text
+        background: Rectangle {
+            radius: theme.radius
+            color: followed ? theme.accent : "transparent"
+            opacity: down ? 0.75 : 1
+            border.width: 0
+        }
+    }
+
+    function statusLabel(mode) {
+        switch (mode) {
+        case "loading": return qsTr("Abriendo la biblioteca local…")
+        case "reading": return qsTr("Leyendo")
+        case "finished": return qsTr("Lectura finalizada")
+        case "error": return qsTr("Sin conexión")
+        default: return qsTr("En pausa")
+        }
+    }
+
+    // Índice del libro abierto en el selector de la biblioteca.
+    function indexOfBook(id) {
+        for (let i = 0; i < backend.library.length; ++i)
+            if (backend.library[i] && backend.library[i].id === id)
+                return i;
+        return 0;
+    }
+
+    function parsedHighlight() {
+        try {
+            const value = backend.highlight;
+            return value ? JSON.parse(value) : ({ locatable: false });
+        } catch (error) {
+            // A stale or non-JSON response must not break the reader UI.
+            return { locatable: false };
+        }
+    }
+
+    // Geometría del rectángulo de resaltado sobre la página PDF, en
+    // coordenadas de contenido del Flickable (se mueve con el desplazamiento).
+    function refreshHighlightGeometry() {
+        const h = parsedHighlight();
+        if (!h || !h.locatable || !view.showingPdf) {
+            highlightOverlay.visible = false;
+            return;
+        }
+        const rect = h;
+        if (rect.imageWidth <= 0 || pageImage.sourceSize.width <= 0) {
+            highlightOverlay.visible = false;
+            return;
+        }
+        const scale = pageImage.width / rect.imageWidth;
+        const rx = rect.x * scale, ry = rect.y * scale;
+        const rw = rect.width * scale, rh = rect.height * scale;
+        const readingX = (view.contentWidth - reading.width) / 2;
+        highlightOverlay.x = readingX + rx;
+        highlightOverlay.y = view.pageMargin + ry;
+        highlightOverlay.width = rw;
+        highlightOverlay.height = rh;
+        highlightOverlay.visible = true;
+    }
+
+    // Centra el pasaje resaltado en el viewport. Respeta el zoom actual y el
+    // modo foco; no lucha contra el desplazamiento manual salvo al cambiar de
+    // fragmento, que es cuando el modo seguir lector debe actuar.
+    function centerHighlight() {
+        if (!backend.followReader) return;
+        const h = parsedHighlight();
+        if (!h || !h.locatable || !view.showingPdf) return;
+        const rect = h;
+        if (rect.imageWidth <= 0 || pageImage.sourceSize.width <= 0) return;
+        const scale = pageImage.width / rect.imageWidth;
+        const rx = rect.x * scale, ry = rect.y * scale;
+        const rw = rect.width * scale, rh = rect.height * scale;
+        const readingX = (view.contentWidth - reading.width) / 2;
+        const cx = readingX + rx;
+        const cy = view.pageMargin + ry;
+        let tx = cx + rw / 2 - view.width / 2;
+        let ty = cy + rh / 2 - view.height / 2;
+        tx = Math.max(0, Math.min(view.contentWidth - view.width, tx));
+        ty = Math.max(0, Math.min(view.contentHeight - view.height, ty));
+        view.contentX = tx;
+        view.contentY = ty;
+    }
+
+    Shortcut {
+        sequence: "Ctrl+M"
+        enabled: win.barControlsAvailable && backend.ready && !settingsDialog.opened
+        onActivated: win.hide()
+    }
+    Shortcut { sequence: "Ctrl+,"; onActivated: settingsDialog.opened ? settingsDialog.close() : settingsDialog.open() }
+    Shortcut { sequence: "Space"; enabled: !settingsDialog.opened; onActivated: backend.toggle() }
+    Shortcut { sequence: "Right"; enabled: !settingsDialog.opened; onActivated: backend.nextPart() }
+    Shortcut { sequence: "Down"; enabled: !settingsDialog.opened; onActivated: backend.nextPart() }
+    Shortcut { sequence: "Left"; enabled: !settingsDialog.opened; onActivated: backend.previousPart() }
+    Shortcut { sequence: "Up"; enabled: !settingsDialog.opened; onActivated: backend.previousPart() }
+    Shortcut { sequence: "Q"; enabled: !settingsDialog.opened; onActivated: Qt.quit() }
+    Shortcut { sequence: "?"; enabled: !settingsDialog.opened; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Ctrl+Return"; enabled: !settingsDialog.opened; onActivated: backend.ask(question.text) }
+    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !settingsDialog.opened; onActivated: backend.toggleConversation() }
+
+    Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(-1, 0) }
+    Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(0, 1) }
+    Shortcut { sequence: "K"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(0, -1) }
+    Shortcut { sequence: "L"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(1, 0) }
+
+    Shortcut { sequence: "+"; enabled: win.readerShortcuts; onActivated: view.changeZoom(1) }
+    Shortcut { sequence: "-"; enabled: win.readerShortcuts; onActivated: view.changeZoom(-1) }
+    Shortcut { sequence: "0"; enabled: win.readerShortcuts; onActivated: view.setZoom(0) }
+    Shortcut {
+        sequence: "Z"
+        enabled: win.readerShortcuts
+        autoRepeat: false
+        onActivated: win.focusMode = !win.focusMode
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: win.focusMode && !help.opened && !settingsDialog.opened
+        onActivated: win.focusMode = false
+    }
+
+    Shortcut {
+        sequence: "F"
+        enabled: win.readerShortcuts
+        onActivated: backend.toggleFollowReader()
+    }
+
+    // Loading a MediaPlayer starts FFmpeg's backend, which probes hardware
+    // decoders on the GUI thread, so it waits for the first narration. Once
+    // loaded it stays loaded and follows audioSource.
+    Loader {
+        id: audio
+        active: backend.hasAudio
+        sourceComponent: Item {
+            MediaPlayer {
+                id: player
+                source: backend.audioSource
+                autoPlay: true
+                audioOutput: AudioOutput { volume: 1 }
+                onSourceChanged: if (source.toString() !== "") play()
+                onPlaybackStateChanged: if (playbackState === MediaPlayer.PlayingState) backend.audioStarted()
+                onMediaStatusChanged: if (mediaStatus === MediaPlayer.EndOfMedia) backend.audioFinished()
+                // Clearing the source on pause or seek is not a playback failure.
+                onErrorOccurred: if (source.toString() !== "") backend.audioFailed()
+            }
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        Rectangle {
+            Layout.fillWidth: true
+            objectName: "toolbar"
+            visible: !win.focusMode
+            implicitHeight: toolbar.implicitHeight + 16
+            color: theme.colors.lighter_background || theme.background
+
+            RowLayout {
+                id: toolbar
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 4
+
+                ComboBox {
+                    id: library
+                    objectName: "library"
+                    model: backend.library
+                    textRole: "title"
+                    currentIndex: indexOfBook(backend.bookId)
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Accessible.name: qsTr("Biblioteca")
+                    ToolTip.visible: hovered && currentText.length > 0
+                    ToolTip.delay: 400
+                    ToolTip.text: currentText
+                    onActivated: backend.openBook(model[currentIndex].id)
+                }
+
+                IconButton {
+                    objectName: "import"
+                    glyph: "import"
+                    text: qsTr("Importar")
+                    enabled: backend.ready
+                    onClicked: backend.importBook()
+                }
+
+                IconButton {
+                    objectName: "textMode"
+                    glyph: backend.textView ? "page" : "text"
+                    text: backend.textView ? qsTr("Ver página") : qsTr("Ver texto")
+                    visible: backend.format === "pdf" && backend.size > 0
+                    enabled: backend.ready
+                    onClicked: backend.toggleTextView()
+                }
+
+                IconButton {
+                    objectName: "zoomOut"
+                    glyph: "zoom-out"
+                    text: qsTr("Alejar (-)")
+                    enabled: backend.size > 0 && view.zoomLevel > view.minimumZoom
+                    onClicked: view.changeZoom(-1)
+                }
+
+                IconButton {
+                    objectName: "zoomIn"
+                    glyph: "zoom-in"
+                    text: qsTr("Acercar (+)")
+                    enabled: backend.size > 0 && view.zoomLevel < view.maximumZoom
+                    onClicked: view.changeZoom(1)
+                }
+
+                IconButton {
+                    objectName: "zoomReset"
+                    glyph: "zoom-reset"
+                    text: qsTr("Restablecer zoom (0)")
+                    enabled: backend.size > 0 && view.zoomLevel !== 0
+                    onClicked: view.setZoom(0)
+                }
+
+                IconButton {
+                    objectName: "followReader"
+                    glyph: "follow"
+                    text: backend.followReader ? qsTr("Dejar de seguir lector") : qsTr("Seguir lector")
+                    followed: backend.followReader
+                    icon.color: backend.followReader ? theme.accentForeground : theme.foreground
+                    enabled: backend.size > 0 && backend.format === "pdf" && !backend.textView
+                    onClicked: backend.toggleFollowReader()
+                }
+
+                IconButton {
+                    objectName: "focusMode"
+                    glyph: "focus"
+                    text: qsTr("Modo foco (Z)")
+                    enabled: backend.size > 0
+                    onClicked: win.focusMode = true
+                }
+
+                IconButton {
+                    objectName: "previous"
+                    glyph: "previous"
+                    text: qsTr("Fragmento anterior")
+                    enabled: backend.position > 0
+                    onClicked: backend.previousPart()
+                }
+
+                IconButton {
+                    id: playButton
+                    objectName: "play"
+                    glyph: backend.mode === "reading" ? "pause" : "play"
+                    text: backend.mode === "reading" ? qsTr("Pausar") : qsTr("Reproducir")
+                    ToolTip.text: text + " · " + win.statusLabel(backend.mode)
+                    enabled: backend.ready && backend.size > 0
+                    icon.color: enabled ? theme.accentForeground : theme.foreground
+                    background: Rectangle {
+                        radius: theme.radius
+                        color: playButton.enabled ? theme.accent : "transparent"
+                        opacity: playButton.down ? 0.75 : 1
+                        border.width: playButton.visualFocus || playButton.hovered ? 1 : 0
+                        border.color: theme.foreground
+                    }
+                    onClicked: backend.toggle()
+                }
+
+                IconButton {
+                    objectName: "next"
+                    glyph: "next"
+                    text: qsTr("Fragmento siguiente")
+                    enabled: backend.position + 1 < backend.size
+                    onClicked: backend.nextPart()
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            visible: !win.focusMode
+            Layout.preferredHeight: 2
+            color: theme.colors.selection
+
+            Rectangle {
+                height: parent.height
+                width: backend.size > 0 ? parent.width * (backend.mode === "finished" ? 1 : backend.position / backend.size) : 0
+                color: theme.accent
+            }
+        }
+
+        ProgressBar {
+            objectName: "narrationProgress"
+            Layout.fillWidth: true
+            visible: backend.savingNarration && !win.focusMode
+            to: Math.max(1, backend.size)
+            value: backend.narrationProgress
+            Accessible.name: qsTr("Guardando narración")
+        }
+
+        // El indicador queda visible durante la lectura y también explica por
+        // qué el modo no pudo activarse si falta el modelo o el micrófono.
+        Rectangle {
+            objectName: "conversationIndicator"
+            Layout.fillWidth: true
+            visible: backend.conversationEnabled || backend.conversationStatus.length > 0
+            implicitHeight: conversationStatus.implicitHeight + 10
+            color: theme.colors.selection || theme.background
+
+            Label {
+                id: conversationStatus
+                objectName: "conversationStatus"
+                anchors.fill: parent
+                anchors.margins: 5
+                text: backend.conversationStatus
+                elide: Text.ElideRight
+                color: theme.foreground
+                Accessible.name: qsTr("Conversación por voz: %1").arg(backend.conversationStatus)
+            }
+        }
+
+        // El área de lectura: el fragmento que se narra, o la página del PDF,
+        // según el modo de lectura elegido.
+        Flickable {
+            id: view
+            objectName: "readerView"
+
+            readonly property bool showingPdf: backend.format === "pdf" && !backend.textView
+            readonly property real pageMargin: Math.min(32, width * 0.05)
+            readonly property int minimumZoom: -3
+            readonly property int maximumZoom: 6
+            property int zoomLevel: 0
+            readonly property real zoom: Math.pow(1.25, zoomLevel)
+
+            function setZoom(level) {
+                const nextLevel = Math.max(minimumZoom, Math.min(maximumZoom, level))
+                if (nextLevel === zoomLevel)
+                    return
+                const centerRatio = (contentX + width / 2) / Math.max(1, contentWidth)
+                zoomLevel = nextLevel
+                contentX = Math.max(0, Math.min(contentWidth - width, centerRatio * contentWidth - width / 2))
+                returnToBounds()
+                win.refreshHighlightGeometry()
+            }
+
+            function changeZoom(delta) { setZoom(zoomLevel + delta) }
+
+            function pan(horizontal, vertical) {
+                const step = 40
+                cancelFlick()
+                contentX = Math.max(0, Math.min(contentWidth - width, contentX + horizontal * step))
+                contentY = Math.max(0, Math.min(contentHeight - height, contentY + vertical * step))
+            }
+
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            contentWidth: Math.max(width, reading.width + 2 * pageMargin)
+            contentHeight: reading.height + 2 * pageMargin
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.horizontal: ScrollBar {}
+
+            WheelHandler {
+                target: null
+                enabled: backend.size > 0
+                acceptedModifiers: Qt.ControlModifier
+                onWheel: function(event) {
+                    if (event.angleDelta.y !== 0)
+                        view.changeZoom(event.angleDelta.y > 0 ? 1 : -1)
+                }
+            }
+
+            ColumnLayout {
+                id: reading
+                x: (view.contentWidth - width) / 2
+                y: view.pageMargin
+                width: view.showingPdf ? Math.min(760, view.width - 2 * y) * view.zoom : view.width - 2 * y
+                spacing: 20
+
+                Label {
+                    id: fragment
+                    objectName: "fragment"
+                    Layout.fillWidth: true
+                    visible: !view.showingPdf
+                    text: backend.text.length > 0 ? backend.text : qsTr("Preparando el libro de muestra…")
+                    wrapMode: Text.Wrap
+                    font.pixelSize: Math.round(26 * view.zoom)
+                    lineHeight: 1.25
+                    color: theme.foreground
+                }
+
+                Image {
+                    id: pageImage
+                    objectName: "pageImage"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: sourceSize.width > 0
+                                            ? reading.width * sourceSize.height / sourceSize.width
+                                            : reading.width
+                    visible: view.showingPdf
+                    source: view.showingPdf ? backend.pageImageUrl : ""
+                    onSourceChanged: {
+                        view.contentY = 0
+                        win.refreshHighlightGeometry()
+                        if (backend.followReader) win.centerHighlight()
+                    }
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                }
+
+                Label {
+                    objectName: "page"
+                    Layout.fillWidth: true
+                    visible: !win.focusMode && backend.size > 0
+                    text: qsTr("Página %1 de %2 · Fragmento %3 de %4")
+                          .arg(backend.page).arg(backend.pages).arg(backend.position + 1).arg(backend.size)
+                    color: theme.colors.muted || theme.foreground
+                }
+            }
+
+            // Resaltado del pasaje que se está leyendo sobre la página PDF.
+            // Vive en coordenadas de contenido del Flickable, por eso se mueve
+            // con el desplazamiento y el recorte del viewport.
+            Rectangle {
+                id: highlightOverlay
+                objectName: "highlightOverlay"
+                visible: false
+                color: Qt.rgba(theme.accent.red, theme.accent.green, theme.accent.blue, 0.20)
+                border.color: theme.accent
+                border.width: 2
+                radius: 3
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            objectName: "questionPanel"
+            visible: !win.focusMode
+            implicitHeight: questions.implicitHeight + 16
+            color: theme.colors.lighter_background || theme.background
+
+            ColumnLayout {
+                id: questions
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 4
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    TextField {
+                        id: question
+                        objectName: "question"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        placeholderText: qsTr("Escribí una pregunta")
+                        maximumLength: 600
+                        onAccepted: backend.ask(text)
+                    }
+
+                    IconButton {
+                        id: conversationButton
+                        objectName: "conversation"
+                        glyph: "conversation"
+                        text: backend.conversationEnabled
+                              ? qsTr("Desactivar conversación por voz")
+                              : qsTr("Activar conversación por voz")
+                        enabled: backend.ready
+                        Accessible.checkable: true
+                        Accessible.checked: backend.conversationEnabled
+                        Accessible.description: backend.conversationEnabled
+                                                ? backend.conversationStatus
+                                                : qsTr("Decí «esperá» mientras Lumbre narra para preguntar por voz.")
+                        ToolTip.text: text + (backend.conversationEnabled
+                                              ? " · " + backend.conversationStatus : "")
+                        background: Rectangle {
+                            radius: theme.radius
+                            color: backend.conversationEnabled ? theme.accent : "transparent"
+                            opacity: conversationButton.down ? 0.75 : 1
+                            border.width: conversationButton.visualFocus || conversationButton.hovered ? 1 : 0
+                            border.color: theme.foreground
+                        }
+                        icon.color: backend.conversationEnabled ? theme.accentForeground : theme.foreground
+                        onClicked: backend.toggleConversation()
+                    }
+
+                    IconButton {
+                        objectName: "record"
+                        glyph: backend.recording ? "stop" : "mic"
+                        text: backend.recording ? qsTr("Detener micrófono") : qsTr("Grabar pregunta")
+                        enabled: backend.ready
+                        onClicked: backend.recording ? backend.stopRecording() : backend.startRecording()
+                    }
+
+                    IconButton {
+                        objectName: "send"
+                        glyph: "send"
+                        text: qsTr("Preguntar")
+                        enabled: backend.ready && question.text.trim().length > 0
+                        onClicked: backend.ask(question.text)
+                    }
+
+                    IconButton {
+                        objectName: "listenInBar"
+                        visible: win.barControlsAvailable && backend.ready
+                        glyph: "minimize"
+                        text: qsTr("Escuchar desde la barra (Ctrl+M)")
+                        onClicked: win.hide()
+                    }
+
+                    IconButton {
+                        objectName: "settings"
+                        glyph: "settings"
+                        text: qsTr("Configuración")
+                        onClicked: settingsDialog.open()
+                    }
+
+                    IconButton {
+                        objectName: "saveNarration"
+                        visible: backend.format === "pdf" || backend.format === "epub"
+                        enabled: backend.ready && backend.size > 0 && !backend.narrationSaved
+                        glyph: backend.savingNarration ? "stop" : backend.narrationSaved ? "saved" : "save-audio"
+                        text: backend.savingNarration
+                              ? qsTr("Cancelar guardado (%1 de %2)").arg(backend.narrationProgress).arg(backend.size)
+                              : backend.narrationSaved ? qsTr("Narración guardada") : qsTr("Guardar narración")
+                        onClicked: backend.toggleSaveNarration()
+                    }
+                }
+
+                Connections {
+                    target: backend
+                    function onTranscriptChanged() {
+                        if (backend.transcript.length > 0)
+                            question.text = backend.transcript
+                    }
+                    function onHighlightChanged() {
+                        win.refreshHighlightGeometry()
+                        if (backend.followReader) win.centerHighlight()
+                    }
+                    function onFollowReaderChanged() {
+                        win.refreshHighlightGeometry()
+                        if (backend.followReader) win.centerHighlight()
+                    }
+                }
+
+                Label {
+                    id: commandFeedback
+                    objectName: "commandFeedback"
+                    Layout.fillWidth: true
+                    visible: backend.commandFeedback.length > 0
+                    text: backend.commandFeedback
+                    wrapMode: Text.Wrap
+                    color: theme.colors.muted || theme.foreground
+                    Accessible.name: qsTr("Resultado del comando de voz")
+                }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(answer.implicitHeight, 96)
+                    visible: answer.text.length > 0
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                    Label {
+                        id: answer
+                        objectName: "answer"
+                        width: parent.width
+                        text: backend.answer
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+        }
+
+        // Una failure se muestra en la ventana, no solo se registra.
+        Rectangle {
+            Layout.fillWidth: true
+            visible: backend.error.length > 0
+            implicitHeight: errorLabel.implicitHeight + 20
+            color: theme.colors.red || "#f7768e"
+
+            Label {
+                id: errorLabel
+                objectName: "error"
+                anchors.fill: parent
+                anchors.margins: 10
+                text: backend.error
+                wrapMode: Text.Wrap
+                color: theme.background
+            }
+        }
+    }
+
+    Dialog {
+        id: settingsDialog
+        objectName: "settingsDialog"
+        title: qsTr("Configuración")
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(480, win.width - 32)
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        Overlay.modal: Rectangle { color: "#80000000" }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cerrar")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+        }
+
+        contentItem: ScrollView {
+            implicitHeight: Math.min(settingsContents.implicitHeight, Math.max(100, win.height - 160))
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: settingsContents
+                width: settingsDialog.availableWidth
+                spacing: 8
+
+                Label { text: qsTr("Proveedor de respuestas") }
+
+                ComboBox {
+                    objectName: "provider"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Proveedor de respuestas")
+                    model: [
+                        { text: qsTr("Modo de prueba"), value: "mock" },
+                        { text: qsTr("Plan de ChatGPT"), value: "chatgpt" },
+                        { text: qsTr("API de OpenAI"), value: "api" }
+                    ]
+                    textRole: "text"
+                    valueRole: "value"
+                    currentIndex: model.findIndex(option => option.value === backend.provider)
+                    onActivated: backend.setProvider(model[index].value)
+                }
+
+                Label {
+                    visible: backend.provider !== "mock"
+                    text: qsTr("Modelo")
+                }
+
+                RowLayout {
+                    visible: backend.provider !== "mock"
+                    Layout.fillWidth: true
+
+                    ComboBox {
+                        objectName: "modelSelector"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Accessible.name: qsTr("Modelo")
+                        readonly property var availableModels: {
+                            const models = Array.from(backend.models);
+                            if (backend.selectedModel && !models.includes(backend.selectedModel))
+                                models.unshift(backend.selectedModel);
+                            return models;
+                        }
+                        model: [qsTr("Automático")].concat(availableModels)
+                        currentIndex: availableModels.indexOf(backend.selectedModel) + 1
+                        onActivated: backend.setSelectedModel(index === 0 ? "" : availableModels[index - 1])
+                    }
+
+                    Button {
+                        text: qsTr("Cargar modelos")
+                        enabled: backend.ready
+                        onClicked: backend.refreshModels()
+                    }
+                }
+
+                Label {
+                    visible: backend.provider === "chatgpt"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: backend.accountStatus
+                    wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                    visible: backend.provider === "chatgpt"
+
+                    Button {
+                        objectName: "connect"
+                        text: qsTr("Conectar ChatGPT")
+                        enabled: backend.ready
+                        onClicked: backend.connectChatGPT()
+                    }
+
+                    Button {
+                        objectName: "disconnect"
+                        text: qsTr("Desconectar")
+                        enabled: backend.ready
+                        onClicked: backend.disconnectChatGPT()
+                    }
+                }
+
+                Label {
+                    visible: text.length > 0
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: backend.error
+                    wrapMode: Text.Wrap
+                }
+
+                Label { text: qsTr("Voz de lectura") }
+
+                ComboBox {
+                    objectName: "voiceMode"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Voz de lectura")
+                    model: [qsTr("Offline · Voz local"), qsTr("Online · Elena (voz de IA)")]
+                    currentIndex: backend.voiceMode === "cloud" ? 1 : 0
+                    onActivated: backend.setVoiceMode(index === 1 ? "cloud" : "local")
+                }
+
+                Label {
+                    visible: backend.voiceMode === "cloud"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    wrapMode: Text.Wrap
+                    text: qsTr("Al reproducir, Lumbre envía texto a Azure Speech y prepara el resto del libro, incluso en pausa. Requiere una clave y puede generar cargos.")
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: help
+        objectName: "help"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            spacing: 8
+
+            Repeater {
+                model: [
+                    { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
+                    { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
+                    { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
+                    { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
+                    { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
+                    { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
+                    { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
+                    { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },
+                    { keys: "?", action: qsTr("Mostrar u ocultar los atajos") },
+                    { keys: "Q", action: qsTr("Salir") }
+                ]
+                delegate: RowLayout {
+                    required property var modelData
+                    spacing: 24
+
+                    Label {
+                        Layout.preferredWidth: 64
+                        text: modelData.keys
+                        color: theme.accent
+                        font.bold: true
+                    }
+                    Label { text: modelData.action }
+                }
+            }
+        }
+    }
+}
