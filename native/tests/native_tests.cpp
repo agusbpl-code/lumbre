@@ -155,6 +155,8 @@ public:
     QJsonArray annotationsList;
     QJsonArray tocList;
     QJsonArray searchHits;
+    QJsonArray devicesList;
+    QJsonArray memoryHits;
     QString lastSearchQuery;
     QList<int> requestedPages;
     int nextAnnotationId = 1;
@@ -300,6 +302,14 @@ private:
             progressPosition = QJsonDocument::fromJson(body).object()
                                    .value(QStringLiteral("position")).toInt(-1);
             payload = R"({"ok":true})";
+        } else if (path == "/api/devices") {
+            payload = QJsonDocument(QJsonObject{
+                {QStringLiteral("devices"), devicesList}
+            }).toJson(QJsonDocument::Compact);
+        } else if (path.startsWith("/api/sync/memory")) {
+            payload = QJsonDocument(QJsonObject{
+                {QStringLiteral("results"), memoryHits}
+            }).toJson(QJsonDocument::Compact);
         } else if (path == "/api/sync/stats") {
             ++statsPosts;
             lastStatsPayload = QJsonDocument::fromJson(body).object();
@@ -2235,6 +2245,251 @@ private slots:
         controller.seek(2);
         controller.stop();
         QTRY_COMPARE_WITH_TIMEOUT(service.progressPosition, 2, 3000);
+    }
+
+    void helpPopupFitsWithinMinimumWindowHeight() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        window->resize(560, 420);
+        QTRY_COMPARE(window->width(), 560);
+        QTRY_COMPARE(window->height(), 420);
+
+        auto *help = window->findChild<QObject *>(QStringLiteral("help"));
+        QVERIFY(help);
+        QVERIFY(!help->property("opened").toBool());
+
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_VERIFY_WITH_TIMEOUT(help->property("opened").toBool(), 3000);
+
+        QTRY_VERIFY(help->property("height").toDouble() > 0.0);
+        QVERIFY2(help->property("height").toDouble() <= window->height(),
+                 qPrintable(QStringLiteral("help height %1 > window height %2")
+                                .arg(help->property("height").toDouble())
+                                .arg(window->height())));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void commandPaletteRestoresFocusAndFiltersDynamicItems() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("libro2"), QStringLiteral("Física Cuántica")));
+        service.tocList = QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Capítulo Especial")},
+                        {QStringLiteral("page"), 2},
+                        {QStringLiteral("level"), 0}}
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.toc().size(), 1, 3000);
+
+        auto *question = item(window->contentItem(), QStringLiteral("question"));
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("commandPaletteDialog"));
+        auto *goToDialog = window->findChild<QObject *>(QStringLiteral("goToPageDialog"));
+        QVERIFY(question);
+        QVERIFY(dialog);
+        QVERIFY(goToDialog);
+
+        question->forceActiveFocus();
+        QTRY_VERIFY(question->hasActiveFocus());
+
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+
+        auto *input = dialog->findChild<QQuickItem *>(QStringLiteral("commandPaletteInput"));
+        auto *list = dialog->findChild<QQuickItem *>(QStringLiteral("commandPaletteList"));
+        QVERIFY(input);
+        QVERIFY(list);
+        QTRY_VERIFY(list->property("count").toInt() > 2);
+
+        const QVariantList model = list->property("model").toList();
+        bool hasBook = false;
+        bool hasToc = false;
+        for (const QVariant &entry : model) {
+            const QString label = entry.toMap().value(QStringLiteral("label")).toString();
+            if (label.contains(QStringLiteral("Física Cuántica")))
+                hasBook = true;
+            if (label.contains(QStringLiteral("Capítulo Especial")))
+                hasToc = true;
+        }
+        QVERIFY2(hasBook, "Expected dynamic library book item in commandPaletteList");
+        QVERIFY2(hasToc, "Expected dynamic TOC chapter item in commandPaletteList");
+
+        // Down/Up moves selection
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 0);
+
+        // Escape closes palette and restores priorFocusItem (question)
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(question->hasActiveFocus(), 3000);
+
+        // stealsFocus command (Ctrl+G) must not restore focus back to question
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+        input->setProperty("text", QStringLiteral("ir a página"));
+        input->forceActiveFocus();
+        QTRY_VERIFY(list->property("count").toInt() >= 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(goToDialog->property("opened").toBool(), 3000);
+        auto *goToInput = goToDialog->findChild<QQuickItem *>(QStringLiteral("goToPageInput"));
+        if (!goToInput)
+            goToInput = goToDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(goToInput);
+        QTRY_VERIFY_WITH_TIMEOUT(goToInput->hasActiveFocus(), 3000);
+        QVERIFY(!question->hasActiveFocus());
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!goToDialog->property("opened").toBool(), 3000);
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void studyDrawerSearchClickNoteDeleteAndMemoryEmptyState() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.searchHits = QJsonArray{
+            QJsonObject{{QStringLiteral("fragment_idx"), 2},
+                        {QStringLiteral("page"), 2},
+                        {QStringLiteral("snippet"), QStringLiteral("Tercera <mark>frase</mark>")}}
+        };
+        service.annotationsList = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("a1")},
+                        {QStringLiteral("fragment_idx"), 1},
+                        {QStringLiteral("page"), 1},
+                        {QStringLiteral("quote"), QStringLiteral("Segunda frase de prueba.")},
+                        {QStringLiteral("note"), QStringLiteral("Nota clave")},
+                        {QStringLiteral("color"), QStringLiteral("yellow")}}
+        };
+        service.devicesList = QJsonArray{
+            QJsonObject{{QStringLiteral("device_id"), QStringLiteral("tablet")},
+                        {QStringLiteral("name"), QStringLiteral("Mi Tablet")},
+                        {QStringLiteral("pending_queue"), 1}}
+        };
+        service.memoryHits = QJsonArray{};
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+
+        auto *drawer = item(window->contentItem(), QStringLiteral("studyDrawer"));
+        QVERIFY(drawer);
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->isVisible(), 3000);
+        QCOMPARE(window->property("studyTab").toInt(), 2);
+
+        // Tab 2: searchInput typing & result click
+        auto *searchInput = item(drawer, QStringLiteral("searchInput"));
+        auto *searchList = item(drawer, QStringLiteral("searchList"));
+        QVERIFY(searchInput);
+        QVERIFY(searchList);
+        searchInput->setProperty("text", QStringLiteral("tercera"));
+        searchInput->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.searchResults().size(), 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(searchList->property("count").toInt(), 1, 3000);
+
+        QQuickItem *searchDelegate = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(QMetaObject::invokeMethod(
+            searchList, "itemAtIndex", Qt::DirectConnection,
+            Q_RETURN_ARG(QQuickItem *, searchDelegate), Q_ARG(int, 0)) && searchDelegate != nullptr, 3000);
+        const QPointF searchPt = searchDelegate->mapToScene(QPointF(searchDelegate->width() * 0.5, searchDelegate->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, searchPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 2, 3000);
+
+        // Tab 0: note click-to-seek and delete button
+        window->setProperty("studyTab", 0);
+        auto *notesList = item(drawer, QStringLiteral("notesList"));
+        QVERIFY(notesList);
+        QTRY_COMPARE_WITH_TIMEOUT(notesList->property("count").toInt(), 1, 3000);
+
+        QQuickItem *noteDelegate = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(QMetaObject::invokeMethod(
+            notesList, "itemAtIndex", Qt::DirectConnection,
+            Q_RETURN_ARG(QQuickItem *, noteDelegate), Q_ARG(int, 0)) && noteDelegate != nullptr, 3000);
+        const QPointF noteClickPt = noteDelegate->mapToScene(QPointF(24, noteDelegate->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, noteClickPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 1, 3000);
+
+        QQuickItem *deleteBtn = nullptr;
+        std::function<QQuickItem *(QQuickItem *)> findDelete = [&](QQuickItem *root) -> QQuickItem * {
+            for (QQuickItem *child : root->childItems()) {
+                if (child->property("text").toString() == QStringLiteral("×"))
+                    return child;
+                if (QQuickItem *found = findDelete(child))
+                    return found;
+            }
+            return nullptr;
+        };
+        deleteBtn = findDelete(noteDelegate);
+        QVERIFY(deleteBtn);
+        const QPointF delPt = deleteBtn->mapToScene(QPointF(deleteBtn->width() * 0.5, deleteBtn->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, delPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsDeletes, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 0, 3000);
+
+        // Tab 3: memoryInput empty search shows empty state instead of falling back to devices
+        window->setProperty("studyTab", 3);
+        auto *memoryInput = item(drawer, QStringLiteral("memoryInput"));
+        auto *memoryList = item(drawer, QStringLiteral("memoryList"));
+        auto *memoryEmptyLabel = item(drawer, QStringLiteral("memoryEmptyLabel"));
+        QVERIFY(memoryInput);
+        QVERIFY(memoryList);
+        QVERIFY(memoryEmptyLabel);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.devices().size(), 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(memoryList->property("count").toInt(), 1, 3000);
+
+        memoryInput->setProperty("text", QStringLiteral("inexistente"));
+        memoryInput->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(memoryList->property("count").toInt(), 0, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(memoryEmptyLabel->isVisible(), 3000);
+        QVERIFY(memoryEmptyLabel->property("text").toString().contains(QStringLiteral("inexistente")));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
     }
 };
 

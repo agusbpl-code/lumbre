@@ -567,13 +567,20 @@ ApplicationWindow {
                     visible: backend.pages > 1 && win.width >= 680
                     text: qsTr("%1/%2").arg(backend.page).arg(backend.pages)
                     font.pixelSize: 12
-                    color: theme.colors.muted || theme.foreground
-                    opacity: 0.85
+                    color: pageIndicatorMouse.containsMouse ? theme.accent : (theme.colors.muted || theme.foreground)
+                    opacity: pageIndicatorMouse.containsMouse ? 1.0 : 0.85
                     Layout.leftMargin: 2
                     Layout.rightMargin: 2
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Ir a página (Ctrl+G)")
+                    ToolTip.visible: pageIndicatorMouse.containsMouse
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Ir a página (Ctrl+G)")
 
                     MouseArea {
+                        id: pageIndicatorMouse
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             win.priorFocusItem = win.activeFocusItem;
@@ -946,8 +953,16 @@ ApplicationWindow {
                                         color: win.annotationColor(modelData, 0.85)
                                         border.width: win.selectedNoteColor === modelData ? 2 : 0
                                         border.color: theme.foreground
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: qsTr("Color de nota: %1").arg(modelData)
+                                        ToolTip.visible: swatchMouse.containsMouse
+                                        ToolTip.delay: 400
+                                        ToolTip.text: qsTr("Color: %1").arg(modelData)
                                         MouseArea {
+                                            id: swatchMouse
                                             anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
                                             onClicked: win.selectedNoteColor = modelData
                                         }
                                     }
@@ -1018,11 +1033,14 @@ ApplicationWindow {
                                     implicitHeight: noteRow.implicitHeight + 12
                                     radius: 4
                                     color: win.annotationColor(modelData.color || "yellow", 0.14)
-                                    border.color: win.annotationColor(modelData.color || "yellow", 0.45)
+                                    border.color: noteMouse.containsMouse ? theme.accent : win.annotationColor(modelData.color || "yellow", 0.45)
                                     border.width: 1
 
                                     MouseArea {
+                                        id: noteMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
                                         onClicked: if (modelData.fragment_idx !== undefined)
                                                        backend.seek(modelData.fragment_idx)
                                     }
@@ -1158,11 +1176,14 @@ ApplicationWindow {
                                     implicitHeight: hitCol.implicitHeight + 12
                                     radius: 4
                                     color: theme.background
-                                    border.color: theme.colors.selection
+                                    border.color: hitMouse.containsMouse ? theme.accent : theme.colors.selection
                                     border.width: 1
 
                                     MouseArea {
+                                        id: hitMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             if (modelData.fragment_idx !== undefined)
                                                 backend.seek(modelData.fragment_idx)
@@ -1315,13 +1336,16 @@ ApplicationWindow {
                                 Layout.fillHeight: true
                                 clip: true
                                 spacing: 4
-                                model: backend.memoryResults.length > 0 ? backend.memoryResults : backend.devices
+                                model: memoryInput.text.trim().length > 0 ? backend.memoryResults : backend.devices
 
                                 Label {
+                                    objectName: "memoryEmptyLabel"
                                     anchors.centerIn: parent
                                     width: parent.width - 16
                                     visible: parent.count === 0
-                                    text: qsTr("Sin dispositivos ni resultados de memoria todavía.")
+                                    text: memoryInput.text.trim().length > 0
+                                          ? qsTr("Sin coincidencias de memoria para «%1».").arg(memoryInput.text.trim())
+                                          : qsTr("Sin dispositivos ni resultados de memoria todavía.")
                                     wrapMode: Text.Wrap
                                     horizontalAlignment: Text.AlignHCenter
                                     opacity: 0.65
@@ -1895,6 +1919,10 @@ ApplicationWindow {
                 goToPageDialog.close();
             }
         }
+        onOpened: {
+            goToPageInput.forceActiveFocus();
+            goToPageInput.selectAll();
+        }
         onClosed: {
             if (win.commandStealsFocus) {
                 win.commandStealsFocus = false;
@@ -2044,44 +2072,55 @@ ApplicationWindow {
             radius: theme.radius
         }
 
-        ColumnLayout {
-            spacing: 8
+        contentItem: ScrollView {
+            id: helpScroll
+            implicitHeight: Math.min(helpCol.implicitHeight, Math.max(160, win.height - 96))
+            implicitWidth: helpCol.implicitWidth
+            contentWidth: availableWidth
+            clip: true
+            background: null
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-            Repeater {
-                model: [
-                    { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
-                    { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
-                    { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
-                    { keys: "Ctrl+K", action: qsTr("Abrir paleta de comandos") },
-                    { keys: "Ctrl+PgUp/Dn", action: qsTr("Capítulo anterior o siguiente") },
-                    { keys: "Ctrl+G", action: qsTr("Ir a una página") },
-                    { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
-                    { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
-                    { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
-                    { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
-                    { keys: "M", action: qsTr("Marcar la página actual") },
-                    { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
-                    { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
-                    { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
-                    { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
-                    { keys: "Alt+←", action: qsTr("Volver del último salto") },
-                    { keys: "[ / ]", action: qsTr("Bajar o subir la velocidad de lectura") },
-                    { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
-                    { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },
-                    { keys: "?", action: qsTr("Mostrar u ocultar los atajos") },
-                    { keys: "Q", action: qsTr("Salir") }
-                ]
-                delegate: RowLayout {
-                    required property var modelData
-                    spacing: 24
+            ColumnLayout {
+                id: helpCol
+                spacing: 8
 
-                    Label {
-                        Layout.preferredWidth: 96
-                        text: modelData.keys
-                        color: theme.accent
-                        font.bold: true
+                Repeater {
+                    model: [
+                        { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
+                        { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
+                        { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
+                        { keys: "Ctrl+K", action: qsTr("Abrir paleta de comandos") },
+                        { keys: "Ctrl+PgUp/Dn", action: qsTr("Capítulo anterior o siguiente") },
+                        { keys: "Ctrl+G", action: qsTr("Ir a una página") },
+                        { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
+                        { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
+                        { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
+                        { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
+                        { keys: "M", action: qsTr("Marcar la página actual") },
+                        { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
+                        { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
+                        { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
+                        { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
+                        { keys: "Alt+←", action: qsTr("Volver del último salto") },
+                        { keys: "[ / ]", action: qsTr("Bajar o subir la velocidad de lectura") },
+                        { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
+                        { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },
+                        { keys: "?", action: qsTr("Mostrar u ocultar los atajos") },
+                        { keys: "Q", action: qsTr("Salir") }
+                    ]
+                    delegate: RowLayout {
+                        required property var modelData
+                        spacing: 24
+
+                        Label {
+                            Layout.preferredWidth: 96
+                            text: modelData.keys
+                            color: theme.accent
+                            font.bold: true
+                        }
+                        Label { text: modelData.action }
                     }
-                    Label { text: modelData.action }
                 }
             }
         }

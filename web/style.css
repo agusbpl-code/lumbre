@@ -14,16 +14,19 @@
   --hl-orange: rgba(246, 166, 92, 0.36);
   --paper-bg: #101213;
   --paper-ink: #ebeadf;
+  --paper-active-bg: #344e43;
   --paper-size: 18px;
   --paper-leading: 1.85;
 }
 :root[data-reading-theme="sepia"] {
   --paper-bg: #f4ecd8;
   --paper-ink: #3b2f1e;
+  --paper-active-bg: rgba(191, 140, 62, 0.28);
 }
 :root[data-reading-theme="paper"] {
   --paper-bg: #faf9f5;
   --paper-ink: #1d1f21;
+  --paper-active-bg: rgba(52, 78, 67, 0.16);
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
@@ -50,6 +53,7 @@ body.drop-active::after {
 [hidden] { display: none !important; }
 .top, .docbar, .playhead, .top-actions, .navigation, .controls { display: flex; align-items: center; gap: .65rem; }
 .top, .docbar, .playhead { justify-content: space-between; }
+.docbar { flex-wrap: wrap; row-gap: .5rem; }
 .top { padding: .85rem clamp(1rem, 3vw, 3rem); border-bottom: 1px solid var(--edge); }
 .brand { display: flex; align-items: center; gap: .65rem; font-size: 1.25rem; font-weight: 700; }
 .brand span { color: var(--accent); font-size: 1.6rem; }
@@ -155,7 +159,7 @@ small, .state, .mode, .empty, #account, #voice, .navigation span { color: var(--
 }
 .paper p { color: var(--paper-ink); margin: 2rem auto; max-width: 64ch; font: var(--paper-size)/var(--paper-leading) Georgia, serif; }
 .paper p button { display: inline; padding: .08rem .16rem; border: 0; background: transparent; text-align: left; color: inherit; font: inherit; }
-.paper p button.active { background: #344e43; }
+.paper p button.active { background: var(--paper-active-bg); }
 .panel { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
 .fragment { line-height: 1.65; min-height: 3rem; border-left: 2px solid var(--accent); padding-left: .75rem; }
 progress { display: block; width: 100%; accent-color: var(--accent); margin: .9rem 0; }

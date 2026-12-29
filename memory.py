@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -103,9 +105,20 @@ def _write_memory_file(target: Path, scope: str, book_slug: str, blocks: list[st
     body = '\n\n---\n\n'.join(b.strip() for b in blocks if b.strip())
     content = f'{fm}\n{body}\n' if body else fm
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix('.md.tmp')
-    tmp.write_text(content, encoding='utf-8')
-    tmp.replace(target)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f'.{target.stem}-', suffix='.tmp')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _index_entry_fts(conn: Any, entry_id: str, scope: str, book_slug: str, title: str, tags: str, content: str) -> None:
@@ -295,29 +308,32 @@ def search_memory(conn: Any, query: str, book_slug: str | None = None, limit: in
     if not fts_expr:
         return []
     clamped = max(1, min(50, int(limit or 8)))
-    if book_slug:
-        slug = sanitize_slug(book_slug)
-        rows = conn.execute(
-            '''
-            SELECT m.entry_id, m.scope, m.book_slug, m.title, m.tags, m.content, bm25(memory_fts) AS rank
-            FROM memory_fts m
-            WHERE memory_fts MATCH ? AND (m.book_slug = ? OR m.scope IN ('perfil', 'dudas', 'conexiones'))
-            ORDER BY rank ASC
-            LIMIT ?
-            ''',
-            (fts_expr, slug, clamped),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            '''
-            SELECT m.entry_id, m.scope, m.book_slug, m.title, m.tags, m.content, bm25(memory_fts) AS rank
-            FROM memory_fts m
-            WHERE memory_fts MATCH ?
-            ORDER BY rank ASC
-            LIMIT ?
-            ''',
-            (fts_expr, clamped),
-        ).fetchall()
+    try:
+        if book_slug:
+            slug = sanitize_slug(book_slug)
+            rows = conn.execute(
+                '''
+                SELECT m.entry_id, m.scope, m.book_slug, m.title, m.tags, m.content, bm25(memory_fts) AS rank
+                FROM memory_fts m
+                WHERE memory_fts MATCH ? AND (m.book_slug = ? OR m.scope IN ('perfil', 'dudas', 'conexiones'))
+                ORDER BY rank ASC
+                LIMIT ?
+                ''',
+                (fts_expr, slug, clamped),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                '''
+                SELECT m.entry_id, m.scope, m.book_slug, m.title, m.tags, m.content, bm25(memory_fts) AS rank
+                FROM memory_fts m
+                WHERE memory_fts MATCH ?
+                ORDER BY rank ASC
+                LIMIT ?
+                ''',
+                (fts_expr, clamped),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
     return [
         {
             'id': r[0],

@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 from io import BytesIO
+from unittest import mock
 from urllib.parse import quote
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
@@ -420,6 +421,82 @@ class ShelfUnitTests(unittest.TestCase):
         self.assertIsNone(shelf.read_source(self.library, ''))
         self.assertIsNone(shelf.read_source(self.library, None))
         self.assertIsNone(shelf.read_source(self.library, 'dentro.epub'))
+
+    def test_sync_abort_preserves_unvisited_caches_and_full_sync_prunes(self):
+        orig_seen = dict(shelf._SEEN)
+        orig_failed = dict(shelf._FAILED)
+        with shelf._STAT_CACHE_LOCK:
+            orig_stat = dict(shelf._STAT_CACHE)
+
+        def restore():
+            shelf._SEEN.clear()
+            shelf._SEEN.update(orig_seen)
+            shelf._FAILED.clear()
+            shelf._FAILED.update(orig_failed)
+            with shelf._STAT_CACHE_LOCK:
+                shelf._STAT_CACHE.clear()
+                shelf._STAT_CACHE.update(orig_stat)
+
+        self.addCleanup(restore)
+
+        shelf._SEEN.clear()
+        shelf._FAILED.clear()
+        shelf.clear_stat_cache()
+
+        file_a = self.library / 'a.epub'
+        file_b = self.library / 'b.epub'
+        file_c = self.library / 'c.epub'
+        file_a.write_bytes(make_epub('Libro A', ['Contenido A.']))
+        file_b.write_bytes(make_epub('Libro B', ['Contenido B.']))
+        file_c.write_bytes(make_epub('Libro C', ['Contenido C.']))
+        for path in (file_a, file_b, file_c):
+            aged(path)
+
+        info_a = os.lstat(file_a)
+        info_c = os.lstat(file_c)
+        sig_a = (info_a.st_size, info_a.st_mtime_ns, info_a.st_mode)
+        sig_c = (info_c.st_size, info_c.st_mtime_ns, info_c.st_mode)
+
+        unvisited_failed = str(self.library / 'failed.epub')
+        unvisited_stat = str(self.library / 'stat.epub')
+        shelf._SEEN[str(file_c)] = sig_c
+        shelf._FAILED[unvisited_failed] = (1, 2, 0o100600)
+        with shelf._STAT_CACHE_LOCK:
+            shelf._STAT_CACHE[unvisited_stat] = (1, 2, '0' * 64)
+
+        inserted = []
+
+        def flaky_insert(book, source):
+            if source == str(file_b):
+                raise RuntimeError('insert failed')
+            inserted.append(source)
+
+        with mock.patch.object(shelf, 'candidates', return_value=[file_a, file_b, file_c]):
+            added = shelf.sync(self.library, lambda _digest: False, flaky_insert)
+
+        self.assertEqual(added, 1)
+        self.assertEqual(inserted, [str(file_a)])
+        self.assertEqual(shelf._SEEN.get(str(file_a)), sig_a)
+        self.assertEqual(shelf._SEEN.get(str(file_c)), sig_c)
+        self.assertNotIn(str(file_b), shelf._SEEN)
+        self.assertIn(unvisited_failed, shelf._FAILED)
+        with shelf._STAT_CACHE_LOCK:
+            self.assertIn(unvisited_stat, shelf._STAT_CACHE)
+
+        # Delete file_a and run a full non-aborted sync: deleted and stale entries are pruned.
+        file_a.unlink()
+        inserted.clear()
+        with mock.patch.object(shelf, 'candidates', return_value=[file_b, file_c]):
+            added = shelf.sync(self.library, lambda _digest: False, lambda book, source: inserted.append(source))
+
+        self.assertEqual(added, 1)
+        self.assertEqual(inserted, [str(file_b)])
+        self.assertNotIn(str(file_a), shelf._SEEN)
+        self.assertIn(str(file_b), shelf._SEEN)
+        self.assertEqual(shelf._SEEN.get(str(file_c)), sig_c)
+        self.assertNotIn(unvisited_failed, shelf._FAILED)
+        with shelf._STAT_CACHE_LOCK:
+            self.assertNotIn(unvisited_stat, shelf._STAT_CACHE)
 
 
 if __name__ == '__main__':

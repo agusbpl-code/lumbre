@@ -188,6 +188,7 @@ def sync(directory, lookup, insert):
     base = ensure(directory)
     added = 0
     current = {}
+    aborted = False
     with _LOCK:
         now = time.time()
         for path in candidates(base):
@@ -221,17 +222,23 @@ def sync(directory, lookup, insert):
             try:
                 insert(book, key)
             except Exception:
+                aborted = True
                 current.pop(key, None)
+                _SEEN.pop(key, None)
                 break
             _SEEN[key] = signature
             added += 1
-        _SEEN.clear()
-        _SEEN.update(current)
-        for key in [key for key in _FAILED if key not in current]:
-            del _FAILED[key]
-    with _STAT_CACHE_LOCK:
-        for key in [key for key in _STAT_CACHE if key not in current]:
-            del _STAT_CACHE[key]
+        if aborted:
+            _SEEN.update(current)
+        else:
+            _SEEN.clear()
+            _SEEN.update(current)
+            for key in [key for key in _FAILED if key not in current]:
+                del _FAILED[key]
+    if not aborted:
+        with _STAT_CACHE_LOCK:
+            for key in [key for key in _STAT_CACHE if key not in current]:
+                del _STAT_CACHE[key]
     return added
 
 

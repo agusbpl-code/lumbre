@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,24 @@ def read_notebook(nb_dir: Path | str, name: str) -> str:
     return target.read_text(encoding='utf-8')
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f'.{target.stem}-', suffix='.tmp')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def sync_notebook_content(nb_dir: Path | str, name: str, remote_text: str) -> str:
     """Sync a single notebook Markdown file into `nb_dir`.
 
@@ -147,7 +166,7 @@ def sync_notebook_content(nb_dir: Path | str, name: str, remote_text: str) -> st
     root.mkdir(parents=True, exist_ok=True)
     target = root / safe_name
     if not target.exists():
-        target.write_text(remote_text, encoding='utf-8')
+        _atomic_write_text(target, remote_text)
         return 'added'
 
     local_text = target.read_text(encoding='utf-8')
@@ -155,9 +174,7 @@ def sync_notebook_content(nb_dir: Path | str, name: str, remote_text: str) -> st
     if merged == local_text:
         return 'unchanged'
 
-    tmp = target.with_suffix('.md.tmp')
-    tmp.write_text(merged, encoding='utf-8')
-    tmp.replace(target)
+    _atomic_write_text(target, merged)
     return 'updated'
 
 

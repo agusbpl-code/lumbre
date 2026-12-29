@@ -1,4 +1,6 @@
 """Tests for persistent SSOT agent memory (`memory.py`)."""
+import concurrent.futures
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -123,6 +125,36 @@ class MemorySSOTTests(unittest.TestCase):
             memory_mod.apply_delta(self.conn, self.mem_dir, {'scope': 'invalid', 'content': 'hola'})
         with self.assertRaises(ValueError):
             memory_mod.apply_delta(self.conn, self.mem_dir, {'scope': 'dudas', 'content': '   '})
+
+    def test_concurrent_memory_writes_leave_no_tmp_files(self):
+        target = memory_mod._target_file(self.mem_dir, 'dudas')
+
+        def write_one(i: int) -> None:
+            memory_mod._write_memory_file(
+                target,
+                'dudas',
+                '',
+                [f'Entrada concurrente {i}'],
+                f'2026-01-01T00:00:{i % 60:02d}+00:00',
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(write_one, range(40)))
+
+        self.assertTrue(target.is_file())
+        leftover_tmp = [p.name for p in target.parent.iterdir() if p.name.endswith('.tmp')]
+        self.assertEqual(leftover_tmp, [])
+        content = target.read_text(encoding='utf-8')
+        self.assertIn('scope: dudas', content)
+        self.assertIn('Entrada concurrente ', content)
+
+    def test_search_memory_returns_empty_on_operational_error(self):
+        class FailingConn:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError('fts5 syntax error')
+
+        self.assertEqual(memory_mod.search_memory(FailingConn(), 'entropia'), [])
+        self.assertEqual(memory_mod.search_memory(FailingConn(), 'entropia', book_slug='demo'), [])
 
 
 if __name__ == '__main__':

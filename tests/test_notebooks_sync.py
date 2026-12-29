@@ -43,6 +43,20 @@ class NotebooksAndOpdsTests(unittest.TestCase):
         s3 = notebooks_mod.sync_notebook_content(self.nb_dir, 'demo.md', remote)
         self.assertEqual((s1, s2, s3), ('added', 'updated', 'unchanged'))
 
+    def test_atomic_notebook_writes_leave_no_tmp_files(self):
+        initial = '---\ntitle: "Atomic"\n---\n\nPrimera entrada\n'
+        updated = '---\ntitle: "Atomic"\n---\n\nSegunda entrada\n'
+
+        self.assertEqual(notebooks_mod.sync_notebook_content(self.nb_dir, 'atomic.md', initial), 'added')
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+        self.assertEqual((self.nb_dir / 'atomic.md').read_text(encoding='utf-8'), initial)
+
+        self.assertEqual(notebooks_mod.sync_notebook_content(self.nb_dir, 'atomic.md', updated), 'updated')
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+        text = (self.nb_dir / 'atomic.md').read_text(encoding='utf-8')
+        self.assertIn('Primera entrada', text)
+        self.assertIn('Segunda entrada', text)
+
     def test_notebook_path_traversal_blocked(self):
         for bad in ('../secret.md', 'sub/a.md', '.hidden.md', 'notas.txt', ''):
             with self.assertRaises(ValueError):
