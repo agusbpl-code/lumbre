@@ -1,0 +1,80 @@
+# AGENTS.md — Guía técnica para agentes en **Lux** (`lumbre`)
+
+Este documento resume la arquitectura real, los comandos de verificación y las **reglas duras / trampas ya resueltas** en este repositorio para que ningún agente futuro reintroduzca bugs ya corregidos.
+
+## 1. Identidad, alcance y compatibilidad
+- **Marca visible:** **Lux** (título de ventana, `lux.desktop`, `native/src/icons/lux.svg`).
+- **Identificadores internos preservados (NO romper):**
+  - Repo / directorio: `lumbre`, binario nativo: `native/build/lector_native`.
+  - Organización `QSettings` en `main.cpp`: `"Lumbre"` (`~/.config/Lumbre/lector-native.ini`).
+  - Variables de entorno: `LECTOR_*` y `LUMBRE_*`.
+- **Dispositivos reales soportados hoy:**
+  - **Linux (Omarchy / Arch):** app nativa C++/Qt6 (`native/`) + worker C++ (`native/src/pdf_worker.cpp`) + hub local (`app.py`).
+  - **Kindle 4 (`armv7l`, 256 MB RAM):** cliente C99 puro (`kindle/lumbre_kindle.c`, `kindle/lumbre_kindle_offline.c`).
+  - **Tablet Android 11 (`SM-T330NU`):** cliente nativo (`android/src/ReaderActivity.java`).
+  - **`web/`:** congelado como fallback/demo (NO borrar).
+
+## 2. Comandos obligatorios de verificación
+Antes de commitear cambios en cada capa, correr:
+
+```bash
+# Python (cero ResourceWarnings)
+python3 -W error::ResourceWarning -m unittest discover -s tests -v
+
+# Node (flujos web/helpers)
+node --test tests/flow.test.mjs
+
+# Nativo Qt6 (0 warnings de compilación y 0 warnings QML; también actualiza lux.desktop)
+./native/bin/build && ./native/bin/test
+
+# QA visual aislado (13 capturas PNG)
+QT_QPA_PLATFORM=offscreen ./native/bin/look-qa /tmp/lux-qa
+
+# Selftest Kindle 4 C99 (cuando se toque kindle/)
+gcc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lk && /tmp/lk --selftest
+```
+
+Otros scripts útiles:
+- `./native/bin/setup-voice` — crea `.venv` (Python 3.12 + `piper-tts` + `onnxruntime`) y descarga `es_AR-daniela-high` en `~/.local/share/piper/voices/` para TTS neuronal offline.
+- `./native/bin/install-desktop` — instala `~/.local/share/applications/lux.desktop` y `lux.svg` (se ejecuta solo desde `./native/bin/build`; omitir con `LUMBRE_SKIP_DESKTOP_INSTALL=1`).
+- `./lector --hub` / `./lector --mcp` — servidor headless y MCP built-in (JSON-RPC 2.0 stdio).
+
+## 3. Invariantes críticos de PDF y Autocrop
+- **Autocrop (`lumbre:crop`):** cuando `autocrop=true`, el PNG renderizado se recorta (`native/src/pdf_worker.cpp` o `books.postprocess_png()` en Pillow) e incrusta el recorte normalizado `cx,cy,cw,ch` en el chunk PNG `tEXt` `"lumbre:crop"` antes de `IDAT`.
+  - `books.png_crop_box(png)` lee ese chunk en Python puro deteniéndose en `IDAT`.
+  - `app.py` soporta `?crop=1` en `/books/<id>/page/<n>/words` y `/locate` (con `ETag` separado) y devuelve `cropBox`.
+  - En `Main.qml`, **siempre** se guardan anotaciones en coordenadas **canónicas sin recortar** (`uncropNormRect`) y se proyectan al vuelo con `cropNormRect` si `backend.autocrop && layout.cropBox`.
+  - `Controller::toggleAutocrop()` limpia `m_pageWordsCache` y `m_inflightPageWords` y vuelve a pedir `/words` y `/locate`.
+- **Offset vertical de `Image`:** `pageImage` y `pageImageRight` usan `verticalAlignment: Image.AlignTop` y `anchors.margins: 1`. Por lo tanto:
+  - `padX = img.x + (img.width - pw) * 0.5`
+  - `padY = img.y` (**NUNCA** `(img.height - ph) * 0.5`).
+- **Selección lineal en PDF:** `computePdfWordSelection()` debe seleccionar el rango lineal `lo..hi` en orden de lectura (NO recorte rectangular por `dragDistY`).
+- **Sin solapamiento vertical:** pasar siempre las tiras multilínea por `deoverlapLineStrips()` (en selección en vivo, `VISUAL` y anotaciones guardadas) para evitar franjas oscuras de doble transparencia.
+- **Orden de lectura de palabras:** `books.page_words()` usa `pdftotext -bbox-layout` (fallback `-bbox` con clustering por solapamiento vertical), aplica `html.unescape()` y propaga `block` y `line`.
+- **Reflow de PDF:** usar `_dehyphenate_text()` (preserva compuestos como `quantitatively-oriented` y une cortes silábicos) y `_strip_page_headers_footers()`.
+
+## 4. Trampas conocidas de Qt6 / QML / Controller
+- **Color QML:** usar siempre `.r/.g/.b`, **nunca** `.red/.green/.blue` (evalúan a `undefined` y pintan gris opaco).
+- **Íconos en botones compactos:** no usar emojis tipo `"🗑"` en `ToolButton` de Material (Qt los elide a `"..."`). Usar SVGs de 24×24 en `native/src/icons/` registrados en `resources.qrc` con `display: AbstractButton.IconOnly` y `padding: 0`.
+- **`Ctrl+L` (biblioteca):** llamar a `backend.openBook(targetId)` **antes** de `libraryDialog.close()` (cerrar primero destruye el delegate).
+- **1 dedo selecciona / 2 dedos scrollean:** mantener `Flickable { id: view; interactive: false }`, `preventStealing: true` en `pdfDragArea`/`pdfDragAreaRight`, y `grabPermissions: PointerHandler.CanTakeOverFromAnything` en el `WheelHandler` principal (si no, `TextEdit` se traga el gesto táctil en EPUB).
+- **Cero inyección de texto en `Controller::pageRichText()`:** **NO** inyectar `[nota]` ni ningún carácter extra en el HTML (rompe palabras y corrompe offsets). Los resaltados con nota se diferencian por tono más oscuro/saturado + `text-decoration:underline;` (EPUB) o borde inferior de 2 px (PDF).
+- **Separador de párrafos Qt:** normalizar `\u2029` → `" "` al leer `fragment.selectedText`.
+- **`editingText`:** los inputs del drawer lateral se habilitan en `editingText` bajo `(win.studyOpen || win.focusRightPeek)`; si no, escribir en el panel revelado en modo foco dispara atajos de lectura.
+- **`Controller::executeActions()`:** cualquier acción que modifique o revierta anotaciones (`highlight`, `bookmark`, `undo_last_action`, `delete_annotation`, `update_annotation`) debe activar `needsAnnotationsRefresh = true`.
+- **Orden en `toggleVisualMode()`:** asignar `win.visualMode = true` **antes** de llamar a `fragment.select(...)`, y en `fragment.onSelectedTextChanged` ignorar `selectionBarOpen` cuando `win.visualMode` es `true`.
+- **Coordenada Y en `epubReadingRail`:** `reading.y` ya equivale a `view.pageMargin`; no sumar `view.pageMargin` dos veces.
+- **IDs QML:** al usar `edit_file` sobre patrones repetidos (como `pageFrame` / `pageFrameRight`), verificar con `/usr/lib/qt6/bin/qmllint native/src/Main.qml` que no queden `id` duplicados.
+
+## 5. Contratos de UX y proveedores
+- **Guía de lectura vs resaltados:** la lectura en voz alta usa un lavado neutro muy sutil + **riel vertical de acento de 3 px** (`epubReadingRail` / `pdfReadingRail`, + línea guía inferior de 1.5 px en PDF). Los resaltados del usuario van en color semántico.
+- **Modo Vim:** `NORMAL` / `VISUAL` / `:COMANDO` con indicador inferior (se oculta el pill `NORMAL`/`VISUAL` cuando el banner compacto de `VISUAL` está visible). `scrollWithPageTurn(deltaY)` aplica cooldown de `260 ms` y `pendingScrollToBottom` al retroceder.
+- **Modo foco (`Z`):** barras superior/scrubber, inferior y panel derecho se ocultan y reaparecen por hover en sensores de borde (`14–16 px`) con delay de cierre de `350 ms`.
+- **Voz online pasiva:** en `Controller::pumpNarration()`, no llamar a `setError(...)` en fallos `cloud` de prefetch si `m_mode != "reading"`.
+- **Modelos CLI locales (`app.py`):** `_detect_local_cli_models()` ejecuta `agy models`, limpia ANSI y frames `\r` de spinner y cachea con TTL de 60 s.
+- **Agente:** respuestas y tarjetas con `source === "agent"` muestran `native/src/icons/robot.svg`.
+
+## 6. Convenciones de Git y pruebas
+- Commits atómicos en español con prefijo (`feat(...)`, `fix(...)`).
+- No hacer `git push` salvo que el usuario lo pida explícitamente.
+- No commitear capturas temporales (`scratch/`) ni `.venv/`.
