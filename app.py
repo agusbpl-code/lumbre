@@ -2,6 +2,7 @@
 import argparse
 import errno
 import fcntl
+import gzip
 import hashlib
 import json
 import mimetypes
@@ -95,6 +96,24 @@ def _store_toc_safe(conn, identifier, name, data):
 
 
 _FTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lumbre-fts')
+_STATIC_CACHE = {}
+_CATALOG_CACHE = {}
+
+
+def _invalidate_catalog_cache():
+    _CATALOG_CACHE.pop(str(DB_PATH), None)
+
+
+def _read_static_cached(file: Path):
+    key = str(file)
+    st = file.stat()
+    cached = _STATIC_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3]
+    raw = file.read_bytes()
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    _STATIC_CACHE[key] = (st.st_mtime_ns, st.st_size, raw, etag)
+    return raw, etag
 
 
 def _schedule_fts_index(identifier, parts):
@@ -118,6 +137,7 @@ def initialize():
         conn.execute('INSERT OR IGNORE INTO books (id, book) VALUES (?, ?)', ('demo', json.dumps(demo)))
         _index_if_needed(conn, 'demo', demo)
         memory_mod.sync_from_disk(conn, MEMORY_DIR)
+    _invalidate_catalog_cache()
 
 
 def refresh_library():
@@ -133,6 +153,7 @@ def refresh_library():
             if raw_source:
                 _store_toc_safe(conn, book['id'], Path(source).name, raw_source)
         _schedule_fts_index(book['id'], book.get('parts', []))
+        _invalidate_catalog_cache()
         known.add(book['id'])
 
     try:
@@ -143,10 +164,16 @@ def refresh_library():
 
 
 def _list_catalog():
+    key = str(DB_PATH)
+    cached = _CATALOG_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     with database() as conn:
         rows = conn.execute('SELECT book FROM books ORDER BY rowid DESC').fetchall()
-    return [{k: book[k] for k in ('id', 'title', 'kind')} for (value,) in rows
-            for book in [json.loads(value)]]
+    items = [{k: book[k] for k in ('id', 'title', 'kind')} for (value,) in rows
+             for book in [json.loads(value)]]
+    _CATALOG_CACHE[key] = items
+    return list(items)
 
 
 @lru_cache(maxsize=16)
@@ -354,10 +381,25 @@ class Handler(BaseHTTPRequestHandler):
     def output(self, body, mime='application/json', status=200, headers=None):
         if mime == 'application/json':
             body = json.dumps(body, ensure_ascii=False).encode()
+        extra = dict(headers or {})
+        base_mime = mime.split(';', 1)[0].strip().lower()
+        compressible = (
+            base_mime in (
+                'application/json',
+                'application/javascript',
+                'application/atom+xml',
+                'application/opensearchdescription+xml',
+            )
+            or base_mime.startswith('text/')
+        )
+        accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
+        if status != 304 and len(body) >= 1024 and compressible and 'gzip' in accept_encoding:
+            body = gzip.compress(body, compresslevel=5)
+            extra['Content-Encoding'] = 'gzip'
+            extra['Vary'] = 'Accept-Encoding'
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(body)))
-        extra = headers or {}
         if 'Cache-Control' not in extra:
             self.send_header('Cache-Control', 'no-store')
         for key, value in extra.items():
@@ -482,7 +524,12 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'GET':
             if path in STATIC:
                 file = WEB / STATIC[path]
-                return self.output(file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'text/javascript')
+                raw, etag = _read_static_cached(file)
+                mime = mimetypes.guess_type(file.name)[0] or 'text/javascript'
+                cache_headers = {'ETag': etag, 'Cache-Control': 'private, no-cache'}
+                if self.headers.get('If-None-Match') == etag:
+                    return self.output(b'', mime, status=304, headers=cache_headers)
+                return self.output(raw, mime, headers=cache_headers)
             if path == '/config':
                 return self.output(self._config_payload())
             if path == '/api/status':
@@ -714,6 +761,7 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute('UPDATE books SET source=? WHERE id=?', (source, book['id']))
                 db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
                 _store_toc_safe(conn, book['id'], name, data)
+            _invalidate_catalog_cache()
             return self.output(dict(id=book['id']))
         if path == '/transcribe':
             return self.output(dict(text=transcribe(self.body(2 * 1024 * 1024))))

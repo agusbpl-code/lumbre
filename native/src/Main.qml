@@ -907,7 +907,6 @@ ApplicationWindow {
                                 topPadding: 10
                                 bottomPadding: 10
                                 placeholderText: qsTr("Buscar en el libro…")
-                                text: backend.searchQuery
                                 onAccepted: backend.searchBook(text)
                                 onTextEdited: backend.searchBook(text)
                             }
@@ -1615,6 +1614,8 @@ ApplicationWindow {
                     { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
                     { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
                     { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
+                    { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
+                    { keys: "Alt+←", action: qsTr("Volver del último salto") },
                     { keys: "[ / ]", action: qsTr("Bajar o subir la velocidad de lectura") },
                     { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
                     { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },

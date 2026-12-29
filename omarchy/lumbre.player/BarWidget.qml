@@ -16,9 +16,25 @@ BarWidget {
   readonly property bool canToggle: player?.canTogglePlaying ?? false
   readonly property int fragment: player?.metadata?.["lumbre:fragment"] ?? 0
   readonly property int totalFragments: player?.metadata?.["lumbre:fragments"] ?? 0
-  readonly property real speed: player?.metadata?.["lumbre:speed"] ?? (player?.rate ?? 1.0)
+  readonly property real rawSpeed: player?.metadata?.["lumbre:speed"] ?? (player?.rate ?? 1.0)
+  property real pendingSpeed: -1
+  readonly property real speed: pendingSpeed > 0 ? pendingSpeed : rawSpeed
   readonly property var speedSteps: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
   property bool popupOpen: false
+
+  onRawSpeedChanged: {
+    if (pendingSpeed > 0 && Math.abs(rawSpeed - pendingSpeed) < 0.01) {
+      pendingSpeed = -1
+      pendingSpeedReset.stop()
+    }
+  }
+
+  Timer {
+    id: pendingSpeedReset
+    interval: 1500
+    repeat: false
+    onTriggered: root.pendingSpeed = -1
+  }
 
   function cycleSpeed() {
     if (!player) return
@@ -29,6 +45,8 @@ BarWidget {
         break
       }
     }
+    pendingSpeed = next
+    pendingSpeedReset.restart()
     player.rate = next
   }
 
@@ -57,7 +75,13 @@ BarWidget {
       text: root.playing ? "󰏤" : "󰐊"
       centerFigures: false
       interactive: root.canToggle
-      tooltipText: strings.t(root.playing ? "pause" : "play")
+      tooltipText: {
+        const action = strings.t(root.playing ? "pause" : "play")
+        if (!root.bookTitle) return action
+        if (root.totalFragments > 0)
+          return action + " · " + root.bookTitle + " (" + root.fragment + "/" + root.totalFragments + ")"
+        return action + " · " + root.bookTitle
+      }
       Accessible.role: Accessible.Button
       Accessible.name: tooltipText
       onPressed: function(button) {

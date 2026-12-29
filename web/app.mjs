@@ -174,7 +174,7 @@ function prefetchAdjacentPages(part) {
   const minPage = book.parts[0]?.page ?? 1;
   const maxPage = book.parts.at(-1)?.page ?? book.pages ?? 1;
   for (const target of getPrefetchPages(part.page, minPage, maxPage)) {
-    const cacheKey = `${book.id}/${target}`;
+    const cacheKey = `${book.id}/${target}/${einkMode}/${autocrop}`;
     if (prefetchedPages.has(cacheKey)) continue;
     prefetchedPages.add(cacheKey);
     const img = new Image();
@@ -244,7 +244,7 @@ async function fetchFollowLocation(part) {
 }
 
 function drawDocument(part) {
-  const key = `${book.id}/${part.page}/${textView}`;
+  const key = `${book.id}/${part.page}/${textView}/${einkMode}/${autocrop}`;
   const container = $('document');
   if (key !== pageKey) {
     pageKey = key;
@@ -982,13 +982,13 @@ $('eink-toggle').onclick = () => {
   einkMode = !einkMode;
   localStorage.setItem('einkMode', einkMode ? '1' : '0');
   drawRenderToggles();
-  if (typeof render === 'function') render();
+  draw();
 };
 $('crop-toggle').onclick = () => {
   autocrop = !autocrop;
   localStorage.setItem('autocrop', autocrop ? '1' : '0');
   drawRenderToggles();
-  if (typeof render === 'function') render();
+  draw();
 };
 $('send-tablet').onclick = () => sendCurrentBookToDevice('tablet');
 $('send-kindle').onclick = () => sendCurrentBookToDevice('kindle');

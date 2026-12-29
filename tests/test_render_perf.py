@@ -1,4 +1,5 @@
 """Tests for C++ poppler-cpp worker, E-Ink 4/8-bit + autocrop, MB LRU cache, and HTTP/1.1 Keep-Alive."""
+import gzip
 import http.client
 import json
 import tempfile
@@ -191,6 +192,36 @@ class HttpKeepAliveAndEinkTests(unittest.TestCase):
             r3 = conn.getresponse()
             r3.read()
             self.assertEqual(r3.status, 400)
+        finally:
+            conn.close()
+
+    def test_static_gzip_and_etag_304(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            # GET /app.mjs with Accept-Encoding: gzip
+            conn.request('GET', '/app.mjs', headers={'Accept-Encoding': 'gzip'})
+            r1 = conn.getresponse()
+            gz_body = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader('Content-Encoding'), 'gzip')
+            self.assertEqual(r1.getheader('Vary'), 'Accept-Encoding')
+            self.assertEqual(gzip.decompress(gz_body), (app.WEB / 'app.mjs').read_bytes())
+
+            # GET /style.css returns ETag and second GET with If-None-Match returns 304
+            conn.request('GET', '/style.css')
+            r2 = conn.getresponse()
+            css_body = r2.read()
+            self.assertEqual(r2.status, 200)
+            self.assertIsNone(r2.getheader('Content-Encoding'))
+            etag = r2.getheader('ETag')
+            self.assertTrue(etag)
+            self.assertEqual(css_body, (app.WEB / 'style.css').read_bytes())
+
+            conn.request('GET', '/style.css', headers={'If-None-Match': etag})
+            r3 = conn.getresponse()
+            body3 = r3.read()
+            self.assertEqual(r3.status, 304)
+            self.assertEqual(body3, b'')
         finally:
             conn.close()
 
