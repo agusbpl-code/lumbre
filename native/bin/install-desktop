@@ -4,24 +4,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NATIVE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN_PATH="${NATIVE_DIR}/build/lector_native"
-ICON_SRC="${NATIVE_DIR}/src/icons/lumbre.svg"
+ICON_SRC="${NATIVE_DIR}/src/icons/lux.svg"
 
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
-DESKTOP_FILE="${APPS_DIR}/lumbre.desktop"
-ICON_DST="${ICONS_DIR}/lumbre.svg"
+DESKTOP_FILE="${APPS_DIR}/lux.desktop"
+ICON_DST="${ICONS_DIR}/lux.svg"
 
 mkdir -p "$APPS_DIR" "$ICONS_DIR"
+
+# Remove legacy Lumbre desktop entry/icon so the app does not appear twice.
+rm -f "${APPS_DIR}/lumbre.desktop" "${ICONS_DIR}/lumbre.svg"
+
 cp "$ICON_SRC" "$ICON_DST"
 
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Lumbre
+Name=Lux
 GenericName=Lector PDF y EPUB
-Comment=Lector de PDF y EPUB con asistente
+Comment=Lector de PDF y EPUB rápido, accesible y agent-first
 Exec=${BIN_PATH} %f
-Icon=lumbre
+Icon=lux
 Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;application/epub+zip;

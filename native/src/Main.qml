@@ -11,7 +11,7 @@ ApplicationWindow {
     minimumWidth: 560
     minimumHeight: 420
     visible: true
-    title: backend.title.length > 0 ? backend.title : qsTr("Lumbre")
+    title: backend.title.length > 0 ? backend.title : qsTr("Lux")
     color: theme.background
     onWidthChanged: refreshHighlightGeometry()
     onHeightChanged: refreshHighlightGeometry()
@@ -4508,7 +4508,7 @@ ApplicationWindow {
                         Accessible.checked: backend.conversationEnabled
                         Accessible.description: backend.conversationEnabled
                                                 ? backend.conversationStatus
-                                                : qsTr("Decí «esperá» mientras Lumbre narra para preguntar por voz.")
+                                                : qsTr("Decí «esperá» mientras Lux narra para preguntar por voz.")
                         ToolTip.text: text + (backend.conversationEnabled
                                               ? " · " + backend.conversationStatus : "")
                         background: Rectangle {
@@ -5090,7 +5090,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     wrapMode: Text.Wrap
-                    text: qsTr("Al reproducir, Lumbre envía texto a Azure Speech y prepara el resto del libro, incluso en pausa. Requiere una clave y puede generar cargos.")
+                    text: qsTr("Al reproducir, Lux envía texto a Azure Speech y prepara el resto del libro, incluso en pausa. Requiere una clave y puede generar cargos.")
                 }
 
                 Rectangle {

@@ -74,10 +74,10 @@ install(TARGETS lector_native RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET lumbre_pdf_worker)
   install(TARGETS lumbre_pdf_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-set(LUMBRE_BIN_PATH "${CMAKE_INSTALL_FULL_BINDIR}/lector_native")
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/lumbre.desktop.in
-               ${CMAKE_CURRENT_BINARY_DIR}/lumbre.desktop @ONLY)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lumbre.desktop
+set(LUX_BIN_PATH "${CMAKE_INSTALL_FULL_BINDIR}/lector_native")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/lux.desktop.in
+               ${CMAKE_CURRENT_BINARY_DIR}/lux.desktop @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lux.desktop
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/icons/lumbre.svg
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/icons/lux.svg
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps)

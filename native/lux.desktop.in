@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Lumbre
+Name=Lux
 GenericName=Lector PDF y EPUB
-Comment=Lector de PDF y EPUB con asistente
-Exec=@LUMBRE_BIN_PATH@ %f
-Icon=lumbre
+Comment=Lector de PDF y EPUB rápido, accesible y agent-first
+Exec=@LUX_BIN_PATH@ %f
+Icon=lux
 Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;application/epub+zip;
