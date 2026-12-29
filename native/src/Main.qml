@@ -24,12 +24,15 @@ ApplicationWindow {
     property bool focusMode: false
     property bool focusTopPeek: false
     property bool focusBottomPeek: false
+    property bool focusRightPeek: false
     onFocusModeChanged: {
         if (!focusMode) {
             focusTopPeek = false;
             focusBottomPeek = false;
+            focusRightPeek = false;
             focusTopHideTimer.stop();
             focusBottomHideTimer.stop();
+            focusRightHideTimer.stop();
         }
     }
     property bool visualMode: false
@@ -81,10 +84,10 @@ ApplicationWindow {
     readonly property bool editingText: question.activeFocus
                                         || win.vimCommandOpen
                                         || vimCommandInput.activeFocus
-                                        || (win.studyOpen && (searchInput.activeFocus
-                                                              || noteInput.activeFocus
-                                                              || memoryInput.activeFocus
-                                                              || win.editingNoteId.length > 0))
+                                        || ((win.studyOpen || win.focusRightPeek) && (searchInput.activeFocus
+                                                                                      || noteInput.activeFocus
+                                                                                      || memoryInput.activeFocus
+                                                                                      || win.editingNoteId.length > 0))
                                         || selectionNoteInput.activeFocus
                                         || popoverNoteInput.activeFocus
                                         || goToPageDialog.opened
@@ -3276,13 +3279,27 @@ ApplicationWindow {
             Rectangle {
                 id: studyDrawer
                 objectName: "studyDrawer"
-                visible: win.studyOpen && !win.focusMode
+                visible: (win.studyOpen && !win.focusMode) || (win.focusMode && win.focusRightPeek)
                 clip: true
                 Layout.fillHeight: true
                 Layout.preferredWidth: Math.min(340, Math.max(280, Math.round(win.width * 0.34)))
                 color: theme.colors.lighter_background || theme.background
                 border.color: theme.colors.selection
                 border.width: 1
+
+                HoverHandler {
+                    id: studyDrawerHover
+                    onHoveredChanged: {
+                        if (!win.focusMode)
+                            return;
+                        if (hovered) {
+                            focusRightHideTimer.stop();
+                            win.focusRightPeek = true;
+                        } else {
+                            focusRightHideTimer.restart();
+                        }
+                    }
+                }
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -4269,7 +4286,8 @@ ApplicationWindow {
                             font.family: "monospace"
                             font.pixelSize: 10
                             font.bold: true
-                            color: (win.vimCommandOpen || win.visualMode) ? theme.accent : (theme.colors.muted || theme.foreground)
+                            color: (win.vimCommandOpen || win.visualMode) ? theme.accent : theme.foreground
+                            opacity: (win.vimCommandOpen || win.visualMode) ? 1.0 : 0.78
                         }
                     }
 
@@ -5583,6 +5601,18 @@ ApplicationWindow {
         }
     }
 
+    Timer {
+        id: focusRightHideTimer
+        interval: 350
+        repeat: false
+        onTriggered: {
+            if (win.focusMode && !focusRightSensorHover.hovered && !studyDrawerHover.hovered
+                && !searchInput.activeFocus && !noteInput.activeFocus && !memoryInput.activeFocus
+                && win.editingNoteId.length === 0)
+                win.focusRightPeek = false;
+        }
+    }
+
     Item {
         id: focusTopSensor
         objectName: "focusTopSensor"
@@ -5624,6 +5654,29 @@ ApplicationWindow {
                     win.focusBottomPeek = true;
                 } else {
                     focusBottomHideTimer.restart();
+                }
+            }
+        }
+    }
+
+    Item {
+        id: focusRightSensor
+        objectName: "focusRightSensor"
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: 14
+        z: 45
+        visible: win.focusMode && backend.size > 0
+
+        HoverHandler {
+            id: focusRightSensorHover
+            onHoveredChanged: {
+                if (hovered) {
+                    focusRightHideTimer.stop();
+                    win.focusRightPeek = true;
+                } else {
+                    focusRightHideTimer.restart();
                 }
             }
         }

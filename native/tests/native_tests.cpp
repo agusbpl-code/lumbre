@@ -4148,32 +4148,45 @@ private slots:
         auto *toolbar = item(window->contentItem(), QStringLiteral("toolbar"));
         auto *scrubber = item(window->contentItem(), QStringLiteral("readingScrubber"));
         auto *questionPanel = item(window->contentItem(), QStringLiteral("questionPanel"));
-        QVERIFY(toolbar && scrubber && questionPanel);
+        auto *studyDrawer = item(window->contentItem(), QStringLiteral("studyDrawer"));
+        QVERIFY(toolbar && scrubber && questionPanel && studyDrawer);
 
         QCOMPARE(toolbar->isVisible(), true);
         QCOMPARE(scrubber->isVisible(), true);
         QCOMPARE(questionPanel->isVisible(), true);
+        QCOMPARE(studyDrawer->isVisible(), false);
 
         window->setProperty("focusMode", true);
         QCOMPARE(toolbar->isVisible(), false);
         QCOMPARE(scrubber->isVisible(), false);
         QCOMPARE(questionPanel->isVisible(), false);
+        QCOMPARE(studyDrawer->isVisible(), false);
 
         window->setProperty("focusTopPeek", true);
         QCOMPARE(toolbar->isVisible(), true);
         QCOMPARE(scrubber->isVisible(), true);
         QCOMPARE(questionPanel->isVisible(), false);
+        QCOMPARE(studyDrawer->isVisible(), false);
 
         window->setProperty("focusTopPeek", false);
         window->setProperty("focusBottomPeek", true);
         QCOMPARE(toolbar->isVisible(), false);
         QCOMPARE(questionPanel->isVisible(), true);
+        QCOMPARE(studyDrawer->isVisible(), false);
+
+        window->setProperty("focusBottomPeek", false);
+        window->setProperty("focusRightPeek", true);
+        QCOMPARE(toolbar->isVisible(), false);
+        QCOMPARE(questionPanel->isVisible(), false);
+        QCOMPARE(studyDrawer->isVisible(), true);
 
         window->setProperty("focusMode", false);
         QCOMPARE(window->property("focusTopPeek").toBool(), false);
         QCOMPARE(window->property("focusBottomPeek").toBool(), false);
+        QCOMPARE(window->property("focusRightPeek").toBool(), false);
         QCOMPARE(toolbar->isVisible(), true);
         QCOMPARE(questionPanel->isVisible(), true);
+        QCOMPARE(studyDrawer->isVisible(), false);
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
