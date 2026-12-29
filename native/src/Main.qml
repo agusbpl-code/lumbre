@@ -29,7 +29,7 @@ ApplicationWindow {
     property bool barControlsAvailable: false
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
-                                        || library.popup.visible
+                                        || library.popup.visible || goToPageDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
                                             && !settingsDialog.opened && !help.opened
 
@@ -205,6 +205,16 @@ ApplicationWindow {
     Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
     Shortcut { sequence: "PageDown"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
     Shortcut { sequence: "PageUp"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
+    Shortcut {
+        sequence: "Ctrl+G"
+        enabled: backend.ready && backend.pages > 1 && !settingsDialog.opened
+        onActivated: {
+            goToPageInput.text = String(backend.page);
+            goToPageDialog.open();
+            goToPageInput.forceActiveFocus();
+            goToPageInput.selectAll();
+        }
+    }
     Shortcut { sequence: "Q"; enabled: !win.editingText && !settingsDialog.opened && !help.opened; onActivated: Qt.quit() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
     Shortcut { sequence: "?"; enabled: !win.editingText && !settingsDialog.opened; onActivated: help.opened ? help.close() : help.open() }
@@ -405,6 +415,17 @@ ApplicationWindow {
                     opacity: 0.85
                     Layout.leftMargin: 2
                     Layout.rightMargin: 2
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            goToPageInput.text = String(backend.page);
+                            goToPageDialog.open();
+                            goToPageInput.forceActiveFocus();
+                            goToPageInput.selectAll();
+                        }
+                    }
                 }
 
                 IconButton {
@@ -555,38 +576,53 @@ ApplicationWindow {
                     color: theme.foreground
                 }
 
-                Image {
-                    id: pageImage
-                    objectName: "pageImage"
-                    property real lastAspectRatio: 1.414
+                Rectangle {
+                    id: pageFrame
+                    objectName: "pageFrame"
                     Layout.fillWidth: true
-                    Layout.preferredHeight: reading.width * lastAspectRatio
+                    Layout.preferredHeight: reading.width * pageImage.lastAspectRatio
                     visible: view.showingPdf
-                    asynchronous: true
-                    cache: true
-                    smooth: true
-                    mipmap: true
-                    source: view.showingPdf ? backend.fastPageImageUrl : ""
-                    onSourceChanged: {
-                        view.contentY = 0
-                        win.refreshHighlightGeometry()
-                        if (backend.followReader) win.centerHighlight()
+                    radius: 4
+                    color: backend.einkMode ? "#f4f3ee" : "#ffffff"
+                    border.color: theme.colors.selection
+                    border.width: 1
+
+                    Image {
+                        id: pageImage
+                        objectName: "pageImage"
+                        property real lastAspectRatio: 1.414
+                        anchors.fill: parent
+                        visible: view.showingPdf
+                        asynchronous: true
+                        cache: true
+                        smooth: true
+                        mipmap: true
+                        source: view.showingPdf ? backend.fastPageImageUrl : ""
+                        onSourceChanged: {
+                            view.contentY = 0
+                            win.refreshHighlightGeometry()
+                            if (backend.followReader) win.centerHighlight()
+                        }
+                        onSourceSizeChanged: {
+                            if (sourceSize.width > 0 && sourceSize.height > 0)
+                                lastAspectRatio = sourceSize.height / sourceSize.width
+                            win.refreshHighlightGeometry()
+                        }
+                        onWidthChanged: win.refreshHighlightGeometry()
+                        fillMode: Image.PreserveAspectFit
                     }
-                    onSourceSizeChanged: {
-                        if (sourceSize.width > 0 && sourceSize.height > 0)
-                            lastAspectRatio = sourceSize.height / sourceSize.width
-                        win.refreshHighlightGeometry()
-                    }
-                    onWidthChanged: win.refreshHighlightGeometry()
-                    fillMode: Image.PreserveAspectFit
                 }
 
                 Label {
                     objectName: "page"
                     Layout.fillWidth: true
                     visible: !win.focusMode && backend.size > 0
-                    text: qsTr("Página %1 de %2 · Fragmento %3 de %4")
-                          .arg(backend.page).arg(backend.pages).arg(backend.position + 1).arg(backend.size)
+                    text: qsTr("Página %1 de %2 · %3% · Fragmento %4 de %5")
+                          .arg(backend.page)
+                          .arg(backend.pages)
+                          .arg(backend.size > 0 ? Math.round(((backend.position + 1) / backend.size) * 100) : 0)
+                          .arg(backend.position + 1)
+                          .arg(backend.size)
                     color: theme.colors.muted || theme.foreground
                 }
             }
@@ -1499,6 +1535,58 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: goToPageDialog
+        objectName: "goToPageDialog"
+        title: qsTr("Ir a página")
+        anchors.centerIn: Overlay.overlay
+        width: 280
+        modal: true
+        focus: true
+        topPadding: 16
+        bottomPadding: 12
+        leftPadding: 20
+        rightPadding: 20
+        Material.elevation: 8
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            border.width: 1
+            radius: theme.radius
+        }
+        Overlay.modal: Rectangle { color: "#80000000" }
+        footer: DialogButtonBox {
+            background: Item {}
+            Button {
+                text: qsTr("Cancelar")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: qsTr("Ir")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: {
+                    const target = parseInt(goToPageInput.text, 10);
+                    if (!isNaN(target))
+                        backend.goToPage(target);
+                    goToPageDialog.close();
+                }
+            }
+        }
+
+        contentItem: TextField {
+            id: goToPageInput
+            objectName: "goToPageInput"
+            inputMethodHints: Qt.ImhDigitsOnly
+            placeholderText: qsTr("Página 1–%1").arg(backend.pages)
+            onAccepted: {
+                const target = parseInt(text, 10);
+                if (!isNaN(target))
+                    backend.goToPage(target);
+                goToPageDialog.close();
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -1519,6 +1607,8 @@ ApplicationWindow {
                 model: [
                     { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
                     { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
+                    { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
+                    { keys: "Ctrl+G", action: qsTr("Ir a una página") },
                     { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
                     { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
                     { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
@@ -1536,7 +1626,7 @@ ApplicationWindow {
                     spacing: 24
 
                     Label {
-                        Layout.preferredWidth: 64
+                        Layout.preferredWidth: 96
                         text: modelData.keys
                         color: theme.accent
                         font.bold: true

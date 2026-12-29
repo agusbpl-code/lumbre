@@ -1952,6 +1952,51 @@ private slots:
         controller.toggleAutocrop();
         QVERIFY(controller.autocrop());
         QVERIFY(controller.pageImageUrl().toString().contains(QStringLiteral("crop=1")));
+        // Restore persisted preferences so subsequent tests start clean.
+        controller.toggleEinkMode();
+        controller.toggleAutocrop();
+        QVERIFY(!controller.einkMode());
+        QVERIFY(!controller.autocrop());
+        controller.stop();
+    }
+
+    void goToPageDialogOpensWithCtrlGAndJumps() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QCOMPARE(controller.page(), 1);
+
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("goToPageDialog"));
+        QVERIFY(dialog);
+        QVERIFY(!dialog->property("opened").toBool());
+
+        QTest::keyClick(window, Qt::Key_G, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+
+        auto *input = dialog->findChild<QQuickItem *>(QStringLiteral("goToPageInput"));
+        if (!input)
+            input = dialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(input);
+        input->setProperty("text", QStringLiteral("2"));
+        input->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+
+        QTRY_COMPARE_WITH_TIMEOUT(controller.page(), 2, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
     }
 

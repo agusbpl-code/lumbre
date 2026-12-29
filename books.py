@@ -4,6 +4,7 @@ import io
 import json
 import os
 import posixpath
+import queue
 import re
 import struct
 import subprocess
@@ -476,21 +477,17 @@ def _find_worker_binary():
     return None
 
 
-class PdfWorkerClient:
-    """Thread-safe persistent subprocess client for `lumbre_pdf_worker`."""
+class _PdfWorkerSlot:
+    """Single lazily-started subprocess slot for `lumbre_pdf_worker`."""
 
-    def __init__(self, binary_path=None):
-        self._explicit_binary = Path(binary_path) if binary_path else None
-        self._lock = threading.Lock()
+    def __init__(self, get_binary):
+        self._get_binary = get_binary
         self._proc = None
 
-    def available(self):
-        return (self._explicit_binary or _find_worker_binary()) is not None
-
-    def _ensure_proc(self):
+    def ensure_proc(self):
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        binary = self._explicit_binary or _find_worker_binary()
+        binary = self._get_binary()
         if binary is None or not binary.is_file():
             return None
         self._proc = subprocess.Popen(
@@ -502,9 +499,23 @@ class PdfWorkerClient:
         )
         return self._proc
 
+    def kill(self):
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
     def close(self):
-        with self._lock:
-            proc, self._proc = self._proc, None
+        proc, self._proc = self._proc, None
         if proc is not None:
             try:
                 if proc.stdin:
@@ -516,10 +527,57 @@ class PdfWorkerClient:
                     proc.kill()
                 except Exception:
                     pass
+            finally:
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+
+
+class PdfWorkerClient:
+    """Thread-safe persistent subprocess pool for `lumbre_pdf_worker`."""
+
+    def __init__(self, binary_path=None, pool_size=2):
+        self._explicit_binary = Path(binary_path) if binary_path else None
+        self._pool_size = max(1, int(pool_size))
+        self._slots = [_PdfWorkerSlot(self._binary) for _ in range(self._pool_size)]
+        self._pool = queue.Queue(maxsize=self._pool_size)
+        for slot in self._slots:
+            self._pool.put(slot)
+        self._closed = False
+        self._state_lock = threading.Lock()
+
+    def _binary(self):
+        return self._explicit_binary or _find_worker_binary()
+
+    def available(self):
+        return self._binary() is not None
+
+    def _acquire_slot(self):
+        return self._pool.get()
+
+    def _release_slot(self, slot):
+        with self._state_lock:
+            closed = self._closed
+        if closed:
+            slot.close()
+        self._pool.put(slot)
+
+    def close(self):
+        with self._state_lock:
+            self._closed = True
+            slots = list(self._slots)
+        for slot in slots:
+            slot.close()
 
     def ping(self):
-        with self._lock:
-            proc = self._ensure_proc()
+        slot = self._acquire_slot()
+        try:
+            with self._state_lock:
+                if self._closed:
+                    return False
+            proc = slot.ensure_proc()
             if proc is None:
                 return False
             try:
@@ -527,16 +585,22 @@ class PdfWorkerClient:
                 proc.stdin.flush()
                 return proc.stdout.readline().strip() == b'PONG'
             except OSError:
-                self._proc = None
+                slot.kill()
                 return False
+        finally:
+            self._release_slot(slot)
 
     def render(self, pdf_path, page, scale_to=1500, fmt='rgb', crop=False):
         norm_fmt = normalize_render_format(fmt)
         path_str = str(Path(pdf_path).resolve())
         cmd = f'RENDER {int(page)} {int(scale_to)} {norm_fmt} {1 if crop else 0} {path_str}\n'.encode('utf-8')
-        with self._lock:
+        slot = self._acquire_slot()
+        try:
             for attempt in range(2):
-                proc = self._ensure_proc()
+                with self._state_lock:
+                    if self._closed:
+                        return None
+                proc = slot.ensure_proc()
                 if proc is None:
                     return None
                 try:
@@ -558,14 +622,12 @@ class PdfWorkerClient:
                         raise ValueError(f'Worker PDF: {header[4:]}')
                     raise OSError(f'Respuesta inválida del worker: {header!r}')
                 except OSError:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    self._proc = None
+                    slot.kill()
                     if attempt == 1:
                         return None
-        return None
+            return None
+        finally:
+            self._release_slot(slot)
 
 
 PDF_WORKER = PdfWorkerClient()

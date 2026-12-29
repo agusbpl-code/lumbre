@@ -90,6 +90,8 @@ Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetwor
     m_selectedModel = settings.value(modelSetting(m_provider)).toString();
     const double savedSpeed = settings.value(QStringLiteral("playbackSpeed"), 1.0).toDouble();
     m_playbackSpeed = qBound(0.75, savedSpeed, 2.0);
+    m_einkMode = settings.value(QStringLiteral("einkMode"), false).toBool();
+    m_autocrop = settings.value(QStringLiteral("autocrop"), false).toBool();
 
     const QString root = QString::fromUtf8(LECTOR_ROOT);
     QString python = root + QStringLiteral("/.venv/bin/python");
@@ -705,7 +707,7 @@ void Controller::ask(const QString &question) {
                 if (revision != m_revision || !m_ready)
                     return;
                 if (audio->error() != QNetworkReply::NoError) {
-                    const auto detail = QJsonDocument::fromJson(audio->readAll()).object()
+                    const auto detail = QJsonDocument::fromJson(audio->isOpen() ? audio->readAll() : QByteArray()).object()
                                             .value(QStringLiteral("error")).toString();
                     if (!detail.isEmpty())
                         setError(detail);
@@ -787,7 +789,7 @@ void Controller::refreshModels() {
         reply->deleteLater();
         if (!m_ready || revision != m_modelsRevision)
             return;
-        const auto response = QJsonDocument::fromJson(reply->readAll());
+        const auto response = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray());
         if (reply->error() != QNetworkReply::NoError) {
             const QString detail = response.object().value(QStringLiteral("error")).toString();
             setError(detail.isEmpty() ? tr("No se pudieron cargar los modelos.") : detail);
@@ -953,7 +955,7 @@ void Controller::requestNarration() {
         // narration the window has already left behind.
         if (revision != m_revision || m_mode != QStringLiteral("reading"))
             return;
-        const QByteArray wav = reply->readAll();
+        const QByteArray wav = reply->isOpen() ? reply->readAll() : QByteArray();
         QString error;
         if (reply->error() != QNetworkReply::NoError) {
             error = QJsonDocument::fromJson(wav).object().value(QStringLiteral("error")).toString();
@@ -1051,14 +1053,14 @@ void Controller::pumpNarration() {
                 else {
                     m_prepareFailed = true;
                     if (voice == QStringLiteral("cloud")) {
-                        const auto detail = QJsonDocument::fromJson(reply->readAll()).object()
+                        const auto detail = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray()).object()
                                                 .value(QStringLiteral("error")).toString();
                         setError(detail.isEmpty() ? tr("No se pudo preparar la voz online.") : detail);
                     }
                 }
             } else if (reply->error() != QNetworkReply::NoError) {
                 m_saveIndex = -1;
-                const auto detail = QJsonDocument::fromJson(reply->readAll()).object()
+                const auto detail = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray()).object()
                                         .value(QStringLiteral("error")).toString();
                 setError(detail.isEmpty() ? tr("No se pudo guardar la narración.") : detail);
                 emit narrationSaveChanged();
@@ -1592,7 +1594,7 @@ void Controller::askByVoice(const QString &question, int epoch) {
             if (!m_ready || epoch != m_conversationEpoch || revision != m_revision
                 || m_conversationState != QStringLiteral("answering"))
                 return;
-            const QByteArray wav = audio->readAll();
+            const QByteArray wav = audio->isOpen() ? audio->readAll() : QByteArray();
             if (audio->error() != QNetworkReply::NoError || !wav.startsWith("RIFF")
                 || !writeAudio(wav)) {
                 setError(tr("No se pudo generar la respuesta de voz."));
@@ -1816,12 +1818,14 @@ void Controller::refreshCurrentPageUrl() {
 
 void Controller::toggleEinkMode() {
     m_einkMode = !m_einkMode;
+    readerSettings().setValue(QStringLiteral("einkMode"), m_einkMode);
     emit renderOptionsChanged();
     refreshCurrentPageUrl();
 }
 
 void Controller::toggleAutocrop() {
     m_autocrop = !m_autocrop;
+    readerSettings().setValue(QStringLiteral("autocrop"), m_autocrop);
     emit renderOptionsChanged();
     refreshCurrentPageUrl();
 }
@@ -2361,7 +2365,7 @@ void Controller::requestHighlight(int page, int position) {
         reply->deleteLater();
         if (!m_ready)
             return;
-        setHighlight(QString::fromUtf8(reply->readAll()));
+        setHighlight(QString::fromUtf8(reply->isOpen() ? reply->readAll() : QByteArray()));
     });
 }
 
@@ -2402,7 +2406,7 @@ void Controller::importBook(const QString &path) {
         reply->deleteLater();
         if (!m_ready)
             return;
-        const auto response = QJsonDocument::fromJson(reply->readAll()).object();
+        const auto response = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray()).object();
         if (reply->error() != QNetworkReply::NoError) {
             const auto detail = response.value(QStringLiteral("error")).toString();
             setError(detail.isEmpty() ? tr("No se pudo importar el libro.") : detail);

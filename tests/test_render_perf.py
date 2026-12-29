@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import app
@@ -69,6 +70,22 @@ class RenderAndCacheTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             books.normalize_render_format('invalid')
+
+    def test_parallel_cpp_worker_pool_renders_concurrently(self):
+        pages = [1, 2, 3, 1]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [
+                executor.submit(books.render_pdf_page, self.pdf_path, page, scale_to=1200, fmt='rgb', crop=False)
+                for page in pages
+            ]
+            results = [future.result() for future in futures]
+        self.assertEqual(len(results), 4)
+        for png in results:
+            self.assertIsInstance(png, bytes)
+            self.assertTrue(png.startswith(b'\x89PNG\r\n\x1a\n'))
+            w, h = books.png_size(png)
+            self.assertGreater(w, 0)
+            self.assertGreater(h, 0)
 
     def test_lru_byte_budget_eviction_ram_and_disk(self):
         cache_dir = self.root / 'cache'
