@@ -4,9 +4,12 @@ import os
 import re
 import unicodedata
 from typing import Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 API = 'https://api.openai.com/v1'
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 INSTRUCTIONS = (
     'Respondé en español, en 2 a 5 frases fáciles de escuchar. Fundamentá la respuesta en los '
     'fragmentos y mencioná su página o sección cuando ayude. Si el material es insuficiente, decilo. '
@@ -36,15 +39,49 @@ def terms(text):
     return {word for word in re.findall(r'[a-z0-9]{3,}', text) if word not in STOP}
 
 
+def _sanitize_history(history):
+    turns = []
+    for turn in (history or [])[-4:]:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get('role')
+        content = turn.get('content') or turn.get('text') or ''
+        if role in ('user', 'assistant') and content:
+            turns.append({'role': role, 'content': str(content)[:2000]})
+    return turns
+
+
+def _read_json_response(request, timeout, provider_name='El proveedor'):
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPError as exc:
+        raise ValueError(f'{provider_name} devolvió un error HTTP ({exc.code}).') from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError(f'No se pudo conectar con {provider_name} o la solicitud venció.') from None
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError(f'La respuesta de {provider_name} supera el tamaño máximo permitido.')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError(f'{provider_name} devolvió una respuesta JSON inválida.') from None
+    if not isinstance(data, dict):
+        raise ValueError(f'{provider_name} devolvió un formato de respuesta inesperado.')
+    return data
+
+
 def context(book, index, question, memory_snippets=None, annotations=None):
-    parts = book['parts']
-    local = range(max(0, index - 2), min(len(parts), index + 2))
-    query = terms(question)
-    ranked = sorted((i for i in range(index + 1) if i not in local),
-                    key=lambda i: (len(query & terms(parts[i]['text'])), i), reverse=True)
-    chosen = sorted(set(local) | {i for i in ranked[:5] if query & terms(parts[i]['text'])})
-    label = 'Página' if book['kind'] == 'pdf' else 'Sección'
-    blocks = [f"{label} {parts[i]['page']}: {parts[i]['text']}" for i in chosen]
+    parts = book.get('parts') or []
+    blocks = []
+    if parts:
+        clamped = max(0, min(int(index), len(parts) - 1))
+        local = range(max(0, clamped - 2), min(len(parts), clamped + 2))
+        query = terms(question)
+        ranked = sorted((i for i in range(clamped + 1) if i not in local),
+                        key=lambda i: (len(query & terms(parts[i]['text'])), i), reverse=True)
+        chosen = sorted(set(local) | {i for i in ranked[:5] if query & terms(parts[i]['text'])})
+        label = 'Página' if book['kind'] == 'pdf' else 'Sección'
+        blocks.extend(f"{label} {parts[i]['page']}: {parts[i]['text']}" for i in chosen)
     if annotations:
         blocks.append('--- Subrayados relevantes ---')
         for ann in list(annotations)[:12]:
@@ -71,7 +108,9 @@ class LLMProvider(Protocol):
 
 class MockProvider:
     def answer(self, question, excerpts, history):
-        lines = excerpts.splitlines()
+        lines = [line for line in (excerpts or '').splitlines() if line.strip()]
+        if not lines:
+            return 'Modo de prueba. No hay fragmentos disponibles para responder.'
         best = max(lines, key=lambda line: len(terms(question) & terms(line)))
         return f'Modo de prueba. El fragmento relacionado dice: {best}'
 
@@ -81,7 +120,11 @@ class OllamaProvider:
     models = ('llama3.2', 'qwen2.5:7b', 'mistral')
 
     def __init__(self, base_url=None, default_model=None):
-        self.base_url = (base_url or os.environ.get('LECTOR_OLLAMA_URL', 'http://127.0.0.1:11434')).rstrip('/')
+        raw_url = (base_url or os.environ.get('LECTOR_OLLAMA_URL', 'http://127.0.0.1:11434')).strip().rstrip('/')
+        parsed = urlsplit(raw_url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            raise ValueError('La URL de Ollama debe usar http o https y tener un host válido.')
+        self.base_url = raw_url
         self.default_model = default_model or os.environ.get('LECTOR_OLLAMA_MODEL', 'llama3.2')
 
     def answer(self, question, excerpts, history, model=''):
@@ -89,11 +132,7 @@ class OllamaProvider:
         if not chosen_model:
             raise ValueError('Configurá un modelo de Ollama válido.')
         messages = [{'role': 'system', 'content': INSTRUCTIONS}]
-        for turn in (history or [])[-4:]:
-            role = turn.get('role')
-            content = turn.get('content') or turn.get('text') or ''
-            if role in ('user', 'assistant') and content:
-                messages.append({'role': role, 'content': str(content)[:2000]})
+        messages.extend(_sanitize_history(history))
         messages.append({
             'role': 'user',
             'content': json.dumps(dict(question=question, excerpts=excerpts), ensure_ascii=False),
@@ -104,8 +143,7 @@ class OllamaProvider:
             json.dumps(payload, ensure_ascii=False).encode('utf-8'),
             {'Content-Type': 'application/json'},
         )
-        with urlopen(request, timeout=60) as response:
-            result = json.load(response)
+        result = _read_json_response(request, timeout=60, provider_name='Ollama')
         answer = ((result.get('message') or {}).get('content') or result.get('response') or '').strip()
         if not answer:
             raise ValueError('Ollama no devolvió una respuesta de texto.')
@@ -118,16 +156,16 @@ class OpenAIProvider:
     def answer(self, question, excerpts, history, model=''):
         if model and model not in self.models:
             raise ValueError('Elegí un modelo disponible de OpenAI.')
-        key = os.environ.get('OPENAI_API_KEY')
+        key = (os.environ.get('OPENAI_API_KEY') or '').strip()
         if not key:
             raise ValueError('Configurá OPENAI_API_KEY en el proceso local.')
+        safe_history = _sanitize_history(history)
         payload = dict(model=model or os.environ.get('OPENAI_MODEL', 'gpt-4.1-mini'), store=False,
                        instructions=INSTRUCTIONS, max_output_tokens=500,
-                       input=json.dumps(dict(question=question, excerpts=excerpts, history=history), ensure_ascii=False))
+                       input=json.dumps(dict(question=question, excerpts=excerpts, history=safe_history), ensure_ascii=False))
         request = Request(API + '/responses', json.dumps(payload).encode(), {
             'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
-        with urlopen(request, timeout=35) as response:
-            result = json.load(response)
+        result = _read_json_response(request, timeout=35, provider_name='OpenAI')
         answer = '\n'.join(part['text'] for item in result.get('output', [])
                            for part in item.get('content', []) if part.get('type') == 'output_text').strip()
         if not answer:

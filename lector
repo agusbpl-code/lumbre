@@ -1,6 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+usage() {
+  cat <<'EOF'
+Uso: ./lector [OPCIÓN] [ARGS...]
+
+Modos:
+  (sin opciones)     Abre la interfaz de escritorio en Chromium o el navegador.
+  --servidor [ARGS]  Inicia el servidor HTTP local sin abrir el navegador.
+  --hub [ARGS]       Inicia en modo hub para sincronización multi-dispositivo.
+  --mcp [ARGS]       Inicia el servidor MCP por stdio.
+  -h, --help         Muestra esta ayuda y sale.
+
+Opciones de servidor:
+  --desktop          Inicia el modo escritorio.
+  --host HOST        Dirección de escucha.
+  --port PUERTO      Puerto de escucha (1..65535).
+  --mode MODO        Modo de ejecución (hub-gui, headless, device).
+  --hub-url URL      URL del hub para modo dispositivo.
+  --device-id ID     Identificador de este dispositivo.
+
+Variables de entorno:
+  LECTOR_PORT        Puerto para el modo escritorio (1..65535).
+EOF
+}
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  usage
+  exit 0
+fi
 python=python3
 if [[ -x .venv/bin/python ]]; then python=.venv/bin/python; fi
 if [[ ${1:-} == --mcp ]]; then
@@ -15,8 +42,28 @@ if [[ ${1:-} == --servidor ]]; then
   shift
   exec "$python" app.py "$@"
 fi
-args=(--desktop)
-if [[ -n ${LECTOR_PORT:-} ]]; then args=(--port "$LECTOR_PORT"); fi
+if [[ ${1:-} == --desktop ]]; then
+  shift
+elif [[ ${1:-} == --* ]]; then
+  case "$1" in
+    --host|--port|--mode|--hub-url|--device-id)
+      exec "$python" app.py "$@"
+      ;;
+    *)
+      echo "Opción desconocida: $1. Usá --help para ver las opciones disponibles." >&2
+      exit 2
+      ;;
+  esac
+fi
+if [[ -n ${LECTOR_PORT:-} ]]; then
+  if [[ ! $LECTOR_PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( LECTOR_PORT > 65535 )); then
+    echo "LECTOR_PORT inválido: '$LECTOR_PORT'. Debe ser un número entre 1 y 65535." >&2
+    exit 1
+  fi
+  args=(--port "$LECTOR_PORT")
+else
+  args=(--desktop)
+fi
 exec {startup_fd}< <(exec "$python" app.py "${args[@]}")
 server=$!
 trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT

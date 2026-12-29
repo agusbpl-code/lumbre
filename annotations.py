@@ -1,5 +1,6 @@
 """Persistent annotations (highlights, notes, bookmarks) and Obsidian Markdown export."""
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -21,6 +22,8 @@ COLOR_LABELS = {
     'orange': 'Naranja',
 }
 VALID_SOURCES = frozenset({'user', 'agent', 'bookmark'})
+MAX_BOOK_ID_LEN = 256
+MAX_RECT_JSON_BYTES = 16384
 
 
 def _row_to_dict(row):
@@ -73,7 +76,10 @@ def create_annotation(
     pdf_bytes=None,
 ):
     """Create a persistent annotation, computing PDF bbox via Poppler when pdf_bytes is given."""
-    if not isinstance(book_id, str) or not book_id:
+    if not isinstance(book_id, str):
+        raise ValueError('Identificador de libro inválido.')
+    book_id = book_id.strip()
+    if not book_id or len(book_id) > MAX_BOOK_ID_LEN:
         raise ValueError('Identificador de libro inválido.')
     if type(fragment_idx) is not int or fragment_idx < 0:
         raise ValueError('Índice de fragmento inválido.')
@@ -94,9 +100,21 @@ def create_annotation(
                 rect_json = json.dumps(location, ensure_ascii=False)
         except Exception:
             rect_json = None
-    elif isinstance(rect_json, dict):
-        rect_json = json.dumps(rect_json, ensure_ascii=False)
-    elif rect_json is not None and not isinstance(rect_json, str):
+    elif isinstance(rect_json, (dict, list)):
+        encoded = json.dumps(rect_json, ensure_ascii=False)
+        rect_json = encoded if len(encoded.encode('utf-8')) <= MAX_RECT_JSON_BYTES else None
+    elif isinstance(rect_json, str):
+        if len(rect_json.encode('utf-8')) > MAX_RECT_JSON_BYTES:
+            rect_json = None
+        else:
+            try:
+                parsed = json.loads(rect_json)
+            except (TypeError, ValueError):
+                rect_json = None
+            else:
+                if not isinstance(parsed, (dict, list)):
+                    rect_json = None
+    elif rect_json is not None:
         rect_json = None
 
     annotation_id = uuid.uuid4().hex
@@ -121,6 +139,8 @@ def create_annotation(
 
 def delete_annotation(conn, book_id, annotation_id):
     """Delete an annotation belonging to book_id. Returns True if a row was deleted."""
+    if not isinstance(annotation_id, str) or not annotation_id.strip():
+        return False
     cursor = conn.execute(
         'DELETE FROM annotations WHERE id = ? AND book_id = ?',
         (annotation_id, book_id),
@@ -130,11 +150,13 @@ def delete_annotation(conn, book_id, annotation_id):
 
 def export_markdown(book_title, annotations):
     """Format annotations as Obsidian-ready Markdown grouped by page."""
-    title = (book_title or 'Sin título').strip()
+    raw_title = book_title if isinstance(book_title, str) else ''
+    title = re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]+', ' ', raw_title)).strip() or 'Sin título'
+    yaml_title = title.replace('\\', '\\\\').replace('"', '\\"')
     today = datetime.now(timezone.utc).date().isoformat()
     lines = [
         '---',
-        f'title: "{title.replace(chr(34), chr(39))}"',
+        f'title: "{yaml_title}"',
         f'exported: {today}',
         f'annotations: {len(annotations)}',
         'tags: [lumbre, lectura]',

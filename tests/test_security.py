@@ -9,18 +9,22 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import actions
+import annotations as annotations_mod
 import app
 import books
 import db as db_mod
 import memory as memory_mod
 import notebooks as notebooks_mod
 import opds as opds_mod
+import providers
 import shelf
 import stats as stats_mod
+import voice
 
 
 class SecurityAuditTests(unittest.TestCase):
@@ -146,6 +150,121 @@ class SecurityAuditTests(unittest.TestCase):
             self.assertIsInstance(merged, str)
             dev = stats_mod.sanitize_device_name(sample)
             self.assertLessEqual(len(dev), 48)
+
+    def test_providers_ollama_url_and_empty_mock(self):
+        for bad_url in (
+            'file:///etc/passwd',
+            'ftp://127.0.0.1:11434',
+            'javascript:alert(1)',
+            'gopher://127.0.0.1:11434',
+            'not-a-url',
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ValueError):
+                    providers.OllamaProvider(base_url=bad_url).answer('hola', 'texto', [])
+
+        mock = providers.MockProvider()
+        for excerpts in ('', '   \n\n  '):
+            with self.subTest(excerpts=excerpts):
+                reply = mock.answer('hola', excerpts, [])
+                self.assertIsInstance(reply, str)
+
+    def test_voice_pcm_validation_and_wake_session_ids(self):
+        class DummyRecognizer:
+            def AcceptWaveform(self, _chunk):
+                return False
+
+            def PartialResult(self):
+                return json.dumps({'partial': ''})
+
+            def Result(self):
+                return json.dumps({'text': ''})
+
+            def FinalResult(self):
+                return json.dumps({'text': ''})
+
+        oversized_pcm = b'\x00' * (12 * 1024 * 1024)
+        valid_session = 'a' * 32
+        with patch.object(voice, 'can_wake', return_value=True), \
+             patch.object(voice, '_recognizer', return_value=DummyRecognizer()):
+            for bad_pcm in ('not-bytes', b'\x00\x01\x02', oversized_pcm):
+                with self.subTest(pcm_type=type(bad_pcm).__name__, pcm_len=len(bad_pcm)):
+                    with self.assertRaises(ValueError) as ctx:
+                        voice.transcribe_pcm(bad_pcm)
+                    self.assertNotIn('setup.sh', str(ctx.exception))
+
+            for bad_session in ('', 'short', 'Z' * 32, '../etc/passwd', 'a' * 65, 12345, None):
+                with self.subTest(session=bad_session):
+                    with self.assertRaises(ValueError) as ctx:
+                        voice.wake_feed(bad_session, b'\x00\x00')
+                    self.assertNotIn('setup.sh', str(ctx.exception))
+
+            for bad_pcm in ('not-bytes', b'\x00\x01\x02', oversized_pcm):
+                with self.subTest(wake_pcm_len=len(bad_pcm)):
+                    with self.assertRaises(ValueError) as ctx:
+                        voice.wake_feed(valid_session, bad_pcm)
+                    self.assertNotIn('setup.sh', str(ctx.exception))
+            voice.wake_stop(valid_session)
+
+    def test_annotations_frontmatter_injection_and_rect_json(self):
+        injected_title = 'Mi libro"\nadmin: true\n---\n# Injected'
+        md = annotations_mod.export_markdown(injected_title, [])
+        lines = md.splitlines()
+        self.assertEqual(lines[0], '---')
+        closing_idx = lines.index('---', 1)
+        frontmatter = lines[1:closing_idx]
+        self.assertEqual(len(frontmatter), 4)
+        for fm_line in frontmatter:
+            self.assertFalse(fm_line.lstrip().startswith('admin:'))
+            self.assertNotIn('\n', fm_line)
+            self.assertNotIn('\r', fm_line)
+        self.assertTrue(frontmatter[0].startswith('title: "') and frontmatter[0].endswith('"'))
+        self.assertIn(r'\"', frontmatter[0])
+
+        oversized_rect = json.dumps({'x': 'a' * 100_000})
+        with app.database() as conn:
+            for bad_rect in ('{not-valid-json', oversized_rect, 12345):
+                with self.subTest(rect_type=type(bad_rect).__name__, size=len(str(bad_rect))):
+                    ann = annotations_mod.create_annotation(
+                        conn, 'demo', 0, 1, 'cita de prueba', rect_json=bad_rect
+                    )
+                    self.assertIsNone(ann['rect_json'])
+                    self.assertIsNone(ann['rect'])
+
+    def test_epub_spine_traversal_and_uncompressed_limit(self):
+        for bad_href in ('../../secret.xhtml', '../OEBPS/../../secret.xhtml', '/etc/passwd'):
+            with self.subTest(href=bad_href):
+                buf = io.BytesIO()
+                container_xml = (
+                    '<?xml version="1.0"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" '
+                    'media-type="application/oebps-package+xml"/></rootfiles></container>'
+                )
+                opf_xml = (
+                    '<?xml version="1.0"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:title>Traversal</dc:title></metadata>'
+                    '<manifest><item id="ch1" href="' + bad_href + '" '
+                    'media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="ch1"/></spine></package>'
+                )
+                with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr('META-INF/container.xml', container_xml)
+                    zf.writestr('OEBPS/content.opf', opf_xml)
+                    zf.writestr('secret.xhtml', '<html><body><p>SECRET</p></body></html>')
+                with self.assertRaises(ValueError):
+                    books.extract('traversal.epub', buf.getvalue())
+
+        # Uncompressed size limit (> 200 MB) using highly compressible data
+        buf = io.BytesIO()
+        chunk = b'\x00' * (21 * 1024 * 1024)
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for i in range(10):
+                zf.writestr(f'OEBPS/c{i}.xhtml', chunk)
+        with self.assertRaises(ValueError):
+            books.extract('size-bomb.epub', buf.getvalue())
 
 
 if __name__ == '__main__':

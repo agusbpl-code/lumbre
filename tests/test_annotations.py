@@ -124,7 +124,7 @@ class AnnotationsTests(unittest.TestCase):
             },
         ]
         md = annotations.export_markdown('Lumbre "Notas"', items)
-        self.assertIn('title: "Lumbre \'Notas\'"', md)
+        self.assertIn(r'title: "Lumbre \"Notas\""', md)
         self.assertIn('annotations: 2', md)
         self.assertIn('tags: [lumbre, lectura]', md)
         self.assertIn('# Lumbre "Notas"', md)

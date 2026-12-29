@@ -29,10 +29,14 @@ namespace {
 constexpr std::size_t kMaxOpenDocs = 4;
 constexpr int kCropThreshold = 245;
 constexpr int kCropPadding = 12;
+constexpr int kMaxRenderedDim = 8192;
+constexpr std::size_t kMaxLineLen = 65536;
 
 struct CachedDoc {
     std::string path;
-    time_t mtime = 0;
+    ino_t ino = 0;
+    time_t mtime_sec = 0;
+    long mtime_nsec = 0;
     off_t size = 0;
     std::unique_ptr<poppler::document> doc;
 };
@@ -46,7 +50,10 @@ public:
         }
         auto it = index_.find(path);
         if (it != index_.end()) {
-            if (it->second->mtime == st.st_mtime && it->second->size == st.st_size) {
+            if (it->second->ino == st.st_ino &&
+                it->second->mtime_sec == st.st_mtim.tv_sec &&
+                it->second->mtime_nsec == st.st_mtim.tv_nsec &&
+                it->second->size == st.st_size) {
                 items_.splice(items_.begin(), items_, it->second);
                 return it->second->doc.get();
             }
@@ -59,7 +66,9 @@ public:
         }
         CachedDoc entry;
         entry.path = path;
-        entry.mtime = st.st_mtime;
+        entry.ino = st.st_ino;
+        entry.mtime_sec = st.st_mtim.tv_sec;
+        entry.mtime_nsec = st.st_mtim.tv_nsec;
         entry.size = st.st_size;
         entry.doc = std::move(doc);
         items_.push_front(std::move(entry));
@@ -97,6 +106,36 @@ struct CropBox {
     int y1 = 0;
 };
 
+int pixelBytesForFormat(poppler::image::format_enum fmt) {
+    switch (fmt) {
+        case poppler::image::format_argb32:
+            return 4;
+        case poppler::image::format_rgb24:
+            return 3;
+        case poppler::image::format_gray8:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+bool readBoundedLine(std::istream &in, std::string &line, std::size_t maxLen, bool &tooLong) {
+    line.clear();
+    tooLong = false;
+    char ch = '\0';
+    while (in.get(ch)) {
+        if (ch == '\n') {
+            return true;
+        }
+        if (line.size() < maxLen) {
+            line.push_back(ch);
+        } else {
+            tooLong = true;
+        }
+    }
+    return !line.empty() || tooLong;
+}
+
 CropBox detectCropBox(const poppler::image &img) {
     const int w = img.width();
     const int h = img.height();
@@ -106,25 +145,30 @@ CropBox detectCropBox(const poppler::image &img) {
     }
     const int bpr = img.bytes_per_row();
     const auto fmt = img.format();
+    const int pxBytes = pixelBytesForFormat(fmt);
     const uint8_t *base = reinterpret_cast<const uint8_t *>(img.const_data());
+    if (!base || pxBytes <= 0 || bpr <= 0 ||
+        static_cast<std::size_t>(bpr) < static_cast<std::size_t>(w) * static_cast<std::size_t>(pxBytes)) {
+        return full;
+    }
 
     auto isInk = [&](int x, int y) -> bool {
-        const uint8_t *row = base + static_cast<std::size_t>(y) * bpr;
+        const uint8_t *row = base + static_cast<std::size_t>(y) * static_cast<std::size_t>(bpr);
         if (fmt == poppler::image::format_argb32) {
-            const uint8_t *px = row + x * 4;
+            const uint8_t *px = row + static_cast<std::size_t>(x) * 4;
             // Little-endian BGRA in poppler argb32
             uint8_t a = px[3];
             if (a < 16) return false;
             return toGray(px[2], px[1], px[0]) < kCropThreshold;
         }
         if (fmt == poppler::image::format_rgb24) {
-            const uint8_t *px = row + x * 3;
+            const uint8_t *px = row + static_cast<std::size_t>(x) * 3;
             return toGray(px[0], px[1], px[2]) < kCropThreshold;
         }
         if (fmt == poppler::image::format_gray8) {
             return row[x] < kCropThreshold;
         }
-        return true;
+        return false;
     };
 
     int minX = w, minY = h, maxX = -1, maxY = -1;
@@ -153,14 +197,12 @@ CropBox detectCropBox(const poppler::image &img) {
     return {x0, y0, x1, y1};
 }
 
-bool encodePng(const poppler::image &img, const CropBox &box, const std::string &mode,
-               std::vector<uint8_t> &out) {
-    const int outW = box.x1 - box.x0;
-    const int outH = box.y1 - box.y0;
-    if (outW <= 0 || outH <= 0) {
-        return false;
-    }
-
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt, const CropBox &box,
+                  int outW, int outH, bool isEink4, bool isEink8, std::vector<uint8_t> &out,
+                  uint8_t *rowBuf, std::size_t rowBytes) {
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png_ptr) return false;
     png_infop info_ptr = png_create_info_struct(png_ptr);
@@ -173,11 +215,6 @@ bool encodePng(const poppler::image &img, const CropBox &box, const std::string 
         return false;
     }
 
-    const bool isEink4 = (mode == "eink" || mode == "eink4");
-    const bool isEink8 = (mode == "eink8");
-
-    out.clear();
-    out.reserve(static_cast<std::size_t>(outW) * outH / (isEink4 ? 4 : 2));
     png_set_write_fn(png_ptr, &out, pngWriteVec, pngFlushNoop);
     png_set_compression_level(png_ptr, 3);
     png_set_filter(png_ptr, 0, PNG_FILTER_SUB);
@@ -196,18 +233,11 @@ bool encodePng(const poppler::image &img, const CropBox &box, const std::string 
                  PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png_ptr, info_ptr);
 
-    const int bpr = img.bytes_per_row();
-    const auto fmt = img.format();
-    const uint8_t *base = reinterpret_cast<const uint8_t *>(img.const_data());
-
-    std::size_t rowBytes = isEink4 ? static_cast<std::size_t>((outW + 1) / 2)
-                                   : static_cast<std::size_t>(outW) * (isEink8 ? 1 : 3);
-    std::vector<uint8_t> rowBuf(rowBytes);
-
     for (int y = 0; y < outH; ++y) {
-        const uint8_t *srcRow = base + static_cast<std::size_t>(box.y0 + y) * bpr;
+        const uint8_t *srcRow =
+            base + static_cast<std::size_t>(box.y0 + y) * static_cast<std::size_t>(bpr);
         if (isEink4) {
-            std::fill(rowBuf.begin(), rowBuf.end(), 0);
+            std::fill_n(rowBuf, rowBytes, static_cast<uint8_t>(0));
             for (int x = 0; x < outW; ++x) {
                 uint8_t g = 255;
                 if (fmt == poppler::image::format_argb32) {
@@ -264,12 +294,55 @@ bool encodePng(const poppler::image &img, const CropBox &box, const std::string 
                 rowBuf[x * 3 + 2] = b;
             }
         }
-        png_write_row(png_ptr, rowBuf.data());
+        png_write_row(png_ptr, rowBuf);
     }
 
     png_write_end(png_ptr, info_ptr);
     png_destroy_write_struct(&png_ptr, &info_ptr);
     return true;
+}
+
+bool encodePng(const poppler::image &img, const CropBox &box, const std::string &mode,
+               std::vector<uint8_t> &out) {
+    const int imgW = img.width();
+    const int imgH = img.height();
+    if (imgW <= 0 || imgH <= 0) {
+        return false;
+    }
+    if (box.x0 < 0 || box.y0 < 0 || box.x1 > imgW || box.y1 > imgH) {
+        return false;
+    }
+    const int outW = box.x1 - box.x0;
+    const int outH = box.y1 - box.y0;
+    if (outW <= 0 || outH <= 0) {
+        return false;
+    }
+
+    const int bpr = img.bytes_per_row();
+    const auto fmt = img.format();
+    const int pxBytes = pixelBytesForFormat(fmt);
+    const uint8_t *base = reinterpret_cast<const uint8_t *>(img.const_data());
+    if (!base || pxBytes <= 0 || bpr <= 0 ||
+        static_cast<std::size_t>(bpr) < static_cast<std::size_t>(imgW) * static_cast<std::size_t>(pxBytes)) {
+        return false;
+    }
+
+    const bool isEink4 = (mode == "eink" || mode == "eink4");
+    const bool isEink8 = (mode == "eink8");
+    if (!isEink4 && !isEink8 && mode != "rgb") {
+        return false;
+    }
+
+    const std::size_t rowBytes = isEink4 ? static_cast<std::size_t>((outW + 1) / 2)
+                                         : static_cast<std::size_t>(outW) * (isEink8 ? 1 : 3);
+    // Keep C++ objects with non-trivial destructors outside the setjmp frame so
+    // longjmp on libpng errors never bypasses destructors or triggers -Wclobbered.
+    std::vector<uint8_t> rowBuf(rowBytes);
+    out.clear();
+    out.reserve(static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH) / (isEink4 ? 4 : 2));
+
+    return writePngRows(base, bpr, fmt, box, outW, outH, isEink4, isEink8, out, rowBuf.data(),
+                        rowBytes);
 }
 
 }  // namespace
@@ -285,8 +358,13 @@ int main() {
 
     std::string line;
     std::vector<uint8_t> pngBuf;
+    bool lineTooLong = false;
 
-    while (std::getline(std::cin, line)) {
+    while (readBoundedLine(std::cin, line, kMaxLineLen, lineTooLong)) {
+        if (lineTooLong) {
+            std::cout << "ERR line-too-long\n" << std::flush;
+            continue;
+        }
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -302,6 +380,10 @@ int main() {
             int cropFlag = 0;
             if (!(iss >> page1 >> scaleTo >> mode >> cropFlag)) {
                 std::cout << "ERR bad-args\n" << std::flush;
+                continue;
+            }
+            if (cropFlag != 0 && cropFlag != 1) {
+                std::cout << "ERR invalid-crop-flag\n" << std::flush;
                 continue;
             }
             std::string path;
@@ -333,13 +415,28 @@ int main() {
                 continue;
             }
             const poppler::rectf rect = page->page_rect();
-            const double maxDimPt = std::max(rect.width(), rect.height());
+            const double rectW = rect.width();
+            const double rectH = rect.height();
+            if (!std::isfinite(rectW) || !std::isfinite(rectH) || rectW <= 0.0 || rectH <= 0.0) {
+                std::cout << "ERR invalid-page-geometry\n" << std::flush;
+                continue;
+            }
+            const double maxDimPt = std::max(rectW, rectH);
             const double dpi = (maxDimPt > 1.0) ? (static_cast<double>(scaleTo) * 72.0 / maxDimPt) : 150.0;
+            if (!std::isfinite(dpi) || dpi <= 0.0) {
+                std::cout << "ERR invalid-dpi\n" << std::flush;
+                continue;
+            }
 
             renderer.set_image_format(poppler::image::format_argb32);
             const poppler::image img = renderer.render_page(page.get(), dpi, dpi);
             if (!img.is_valid()) {
                 std::cout << "ERR render-failed\n" << std::flush;
+                continue;
+            }
+            if (img.width() <= 0 || img.height() <= 0 ||
+                img.width() > kMaxRenderedDim || img.height() > kMaxRenderedDim) {
+                std::cout << "ERR rendered-dimension-limit\n" << std::flush;
                 continue;
             }
             CropBox box = cropFlag ? detectCropBox(img) : CropBox{0, 0, img.width(), img.height()};
