@@ -117,6 +117,8 @@ BarWidget {
       id: column
       width: parent.width
       spacing: Style.space(8)
+      focus: popup.open
+      Keys.onEscapePressed: root.close()
 
       Text {
         width: parent.width
@@ -139,6 +141,27 @@ BarWidget {
         font.pixelSize: Style.font.body
       }
 
+      Item {
+        width: parent.width
+        height: 4
+        visible: root.totalFragments > 0
+
+        Rectangle {
+          anchors.fill: parent
+          radius: height / 2
+          color: Commons.Color.popups.text
+          opacity: 0.18
+        }
+
+        Rectangle {
+          anchors.left: parent.left
+          width: parent.width * (root.totalFragments > 0 ? Math.min(1, Math.max(0, root.fragment / root.totalFragments)) : 0)
+          height: parent.height
+          radius: height / 2
+          color: Commons.Color.accent
+        }
+      }
+
       Row {
         spacing: Style.space(6)
         anchors.horizontalCenter: parent.horizontalCenter
@@ -149,6 +172,7 @@ BarWidget {
           foreground: Commons.Color.popups.text
           Accessible.name: strings.t("previous")
           enabled: root.player?.canGoPrevious ?? false
+          opacity: enabled ? 1.0 : 0.45
           onClicked: root.player.previous()
         }
         Button {
@@ -156,6 +180,7 @@ BarWidget {
           foreground: Commons.Color.popups.text
           Accessible.name: strings.t(root.playing ? "pause" : "play")
           enabled: root.canToggle
+          opacity: enabled ? 1.0 : 0.45
           onClicked: root.player.togglePlaying()
         }
         Button {
@@ -163,6 +188,7 @@ BarWidget {
           foreground: Commons.Color.popups.text
           Accessible.name: strings.t("next")
           enabled: root.player?.canGoNext ?? false
+          opacity: enabled ? 1.0 : 0.45
           onClicked: root.player.next()
         }
       }
@@ -173,6 +199,7 @@ BarWidget {
         foreground: Commons.Color.popups.text
         Accessible.name: strings.t("speed").arg(root.speedLabel())
         enabled: root.player !== null
+        opacity: enabled ? 1.0 : 0.45
         onClicked: root.cycleSpeed()
       }
 
@@ -181,6 +208,7 @@ BarWidget {
         text: strings.t("return")
         foreground: Commons.Color.popups.text
         enabled: root.player?.canRaise ?? false
+        opacity: enabled ? 1.0 : 0.45
         onClicked: {
           root.player.raise()
           root.close()

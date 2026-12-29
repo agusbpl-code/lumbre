@@ -712,9 +712,10 @@ void Controller::saveProgress() {
     request.setTransferTimeout(15000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setRawHeader("Origin", m_base.toString().toUtf8());
-    m_network->post(request, QJsonDocument(QJsonObject{
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
         {QStringLiteral("id"), m_bookId}, {QStringLiteral("position"), m_position}
     }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
 }
 
 void Controller::ask(const QString &question) {
@@ -1996,7 +1997,9 @@ void Controller::refreshSyncPanel() {
     if (!m_ready)
         return;
 
-    QNetworkReply *devReply = m_network->get(QNetworkRequest(m_base.resolved(QUrl(QStringLiteral("/api/devices")))));
+    QNetworkRequest devRequest(m_base.resolved(QUrl(QStringLiteral("/api/devices"))));
+    devRequest.setTransferTimeout(15000);
+    QNetworkReply *devReply = m_network->get(devRequest);
     connect(devReply, &QNetworkReply::finished, this, [this, devReply] {
         devReply->deleteLater();
         if (devReply->error() != QNetworkReply::NoError)
@@ -2009,7 +2012,9 @@ void Controller::refreshSyncPanel() {
         emit syncPanelChanged();
     });
 
-    QNetworkReply *statsReply = m_network->get(QNetworkRequest(m_base.resolved(QUrl(QStringLiteral("/api/sync/stats")))));
+    QNetworkRequest statsRequest(m_base.resolved(QUrl(QStringLiteral("/api/sync/stats"))));
+    statsRequest.setTransferTimeout(15000);
+    QNetworkReply *statsReply = m_network->get(statsRequest);
     connect(statsReply, &QNetworkReply::finished, this, [this, statsReply] {
         statsReply->deleteLater();
         if (statsReply->error() != QNetworkReply::NoError)
@@ -2027,6 +2032,7 @@ void Controller::sendCurrentBookToDevice(const QString &deviceId) {
     const QUrl url = m_base.resolved(QUrl(QStringLiteral("/api/devices/%1/queue")
         .arg(QString::fromLatin1(QUrl::toPercentEncoding(safeDev)))));
     QNetworkRequest req(url);
+    req.setTransferTimeout(15000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Origin", m_base.toString().toUtf8());
     const QJsonObject payload{
@@ -2037,9 +2043,9 @@ void Controller::sendCurrentBookToDevice(const QString &deviceId) {
     connect(reply, &QNetworkReply::finished, this, [this, reply, safeDev] {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            m_syncStatus = QStringLiteral("No se pudo encolar para %1.").arg(safeDev);
+            m_syncStatus = tr("No se pudo encolar para %1.").arg(safeDev);
         } else {
-            m_syncStatus = QStringLiteral("Encolado «%1» para %2.").arg(m_title, safeDev);
+            m_syncStatus = tr("Encolado «%1» para %2.").arg(m_title, safeDev);
             refreshSyncPanel();
         }
         emit syncPanelChanged();
@@ -2050,19 +2056,20 @@ void Controller::triggerSync() {
     if (!m_ready)
         return;
     QNetworkRequest req(m_base.resolved(QUrl(QStringLiteral("/api/sync/trigger"))));
+    req.setTransferTimeout(15000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Origin", m_base.toString().toUtf8());
     QNetworkReply *reply = m_network->post(req, QByteArrayLiteral("{}"));
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            m_syncStatus = QStringLiteral("Error al sincronizar.");
+            m_syncStatus = tr("Error al sincronizar.");
         } else {
             const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
             if (obj.value(QStringLiteral("ok")).toBool())
-                m_syncStatus = QStringLiteral("Sincronización completa.");
+                m_syncStatus = tr("Sincronización completa.");
             else
-                m_syncStatus = QStringLiteral("Modo local (sin hub remoto configurado).");
+                m_syncStatus = tr("Modo local (sin hub remoto configurado).");
         }
         emit syncPanelChanged();
         refreshSyncPanel();
@@ -2082,7 +2089,9 @@ void Controller::searchMemory(const QString &query) {
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("q"), trimmed);
     url.setQuery(q);
-    QNetworkReply *reply = m_network->get(QNetworkRequest(url));
+    QNetworkRequest req(url);
+    req.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError)
@@ -2477,19 +2486,20 @@ void Controller::requestHighlight(int page, int position) {
         m_highlightReply->abort();
         m_highlightReply = nullptr;
     }
-    QUrl url = m_base.resolved(QUrl(QString("/books/%1/page/%2/locate?position=%3")
-        .arg(m_bookId).arg(page).arg(position)));
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2/locate?position=%3")
+        .arg(QString::fromUtf8(QUrl::toPercentEncoding(m_bookId))).arg(page).arg(position)));
     QNetworkRequest request(url);
     request.setTransferTimeout(15000);
     request.setRawHeader("Origin", m_base.toString().toUtf8());
-    m_highlightReply = m_network->get(request);
-    connect(m_highlightReply, &QNetworkReply::finished, this, [this] {
-        QNetworkReply *reply = m_highlightReply;
-        m_highlightReply = nullptr;
+    QNetworkReply *reply = m_network->get(request);
+    m_highlightReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (m_highlightReply == reply)
+            m_highlightReply = nullptr;
         reply->deleteLater();
-        if (!m_ready)
+        if (!m_ready || reply->error() != QNetworkReply::NoError || !reply->isOpen())
             return;
-        setHighlight(QString::fromUtf8(reply->isOpen() ? reply->readAll() : QByteArray()));
+        setHighlight(QString::fromUtf8(reply->readAll()));
     });
 }
 

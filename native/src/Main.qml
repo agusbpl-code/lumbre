@@ -26,6 +26,9 @@ ApplicationWindow {
     property int studyTab: 0
     property string selectedNoteColor: "yellow"
     property var annotationOverlaysModel: []
+    property Item priorFocusItem: null
+    property bool commandStealsFocus: false
+    property var commandCache: []
     property bool barControlsAvailable: false
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
@@ -242,8 +245,7 @@ ApplicationWindow {
         }
     }
 
-    function filteredCommands(query) {
-        const q = String(query || "").trim().toLowerCase();
+    function rebuildCommandCache() {
         const items = [
             { label: qsTr("Tema Oscuro"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("dark"); } },
             { label: qsTr("Tema Sepia"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("sepia"); } },
@@ -261,7 +263,7 @@ ApplicationWindow {
             { label: qsTr("Resaltar fragmento"), hint: "Shift+H", kind: "action", run: function() {
                 if (backend.size > 0) backend.addAnnotation("", win.selectedNoteColor || "yellow");
             } },
-            { label: qsTr("Ir a página"), hint: "Ctrl+G", kind: "action", run: function() {
+            { label: qsTr("Ir a página"), hint: "Ctrl+G", kind: "action", stealsFocus: backend.pages > 1, run: function() {
                 if (backend.pages > 1) {
                     goToPageInput.text = String(backend.page);
                     goToPageDialog.open();
@@ -272,8 +274,8 @@ ApplicationWindow {
             { label: backend.textView ? qsTr("Ver página") : qsTr("Ver texto"), hint: "PDF", kind: "action", run: function() {
                 if (backend.format === "pdf" && backend.size > 0) backend.toggleTextView();
             } },
-            { label: qsTr("Configuración"), hint: "Ctrl+,", kind: "action", run: function() { settingsDialog.open(); } },
-            { label: qsTr("Atajos de teclado"), hint: "?", kind: "action", run: function() { help.open(); } }
+            { label: qsTr("Configuración"), hint: "Ctrl+,", kind: "action", stealsFocus: true, run: function() { settingsDialog.open(); } },
+            { label: qsTr("Atajos de teclado"), hint: "?", kind: "action", stealsFocus: true, run: function() { help.open(); } }
         ];
         const books = backend.library || [];
         for (let i = 0; i < books.length; ++i) {
@@ -300,12 +302,21 @@ ApplicationWindow {
                 run: function() { backend.goToPage(p); }
             });
         }
-        if (q.length === 0)
-            return items;
-        const out = [];
         for (let i = 0; i < items.length; ++i) {
             const it = items[i];
-            if (it.label.toLowerCase().indexOf(q) !== -1 || (it.hint && it.hint.toLowerCase().indexOf(q) !== -1))
+            it._search = ((it.label || "") + " " + (it.hint || "")).toLowerCase();
+        }
+        commandCache = items;
+    }
+
+    function filteredCommands(query) {
+        const q = String(query || "").trim().toLowerCase();
+        if (q.length === 0)
+            return commandCache;
+        const out = [];
+        for (let i = 0; i < commandCache.length; ++i) {
+            const it = commandCache[i];
+            if (it._search.indexOf(q) !== -1)
                 out.push(it);
         }
         return out;
@@ -330,6 +341,7 @@ ApplicationWindow {
         sequence: "Ctrl+K"
         enabled: backend.ready && !settingsDialog.opened
         onActivated: {
+            win.priorFocusItem = win.activeFocusItem;
             commandPaletteInput.text = "";
             commandPaletteList.currentIndex = 0;
             commandPaletteDialog.open();
@@ -340,6 +352,7 @@ ApplicationWindow {
         sequence: "Ctrl+G"
         enabled: backend.ready && backend.pages > 1 && !settingsDialog.opened
         onActivated: {
+            win.priorFocusItem = win.activeFocusItem;
             goToPageInput.text = String(backend.page);
             goToPageDialog.open();
             goToPageInput.forceActiveFocus();
@@ -378,7 +391,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened
+        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened
         onActivated: {
             if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
@@ -563,6 +576,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            win.priorFocusItem = win.activeFocusItem;
                             goToPageInput.text = String(backend.page);
                             goToPageDialog.open();
                             goToPageInput.forceActiveFocus();
@@ -1087,6 +1101,13 @@ ApplicationWindow {
                         ColumnLayout {
                             spacing: 6
 
+                            Timer {
+                                id: searchDebounce
+                                interval: 120
+                                repeat: false
+                                onTriggered: backend.searchBook(searchInput.text)
+                            }
+
                             TextField {
                                 id: searchInput
                                 objectName: "searchInput"
@@ -1097,8 +1118,18 @@ ApplicationWindow {
                                 topPadding: 10
                                 bottomPadding: 10
                                 placeholderText: qsTr("Buscar en el libro…")
-                                onAccepted: backend.searchBook(text)
-                                onTextEdited: backend.searchBook(text)
+                                onAccepted: {
+                                    searchDebounce.stop()
+                                    backend.searchBook(text)
+                                }
+                                onTextEdited: {
+                                    if (text.trim().length === 0) {
+                                        searchDebounce.stop()
+                                        backend.searchBook("")
+                                    } else {
+                                        searchDebounce.restart()
+                                    }
+                                }
                             }
 
                             ListView {
@@ -1474,6 +1505,15 @@ ApplicationWindow {
                         win.studyTab = 2
                         searchInput.text = query
                     }
+                    function onLibraryChanged() {
+                        if (commandPaletteDialog.opened) win.rebuildCommandCache()
+                    }
+                    function onTocChanged() {
+                        if (commandPaletteDialog.opened) win.rebuildCommandCache()
+                    }
+                    function onTextViewChanged() {
+                        if (commandPaletteDialog.opened) win.rebuildCommandCache()
+                    }
                 }
 
                 Label {
@@ -1521,7 +1561,7 @@ ApplicationWindow {
         // Una failure se muestra en la ventana, y siempre se puede cerrar.
         Rectangle {
             Layout.fillWidth: true
-            visible: backend.error.length > 0
+            visible: backend.error.length > 0 && !settingsDialog.opened
             implicitHeight: errorRow.implicitHeight + 12
             color: theme.colors.red || "#f7768e"
 
@@ -1674,12 +1714,44 @@ ApplicationWindow {
                     }
                 }
 
-                Label {
-                    visible: text.length > 0
+                Rectangle {
                     Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: backend.error
-                    wrapMode: Text.Wrap
+                    visible: backend.error.length > 0
+                    implicitHeight: settingsErrorRow.implicitHeight + 12
+                    radius: theme.radius
+                    color: theme.colors.red || "#f7768e"
+
+                    RowLayout {
+                        id: settingsErrorRow
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 6
+                        spacing: 8
+
+                        Label {
+                            id: settingsErrorLabel
+                            objectName: "settingsError"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: backend.error
+                            wrapMode: Text.Wrap
+                            color: theme.background
+                        }
+
+                        ToolButton {
+                            objectName: "dismissSettingsError"
+                            text: "×"
+                            Accessible.name: qsTr("Cerrar aviso")
+                            contentItem: Label {
+                                text: "×"
+                                color: theme.background
+                                font.pixelSize: 16
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            onClicked: backend.clearError()
+                        }
+                    }
                 }
 
                 Label { text: qsTr("Tema de lectura") }
@@ -1812,12 +1884,28 @@ ApplicationWindow {
             objectName: "goToPageInput"
             inputMethodHints: Qt.ImhDigitsOnly
             placeholderText: qsTr("Página 1–%1").arg(backend.pages)
+            Keys.onEscapePressed: function(event) {
+                goToPageDialog.close();
+                event.accepted = true;
+            }
             onAccepted: {
                 const target = parseInt(text, 10);
                 if (!isNaN(target))
                     backend.goToPage(target);
                 goToPageDialog.close();
             }
+        }
+        onClosed: {
+            if (win.commandStealsFocus) {
+                win.commandStealsFocus = false;
+                return;
+            }
+            const target = win.priorFocusItem;
+            win.priorFocusItem = null;
+            if (target && target.visible)
+                target.forceActiveFocus();
+            else
+                view.forceActiveFocus();
         }
     }
 
@@ -1841,6 +1929,19 @@ ApplicationWindow {
             radius: theme.radius
         }
         Overlay.modal: Rectangle { color: "#80000000" }
+        onOpened: win.rebuildCommandCache()
+        onClosed: {
+            if (win.commandStealsFocus) {
+                win.commandStealsFocus = false;
+                return;
+            }
+            const target = win.priorFocusItem;
+            win.priorFocusItem = null;
+            if (target && target.visible)
+                target.forceActiveFocus();
+            else
+                view.forceActiveFocus();
+        }
 
         contentItem: ColumnLayout {
             spacing: 8
@@ -1851,6 +1952,10 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 placeholderText: qsTr("Buscar libro, capítulo o comando…")
                 onTextChanged: commandPaletteList.currentIndex = 0
+                Keys.onEscapePressed: function(event) {
+                    commandPaletteDialog.close();
+                    event.accepted = true;
+                }
                 Keys.onDownPressed: function(event) {
                     if (commandPaletteList.count > 0) {
                         commandPaletteList.currentIndex = Math.min(commandPaletteList.count - 1, commandPaletteList.currentIndex + 1);
@@ -1870,6 +1975,8 @@ ApplicationWindow {
                     const idx = commandPaletteList.currentIndex;
                     if (idx >= 0 && idx < items.length && items[idx] && items[idx].run) {
                         const action = items[idx].run;
+                        if (items[idx].stealsFocus)
+                            win.commandStealsFocus = true;
                         commandPaletteDialog.close();
                         action();
                     }
@@ -1893,6 +2000,8 @@ ApplicationWindow {
                     onClicked: {
                         if (modelData && modelData.run) {
                             const action = modelData.run;
+                            if (modelData.stealsFocus)
+                                win.commandStealsFocus = true;
                             commandPaletteDialog.close();
                             action();
                         }

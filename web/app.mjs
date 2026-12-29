@@ -61,6 +61,11 @@ let selectedColor = normalizeColor(localStorage.getItem('highlightColor') || 'ye
 let activeTab = 'notes';
 let studyOpen = localStorage.getItem('studyOpen') === '1';
 let searchTimer;
+let searchController;
+let searchVersion = 0;
+let memoryController;
+let memoryVersion = 0;
+let lastFocusBeforeStudy = null;
 const prefetchedPages = new Set();
 const followCache = new Map();
 let followVersion = 0;
@@ -81,7 +86,7 @@ async function request(path, options = {}) {
   return result;
 }
 
-const get = async path => (await request(path)).json();
+const get = async (path, options) => (await request(path, options)).json();
 const post = (path, data) => request(path, {
   method: 'POST',
   body: JSON.stringify(data),
@@ -380,12 +385,39 @@ function drawTurns() {
   list.scrollTop = list.scrollHeight;
 }
 
-function setStudyOpen(open) {
-  studyOpen = Boolean(open);
-  $('study-sidebar').hidden = !studyOpen;
+function isFocusableVisible(el) {
+  if (!el || typeof el.focus !== 'function' || !el.isConnected) return false;
+  if (el.hidden || el.disabled || el.closest?.('[hidden]')) return false;
+  if (el === document.body || el === document.documentElement) return false;
+  return true;
+}
+
+function setStudyOpen(open, { restoreFocus = false } = {}) {
+  const nextOpen = Boolean(open);
+  const sidebar = $('study-sidebar');
+  if (nextOpen && !studyOpen) {
+    const active = document.activeElement;
+    if (isFocusableVisible(active) && !sidebar.contains(active)) {
+      lastFocusBeforeStudy = active;
+    } else {
+      lastFocusBeforeStudy = null;
+    }
+  }
+  const focusWasInside = sidebar.contains(document.activeElement);
+  studyOpen = nextOpen;
+  sidebar.hidden = !studyOpen;
   $('layout').classList.toggle('with-study', studyOpen);
   $('toggle-study').setAttribute('aria-expanded', String(studyOpen));
   localStorage.setItem('studyOpen', studyOpen ? '1' : '0');
+  if (!studyOpen && (restoreFocus || focusWasInside)) {
+    const candidates = [lastFocusBeforeStudy, $('play'), $('document')];
+    for (const el of candidates) {
+      if (el && el !== sidebar && !sidebar.contains(el) && isFocusableVisible(el)) {
+        el.focus();
+        break;
+      }
+    }
+  }
 }
 
 function setStudyTab(tab) {
@@ -502,16 +534,25 @@ async function triggerSync() {
 }
 
 async function searchMemory(query) {
+  const token = ++memoryVersion;
+  memoryController?.abort();
+  memoryController = undefined;
   const q = String(query || '').trim();
   if (!q) {
     refreshSyncPanel();
     return;
   }
+  const activeController = new AbortController();
+  memoryController = activeController;
   try {
-    const data = await get(`/api/sync/memory?q=${encodeURIComponent(q)}`);
+    const data = await get(`/api/sync/memory?q=${encodeURIComponent(q)}`, { signal: activeController.signal });
+    if (token !== memoryVersion) return;
     renderSyncItems(data && data.results ? data.results : [], 'memory');
   } catch (err) {
+    if (err?.name === 'AbortError' || token !== memoryVersion) return;
     setSyncStatus(err.message || 'Error buscando memoria.');
+  } finally {
+    if (memoryController === activeController) memoryController = undefined;
   }
 }
 
@@ -738,22 +779,31 @@ async function exportAnnotationsMarkdown() {
 }
 
 async function runSearch(query) {
+  const token = ++searchVersion;
+  searchController?.abort();
+  searchController = undefined;
   const q = String(query || '').trim();
   if (!q) {
     searchResults = [];
     drawSearchResults();
     return;
   }
+  const activeController = new AbortController();
+  searchController = activeController;
   try {
     const params = new URLSearchParams({ q });
     if (book?.id) params.set('book_id', book.id);
-    const res = await get(`/search?${params.toString()}`);
+    const res = await get(`/search?${params.toString()}`, { signal: activeController.signal });
+    if (token !== searchVersion) return;
     searchResults = Array.isArray(res) ? res : (res.results || []);
   } catch (error) {
+    if (error?.name === 'AbortError' || token !== searchVersion) return;
     searchResults = [];
     message(error.message);
+  } finally {
+    if (searchController === activeController) searchController = undefined;
   }
-  drawSearchResults();
+  if (token === searchVersion) drawSearchResults();
 }
 
 function jumpToPage(page) {
@@ -1198,7 +1248,7 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape' && studyOpen && !$('preferences').open) {
-    setStudyOpen(false);
+    setStudyOpen(false, { restoreFocus: true });
     return;
   }
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || $('preferences').open ||
