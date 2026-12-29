@@ -11,18 +11,37 @@
 #define _POSIX_C_SOURCE 200112L
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#define SOCKET_TIMEOUT_SEC 8
+#define HTTP_MAX_HEADER_BYTES 16384
 
 typedef struct {
     char host[128];
     int port;
 } HubEndpoint;
+
+static int parse_strict_long(const char *s, long min_val, long max_val, long *out) {
+    if (!s || !out || s[0] == '\0' || !isdigit((unsigned char)s[0])) return -1;
+    errno = 0;
+    char *end = NULL;
+    long val = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || val < min_val || val > max_val) {
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
 
 static int parse_hub_url(const char *url, HubEndpoint *out) {
     if (!url || !out) return -1;
@@ -42,9 +61,9 @@ static int parse_hub_url(const char *url, HubEndpoint *out) {
     char *colon = strchr(auth, ':');
     if (colon) {
         *colon = '\0';
-        int port = atoi(colon + 1);
-        if (port < 1 || port > 65535) return -1;
-        out->port = port;
+        long port = 0;
+        if (parse_strict_long(colon + 1, 1, 65535, &port) != 0) return -1;
+        out->port = (int)port;
     } else {
         out->port = 8788;
     }
@@ -54,10 +73,35 @@ static int parse_hub_url(const char *url, HubEndpoint *out) {
     return 0;
 }
 
+static int is_valid_book_id(const char *book_id) {
+    if (!book_id || book_id[0] == '\0') return 0;
+    if (strstr(book_id, "..") != NULL) return 0;
+    for (const char *p = book_id; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int build_eink_page_path(char *buf, size_t cap, const char *book_id, int page, int scale) {
-    if (!buf || cap == 0 || !book_id || page < 1 || scale < 200) return -1;
+    if (!buf || cap == 0 || !is_valid_book_id(book_id) || page < 1 || scale < 200) return -1;
     int n = snprintf(buf, cap, "/books/%s/page/%d?format=eink&crop=1&scale=%d", book_id, page, scale);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int build_sync_body(char *buf, size_t cap, const char *book_id, int page) {
+    if (!buf || cap == 0 || !is_valid_book_id(book_id) || page < 0) return -1;
+    int n = snprintf(
+        buf,
+        cap,
+        "{\"book_id\":\"%s\",\"device_id\":\"kindle\",\"position\":0,\"page\":%d}",
+        book_id,
+        page
+    );
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
 }
 
 static int build_http_request(
@@ -95,7 +139,67 @@ static int build_http_request(
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 
-static int http_exchange(const HubEndpoint *hub, const char *method, const char *path, const char *body) {
+static int split_http_response(
+    const char *buf,
+    size_t len,
+    int *out_status,
+    size_t *out_body_offset
+) {
+    if (!buf || !out_status || !out_body_offset || len < 16) return -1;
+
+    /* Find "\r\n\r\n" header terminator safely without assuming NUL termination. */
+    size_t sep_pos = 0;
+    int found = 0;
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            sep_pos = i;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) return -1;
+
+    /* Strict HTTP/1.x status line: "HTTP/1.x DDD( |\r)" */
+    if (sep_pos < 12) return -1;
+    if (memcmp(buf, "HTTP/1.", 7) != 0) return -1;
+    if (buf[7] != '0' && buf[7] != '1') return -1;
+    if (buf[8] != ' ') return -1;
+    if (!isdigit((unsigned char)buf[9]) ||
+        !isdigit((unsigned char)buf[10]) ||
+        !isdigit((unsigned char)buf[11])) {
+        return -1;
+    }
+    if (buf[12] != ' ' && buf[12] != '\r') return -1;
+
+    int status = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
+    if (status < 100 || status > 599) return -1;
+
+    *out_status = status;
+    *out_body_offset = sep_pos + 4;
+    return 0;
+}
+
+static int send_all(int fd, const char *data, size_t len) {
+    size_t sent_total = 0;
+    while (sent_total < len) {
+        ssize_t n = send(fd, data + sent_total, len - sent_total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent_total += (size_t)n;
+    }
+    return 0;
+}
+
+static int http_exchange(
+    const HubEndpoint *hub,
+    const char *method,
+    const char *path,
+    const char *body,
+    const char *out_path
+) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", hub->port);
 
@@ -114,6 +218,15 @@ static int http_exchange(const HubEndpoint *hub, const char *method, const char 
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
+        struct timeval tv;
+        tv.tv_sec = SOCKET_TIMEOUT_SEC;
+        tv.tv_usec = 0;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -130,20 +243,88 @@ static int http_exchange(const HubEndpoint *hub, const char *method, const char 
         close(fd);
         return -1;
     }
-    ssize_t sent = send(fd, req, (size_t)req_len, 0);
-    if (sent != req_len) {
+    if (send_all(fd, req, (size_t)req_len) != 0) {
         close(fd);
         return -1;
     }
 
-    char buf[4096];
-    ssize_t r;
-    while ((r = recv(fd, buf, sizeof(buf) - 1, 0)) > 0) {
-        buf[r] = '\0';
-        fputs(buf, stdout);
+    char hdr_buf[HTTP_MAX_HEADER_BYTES];
+    size_t hdr_len = 0;
+    int status = 0;
+    size_t body_offset = 0;
+    int headers_done = 0;
+
+    while (!headers_done) {
+        if (hdr_len >= sizeof(hdr_buf)) {
+            fprintf(stderr, "Cabeceras HTTP demasiado grandes\n");
+            close(fd);
+            return -1;
+        }
+        ssize_t r = recv(fd, hdr_buf + hdr_len, sizeof(hdr_buf) - hdr_len, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) {
+            fprintf(stderr, "Respuesta HTTP incompleta\n");
+            close(fd);
+            return -1;
+        }
+        hdr_len += (size_t)r;
+        if (split_http_response(hdr_buf, hdr_len, &status, &body_offset) == 0) {
+            headers_done = 1;
+        }
     }
+
+    if (status < 200 || status >= 300) {
+        fprintf(stderr, "HTTP error %d\n", status);
+        close(fd);
+        return -1;
+    }
+
+    FILE *out = stdout;
+    int close_out = 0;
+    if (out_path && out_path[0] != '\0') {
+        out = fopen(out_path, "wb");
+        if (!out) {
+            fprintf(stderr, "No se pudo abrir salida: %s\n", out_path);
+            close(fd);
+            return -1;
+        }
+        close_out = 1;
+    }
+
+    int rc = 0;
+    if (body_offset < hdr_len) {
+        size_t initial = hdr_len - body_offset;
+        if (fwrite(hdr_buf + body_offset, 1, initial, out) != initial) {
+            rc = -1;
+        }
+    }
+
+    char buf[4096];
+    while (rc == 0) {
+        ssize_t r = recv(fd, buf, sizeof(buf), 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (r == 0) break;
+        if (fwrite(buf, 1, (size_t)r, out) != (size_t)r) {
+            rc = -1;
+            break;
+        }
+    }
+
     close(fd);
-    return 0;
+    if (close_out) {
+        if (fclose(out) != 0) rc = -1;
+    } else {
+        if (fflush(out) != 0) rc = -1;
+    }
+    return rc;
 }
 
 static int run_selftest(void) {
@@ -154,15 +335,66 @@ static int run_selftest(void) {
     if (parse_hub_url("http://lumbre.local", &hub) != 0 || hub.port != 8788) return 3;
     if (parse_hub_url("https://bad.example", &hub) == 0) return 4;
     if (parse_hub_url("http://host:99999", &hub) == 0) return 5;
+    if (parse_hub_url("http://host:8788abc", &hub) == 0) return 10;
+    if (parse_hub_url("http://host:abc", &hub) == 0) return 11;
+    if (parse_hub_url("http://host:0", &hub) == 0) return 12;
+    if (parse_hub_url("http://host:-80", &hub) == 0) return 13;
+    if (parse_hub_url("http://host:65536", &hub) == 0) return 14;
+    if (parse_hub_url("http://host:", &hub) == 0) return 15;
+    if (parse_hub_url("http://host: 80", &hub) == 0) return 16;
+    if (parse_hub_url("http://host:+80", &hub) == 0) return 17;
+    if (parse_hub_url("http://host:999999999999999999999", &hub) == 0) return 18;
+    if (parse_hub_url("http://host:1", &hub) != 0 || hub.port != 1) return 19;
+    if (parse_hub_url("http://host:65535", &hub) != 0 || hub.port != 65535) return 20;
+
+    if (!is_valid_book_id("demo") || !is_valid_book_id("book_01-final.v2")) return 21;
+    if (is_valid_book_id("") || is_valid_book_id("a\"b") || is_valid_book_id("a/b") ||
+        is_valid_book_id("a\\b") || is_valid_book_id("../etc") || is_valid_book_id("a b") ||
+        is_valid_book_id("a?x=1")) {
+        return 22;
+    }
 
     char path[256];
     if (build_eink_page_path(path, sizeof(path), "demo", 5, 800) != 0) return 6;
     if (strcmp(path, "/books/demo/page/5?format=eink&crop=1&scale=800") != 0) return 7;
+    if (build_eink_page_path(path, sizeof(path), "../bad", 5, 800) == 0) return 23;
+    char tiny[16];
+    if (build_eink_page_path(tiny, sizeof(tiny), "demo", 5, 800) == 0) return 24;
+
+    char sync_body[128];
+    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 5) <= 0) return 25;
+    if (strcmp(sync_body, "{\"book_id\":\"demo\",\"device_id\":\"kindle\",\"position\":0,\"page\":5}") != 0) return 26;
+    if (build_sync_body(sync_body, sizeof(sync_body), "bad\"id", 5) >= 0) return 27;
+    if (build_sync_body(tiny, sizeof(tiny), "demo", 5) >= 0) return 28;
 
     char req[1024];
     int n = build_http_request(req, sizeof(req), "POST", "/api/sync/state", &hub, "{\"book_id\":\"demo\",\"page\":5}");
     if (n <= 0 || strstr(req, "POST /api/sync/state HTTP/1.1") == NULL) return 8;
     if (strstr(req, "Content-Length: 27") == NULL) return 9;
+
+    /* HTTP header/body splitting tests (including binary body with NUL byte). */
+    const char bin_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x89PNG";
+    int status = 0;
+    size_t body_off = 0;
+    if (split_http_response(bin_resp, sizeof(bin_resp) - 1, &status, &body_off) != 0) return 29;
+    if (status != 200 || memcmp(bin_resp + body_off, "\x89PNG", 4) != 0) return 30;
+
+    const char nul_resp[] = "HTTP/1.0 201 Created\r\n\r\nA\0B";
+    if (split_http_response(nul_resp, sizeof(nul_resp) - 1, &status, &body_off) != 0) return 31;
+    if (status != 201 || (sizeof(nul_resp) - 1 - body_off) != 3) return 32;
+
+    const char err_resp[] = "HTTP/1.1 404 Not Found\r\n\r\nmissing";
+    if (split_http_response(err_resp, sizeof(err_resp) - 1, &status, &body_off) != 0) return 33;
+    if (status != 404) return 34;
+
+    const char no_sep[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n";
+    if (split_http_response(no_sep, sizeof(no_sep) - 1, &status, &body_off) == 0) return 35;
+
+    const char bad_ver[] = "HTTP/2.0 200 OK\r\n\r\n";
+    if (split_http_response(bad_ver, sizeof(bad_ver) - 1, &status, &body_off) == 0) return 36;
+
+    const char bad_code[] = "HTTP/1.1 20X OK\r\n\r\n";
+    if (split_http_response(bad_code, sizeof(bad_code) - 1, &status, &body_off) == 0) return 37;
 
     printf("lumbre_kindle selftest: OK\n");
     return 0;
@@ -177,6 +409,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  %s --selftest\n", argv[0]);
         fprintf(stderr, "  %s <http://hub:8788> status|queue\n", argv[0]);
         fprintf(stderr, "  %s <http://hub:8788> sync <book_id> <page>\n", argv[0]);
+        fprintf(stderr, "  %s <http://hub:8788> page <book_id> <page> [scale] [out_file]\n", argv[0]);
         return 2;
     }
 
@@ -187,17 +420,42 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[2], "status") == 0) {
-        return http_exchange(&hub, "GET", "/api/status", NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", "/api/status", NULL, NULL) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "queue") == 0) {
-        return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL, NULL) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "sync") == 0 && argc >= 5) {
+        long page = 0;
+        if (parse_strict_long(argv[4], 0, INT_MAX, &page) != 0) {
+            fprintf(stderr, "Página inválida: %s\n", argv[4]);
+            return 2;
+        }
         char body[256];
-        snprintf(body, sizeof(body),
-                 "{\"book_id\":\"%s\",\"device_id\":\"kindle\",\"position\":0,\"page\":%d}",
-                 argv[3], atoi(argv[4]));
-        return http_exchange(&hub, "POST", "/api/sync/state", body) == 0 ? 0 : 1;
+        if (build_sync_body(body, sizeof(body), argv[3], (int)page) < 0) {
+            fprintf(stderr, "book_id inválido o payload excede límite: %s\n", argv[3]);
+            return 2;
+        }
+        return http_exchange(&hub, "POST", "/api/sync/state", body, NULL) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[2], "page") == 0 && argc >= 5) {
+        long page = 0;
+        long scale = 800;
+        if (parse_strict_long(argv[4], 1, INT_MAX, &page) != 0) {
+            fprintf(stderr, "Página inválida: %s\n", argv[4]);
+            return 2;
+        }
+        if (argc >= 6 && parse_strict_long(argv[5], 200, 10000, &scale) != 0) {
+            fprintf(stderr, "Escala inválida: %s\n", argv[5]);
+            return 2;
+        }
+        const char *out_file = (argc >= 7) ? argv[6] : NULL;
+        char path[256];
+        if (build_eink_page_path(path, sizeof(path), argv[3], (int)page, (int)scale) != 0) {
+            fprintf(stderr, "book_id o ruta inválida: %s\n", argv[3]);
+            return 2;
+        }
+        return http_exchange(&hub, "GET", path, NULL, out_file) == 0 ? 0 : 1;
     }
     fprintf(stderr, "Comando desconocido: %s\n", argv[2]);
     return 2;

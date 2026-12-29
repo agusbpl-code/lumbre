@@ -277,6 +277,148 @@ class ActionRouterTests(unittest.TestCase):
         self.assertEqual(acts[1]['note'], 'clave')
         self.assertIn('página 5', ans.lower())
 
+    def test_compound_command_preserves_connectors_in_notes_quotes_and_search(self):
+        acts, _ = actions.parse_local_command(
+            'andá a la página 3 y anotá: causa y efecto',
+            book=SAMPLE_BOOK,
+            position=0,
+        )
+        self.assertEqual(len(acts), 2)
+        self.assertEqual(acts[0], {'type': 'go_to_page', 'page': 3})
+        self.assertEqual(acts[1]['type'], 'highlight')
+        self.assertEqual(acts[1]['page'], 3)
+        self.assertEqual(acts[1]['note'], 'causa y efecto')
+
+        acts, _ = actions.parse_local_command(
+            'andá a la página 3 y anotá: causa y efecto; pausá',
+            book=SAMPLE_BOOK,
+            position=0,
+        )
+        self.assertEqual([a['type'] for a in acts], ['go_to_page', 'highlight', 'playback'])
+        self.assertEqual(acts[1]['note'], 'causa y efecto')
+        self.assertEqual(acts[2]['command'], 'pause')
+
+        acts, _ = actions.parse_local_command(
+            'andá a la página 3 y buscá "causa y efecto" y pausá',
+            book=SAMPLE_BOOK,
+            position=0,
+        )
+        self.assertEqual(acts, [
+            {'type': 'go_to_page', 'page': 3},
+            {'type': 'search', 'query': 'causa y efecto'},
+            {'type': 'playback', 'command': 'pause'},
+        ])
+
+        acts, _ = actions.parse_local_command(
+            'andá a la página 3 y buscá sesgo y anclaje',
+            book=SAMPLE_BOOK,
+            position=0,
+        )
+        self.assertEqual(acts, [
+            {'type': 'go_to_page', 'page': 3},
+            {'type': 'search', 'query': 'sesgo y anclaje'},
+        ])
+
+        acts, _ = actions.parse_local_command(
+            'andá a la página 3 y buscá guerra y paz y pausá',
+            book=SAMPLE_BOOK,
+            position=0,
+        )
+        self.assertEqual(acts, [
+            {'type': 'go_to_page', 'page': 3},
+            {'type': 'search', 'query': 'guerra y paz'},
+            {'type': 'playback', 'command': 'pause'},
+        ])
+
+    def test_compound_open_book_resets_virtual_state_and_bounds(self):
+        # Old SAMPLE_BOOK has pages=20; after open_book, page 25 must NOT be rejected.
+        acts, _ = actions.parse_local_command(
+            'abrí fisica cuantica y andá a la página 25',
+            book=SAMPLE_BOOK,
+            position=2,
+            catalog=SAMPLE_CATALOG,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [
+            {'type': 'open_book', 'book_id': 'b' * 64, 'title': 'Introducción a la física cuántica'},
+            {'type': 'go_to_page', 'page': 25},
+        ])
+
+        # Subsequent note/highlight must not leak old book's fragment_idx or quote.
+        acts, _ = actions.parse_local_command(
+            'abrí fisica cuantica y anotá: empezar de cero',
+            book=SAMPLE_BOOK,
+            position=2,
+            catalog=SAMPLE_CATALOG,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(len(acts), 2)
+        self.assertEqual(acts[0]['type'], 'open_book')
+        self.assertEqual(acts[1]['type'], 'highlight')
+        self.assertEqual(acts[1]['fragment_idx'], 0)
+        self.assertEqual(acts[1]['page'], 1)
+        self.assertEqual(acts[1]['quote'], '')
+        self.assertEqual(acts[1]['note'], 'empezar de cero')
+
+        # Old book's toc must not affect chapter navigation after open_book.
+        acts, ans = actions.parse_local_command(
+            'abrí fisica cuantica y siguiente capítulo',
+            book=SAMPLE_BOOK,
+            position=0,
+            catalog=SAMPLE_CATALOG,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [
+            {'type': 'open_book', 'book_id': 'b' * 64, 'title': 'Introducción a la física cuántica'},
+        ])
+        self.assertIn('último capítulo', ans.lower())
+
+    def test_go_to_chapter_by_number_and_title(self):
+        acts, answer = actions.parse_local_command(
+            'ir al capítulo 2',
+            book=SAMPLE_BOOK,
+            position=0,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [{'type': 'go_to_page', 'page': 3}])
+        self.assertIn('Sesgos cognitivos', answer)
+
+        acts, answer = actions.parse_local_command(
+            'capítulo 3',
+            book=SAMPLE_BOOK,
+            position=0,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [{'type': 'go_to_page', 'page': 12}])
+        self.assertIn('Probabilidad', answer)
+
+        acts, answer = actions.parse_local_command(
+            'ir al capítulo probabilidad',
+            book=SAMPLE_BOOK,
+            position=0,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [{'type': 'go_to_page', 'page': 12}])
+        self.assertIn('Probabilidad', answer)
+
+        acts, answer = actions.parse_local_command(
+            'ir al capítulo 99',
+            book=SAMPLE_BOOK,
+            position=0,
+            toc=SAMPLE_TOC,
+        )
+        self.assertEqual(acts, [])
+        self.assertIn('rango', answer.lower())
+
+        acts, answer = actions.parse_local_command(
+            'ir al capítulo 2',
+            book=SAMPLE_BOOK,
+            position=0,
+            toc=None,
+        )
+        self.assertEqual(acts, [])
+        self.assertIn('índice', answer.lower())
+
     def test_multi_device_and_undo_commands(self):
         acts, _ = actions.parse_local_command(
             'mandale este libro a la tablet',

@@ -66,16 +66,44 @@ FILLER_WORDS = frozenset({
 })
 
 
-def _norm(text):
+_RE_NORM = re.compile(r'[a-z0-9.,:]+')
+_RE_TOKENS = re.compile(r'[a-z0-9]+')
+_RE_COMPOUND_DELIM = re.compile(r'\s*(;|\b(?:despu[eé]s|luego|y)\b)\s*', flags=re.IGNORECASE)
+_RE_COMPOUND_HINT = re.compile(r';|\b(?:despu[eé]s|luego|y)\b', flags=re.IGNORECASE)
+_RE_NOTE_OPENER = re.compile(
+    r'^(?:anot[aá]|agreg[aá]\s+(?:una\s+)?nota|guard[aá]\s+(?:una\s+)?nota|nota)\b',
+    flags=re.IGNORECASE,
+)
+_RE_HIGHLIGHT_NOTE_OPENER = re.compile(
+    r'^(?:subray[aá]|resalt[aá]|marc[aá])\b.*?(?:(?:con\s+)?nota\s*[:\-]|[:\-])',
+    flags=re.IGNORECASE,
+)
+_RE_SEARCH_OPENER = re.compile(
+    r'^(?:busc[aá](?:me)?|encontr[aá](?:me)?|busca(?:r)?)\s+',
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_accents(text):
     decomposed = unicodedata.normalize('NFD', (text or '').lower())
-    cleaned = ''.join(c for c in decomposed if not unicodedata.combining(c))
-    return ' '.join(re.findall(r'[a-z0-9.,:]+', cleaned))
+    return ''.join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def _norm_pair(text):
+    """Single NFD pass returning (normalized_str, filtered_tokens)."""
+    cleaned = _strip_accents(text)
+    return (
+        ' '.join(_RE_NORM.findall(cleaned)),
+        [w for w in _RE_TOKENS.findall(cleaned) if w not in FILLER_WORDS],
+    )
+
+
+def _norm(text):
+    return ' '.join(_RE_NORM.findall(_strip_accents(text)))
 
 
 def _norm_tokens(text):
-    decomposed = unicodedata.normalize('NFD', (text or '').lower())
-    cleaned = ''.join(c for c in decomposed if not unicodedata.combining(c))
-    return [w for w in re.findall(r'[a-z0-9]+', cleaned) if w not in FILLER_WORDS]
+    return [w for w in _RE_TOKENS.findall(_strip_accents(text)) if w not in FILLER_WORDS]
 
 
 def clamp_speed(rate):
@@ -97,10 +125,11 @@ def fuzzy_match_books(query, catalog):
     """Return ranked list of matching book dicts from catalog for a query string."""
     if not catalog:
         return []
-    q_raw = _norm(query)
-    q_tokens = _norm_tokens(query)
+    q_raw, q_tokens = _norm_pair(query)
     if not q_tokens and not q_raw:
         return []
+    q_set = set(q_tokens)
+    q_joined = ' '.join(q_tokens)
 
     scored = []
     for item in catalog:
@@ -108,28 +137,29 @@ def fuzzy_match_books(query, catalog):
         title = item.get('title', '')
         if not book_id or not title:
             continue
-        t_raw = _norm(title)
-        t_tokens = _norm_tokens(title)
-        t_set = set(t_tokens)
-        q_set = set(q_tokens)
+        if query == title:
+            scored.append((1.0, item))
+            continue
+        t_raw, t_tokens = _norm_pair(title)
 
         score = 0.0
         if q_raw == t_raw or (q_tokens and q_tokens == t_tokens):
             score = 1.0
         else:
-            q_joined = ' '.join(q_tokens)
             t_joined = ' '.join(t_tokens)
             if q_joined and t_joined and q_joined in t_joined:
                 score = 0.90 + 0.05 * (len(q_joined) / max(len(t_joined), 1))
-            elif q_set and t_set:
+            elif q_set and t_tokens:
+                t_set = set(t_tokens)
                 overlap = len(q_set & t_set) / len(q_set)
-                ratio = SequenceMatcher(None, q_joined, t_joined).ratio()
                 if overlap >= 1.0:
                     score = 0.85
-                elif overlap > 0:
-                    score = max(0.55 * overlap + 0.35 * ratio, ratio)
                 else:
-                    score = ratio * 0.85
+                    ratio = SequenceMatcher(None, q_joined, t_joined).ratio()
+                    if overlap > 0:
+                        score = max(0.55 * overlap + 0.35 * ratio, ratio)
+                    else:
+                        score = ratio * 0.85
             else:
                 score = SequenceMatcher(None, q_raw, t_raw).ratio() * 0.8
 
@@ -352,6 +382,56 @@ def _parse_single_command(text, book=None, position=0, catalog=None, toc=None, c
         prev_page = max(1, current_page - 1)
         return ([{'type': 'go_to_page', 'page': prev_page}], f'Volviendo a la página {prev_page}.')
 
+    # 3b. Go to chapter N (1-based index into toc) or matching title
+    chap_match = re.fullmatch(
+        r'(?:(?:and[aá]|ve|ir|salt[aá]|abr[ií]|mostr[aá](?:me)?)\s+(?:a\s+|al\s+)?)?cap[ií]tulo\s+(.+)',
+        raw.strip('.,!?¿¡ '),
+        flags=re.IGNORECASE,
+    )
+    if chap_match:
+        chap_target = chap_match.group(1).strip().strip('"\'«»')
+        if not toc:
+            return [], 'Este libro no tiene índice de capítulos disponible.'
+        num_match = re.fullmatch(r'(\d{1,4})', chap_target)
+        if num_match:
+            chap_num = int(num_match.group(1))
+            if 1 <= chap_num <= len(toc):
+                target_entry = toc[chap_num - 1]
+                target_page = int(target_entry.get('page', 1) or 1)
+                title = target_entry.get('title', f'página {target_page}')
+                return (
+                    [{'type': 'go_to_page', 'page': target_page}],
+                    f'Yendo a «{title}» (página {target_page}).',
+                )
+            return [], f'Ese capítulo está fuera de rango (1 a {len(toc)}).'
+        target_norm = _norm(chap_target)
+        best_entry = None
+        best_score = 0.0
+        for entry in toc:
+            entry_title = entry.get('title', '')
+            if not entry_title:
+                continue
+            entry_norm = _norm(entry_title)
+            if entry_norm == target_norm:
+                best_entry = entry
+                best_score = 1.0
+                break
+            if target_norm and target_norm in entry_norm:
+                score = 0.9
+            else:
+                score = SequenceMatcher(None, target_norm, entry_norm).ratio()
+            if score > best_score:
+                best_score = score
+                best_entry = entry
+        if best_entry and best_score >= 0.6:
+            target_page = int(best_entry.get('page', 1) or 1)
+            title = best_entry.get('title', f'página {target_page}')
+            return (
+                [{'type': 'go_to_page', 'page': target_page}],
+                f'Yendo a «{title}» (página {target_page}).',
+            )
+        return [], f'No encontré el capítulo «{chap_target}» en el índice.'
+
     # 4. Highlight: «Subrayá este/el segundo párrafo [en cian] [con nota: ...]»
     hl_match = re.match(
         r'^(?:subray[aá]|resalt[aá]|marc[aá])'
@@ -469,6 +549,68 @@ def _parse_single_command(text, book=None, position=0, catalog=None, toc=None, c
     return None, None
 
 
+def _split_compound_clauses(raw, book=None, position=0, catalog=None, toc=None, current_speed=1.0):
+    """Split a compound command on connectors outside quotes, preserving note/search tails."""
+    quote_pairs = {'"': '"', "'": "'", '«': '»'}
+    segments = []
+    delims = []
+    buf_start = 0
+    i = 0
+    n = len(raw)
+    open_quote = None
+    while i < n:
+        ch = raw[i]
+        if open_quote is not None:
+            if ch == open_quote:
+                open_quote = None
+            i += 1
+            continue
+        if ch in quote_pairs:
+            open_quote = quote_pairs[ch]
+            i += 1
+            continue
+        m = _RE_COMPOUND_DELIM.match(raw, i)
+        if m:
+            seg = raw[buf_start:m.start()].strip()
+            if seg:
+                segments.append(seg)
+                delims.append(m.group(0))
+            buf_start = m.end()
+            i = m.end()
+            continue
+        i += 1
+    tail = raw[buf_start:].strip()
+    if tail:
+        segments.append(tail)
+    elif delims:
+        delims.pop()
+
+    if len(segments) < 2:
+        return segments
+
+    clauses = []
+    idx = 0
+    while idx < len(segments):
+        cur = segments[idx]
+        if _RE_NOTE_OPENER.match(cur) or _RE_HIGHLIGHT_NOTE_OPENER.match(cur):
+            while idx < len(delims) and delims[idx].strip() != ';':
+                cur = cur + delims[idx] + segments[idx + 1]
+                idx += 1
+        elif _RE_SEARCH_OPENER.match(cur):
+            while idx < len(delims) and delims[idx].strip() != ';':
+                next_seg = segments[idx + 1]
+                probe_acts, _ = _parse_single_command(
+                    next_seg, book=book, position=position, catalog=catalog, toc=toc, current_speed=current_speed
+                )
+                if probe_acts is not None:
+                    break
+                cur = cur + delims[idx] + next_seg
+                idx += 1
+        clauses.append(cur.strip())
+        idx += 1
+    return clauses
+
+
 def parse_local_command(text, book=None, position=0, catalog=None, toc=None, current_speed=1.0):
     """Deterministic <1ms Spanish command router supporting compound commands.
 
@@ -485,42 +627,56 @@ def parse_local_command(text, book=None, position=0, catalog=None, toc=None, cur
     if extract_study_intent(raw, catalog) is not None:
         return None, None
 
-    # First try atomic match
-    single_actions, single_answer = _parse_single_command(
+    # Compound command split on explicit Spanish connectors (" y ", " después ", " luego ", "; ")
+    # Run before atomic match when a connector is present so greedy commands like
+    # open_book / search don't swallow subsequent clauses.
+    if _RE_COMPOUND_HINT.search(raw):
+        clauses = _split_compound_clauses(
+            raw, book=book, position=position, catalog=catalog, toc=toc, current_speed=current_speed
+        )
+        if 2 <= len(clauses) <= 5:
+            combined_actions = []
+            answers = []
+            virtual_book = book
+            virtual_toc = toc
+            virtual_pos = position
+            virtual_speed = current_speed
+            all_ok = True
+            for clause in clauses:
+                acts, ans = _parse_single_command(
+                    clause,
+                    book=virtual_book,
+                    position=virtual_pos,
+                    catalog=catalog,
+                    toc=virtual_toc,
+                    current_speed=virtual_speed,
+                )
+                if acts is None:
+                    all_ok = False
+                    break
+                combined_actions.extend(acts)
+                if ans:
+                    answers.append(ans)
+                for act in acts:
+                    if act.get('type') == 'open_book':
+                        virtual_pos = 0
+                        virtual_book = None
+                        virtual_toc = None
+                    elif act.get('type') == 'go_to_page':
+                        first_idx = _first_fragment_for_page(virtual_book, int(act['page']))
+                        if first_idx is not None:
+                            virtual_pos = first_idx
+                    elif act.get('type') == 'go_to_fragment':
+                        virtual_pos = int(act['position'])
+                    elif act.get('type') == 'set_speed':
+                        virtual_speed = float(act['rate'])
+            if all_ok and combined_actions:
+                return combined_actions, ' '.join(answers)
+
+    # Atomic match (also handles titles/phrases containing non-command connectors)
+    return _parse_single_command(
         raw, book=book, position=position, catalog=catalog, toc=toc, current_speed=current_speed
     )
-    if single_actions is not None:
-        return single_actions, single_answer
-
-    # Compound command split on explicit Spanish connectors (" y ", " después ", " luego ", "; ")
-    clauses = [c.strip() for c in re.split(r'\s*(?:;|\b(?:despu[eé]s|luego|y)\b)\s*', raw, flags=re.IGNORECASE) if c.strip()]
-    if 2 <= len(clauses) <= 5:
-        combined_actions = []
-        answers = []
-        virtual_pos = position
-        virtual_speed = current_speed
-        for clause in clauses:
-            acts, ans = _parse_single_command(
-                clause, book=book, position=virtual_pos, catalog=catalog, toc=toc, current_speed=virtual_speed
-            )
-            if acts is None:
-                return None, None
-            combined_actions.extend(acts)
-            if ans:
-                answers.append(ans)
-            for act in acts:
-                if act.get('type') == 'go_to_page':
-                    first_idx = _first_fragment_for_page(book, int(act['page']))
-                    if first_idx is not None:
-                        virtual_pos = first_idx
-                elif act.get('type') == 'go_to_fragment':
-                    virtual_pos = int(act['position'])
-                elif act.get('type') == 'set_speed':
-                    virtual_speed = float(act['rate'])
-        if combined_actions:
-            return combined_actions, ' '.join(answers)
-
-    return None, None
 
 
 def validate_actions(raw_actions, book=None, position=0, catalog=None):

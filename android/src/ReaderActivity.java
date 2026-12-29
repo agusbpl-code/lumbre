@@ -34,15 +34,25 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import android.widget.EditText;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class ReaderActivity extends Activity {
     private static final int BG = 0xff0e0e10;
@@ -54,6 +64,11 @@ public final class ReaderActivity extends Activity {
     private static final int PICK_PDF = 1;
     private static final String PREF_HUB_URL = "lumbre_hub_url";
     private static final String DEVICE_ID = "tablet";
+    private static final int MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
+    private static final int HTTP_CONNECT_TIMEOUT_MS = 5000;
+    private static final int HTTP_READ_TIMEOUT_MS = 8000;
+    private static final DateTimeFormatter ISO_UTC_SECONDS =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'+00:00'", Locale.US).withZone(ZoneOffset.UTC);
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences library;
@@ -314,6 +329,10 @@ public final class ReaderActivity extends Activity {
     }
 
     private void loadPage() {
+        loadPage(true);
+    }
+
+    private void loadPage(boolean persistLocal) {
         int request = ++revision;
         Book book = current;
         int requestedPage = pageIndex;
@@ -351,7 +370,15 @@ public final class ReaderActivity extends Activity {
                         pageIndex = index;
                         page = loaded;
                         passageIndex = Math.max(0, Math.min(passageIndex, passages.size() - 1));
-                        savePosition();
+                        if (persistLocal) {
+                            savePosition();
+                        } else {
+                            library.edit()
+                                .putInt("page." + book.id(), pageIndex)
+                                .putInt("passage." + book.id(), passageIndex)
+                                .putInt("totalPages." + book.id(), loaded.count())
+                                .apply();
+                        }
                         updateControls();
                         showPage();
                         if (playing) speak();
@@ -454,8 +481,16 @@ public final class ReaderActivity extends Activity {
     }
 
     private void savePosition() {
-        library.edit().putInt("page." + current.id(), pageIndex)
-            .putInt("passage." + current.id(), passageIndex).apply();
+        if (current == null) return;
+        String id = current.id();
+        long nowSec = System.currentTimeMillis() / 1000L;
+        SharedPreferences.Editor editor = library.edit()
+            .putInt("page." + id, pageIndex)
+            .putInt("passage." + id, passageIndex)
+            .putLong("updated." + id, nowSec)
+            .putBoolean("dirty." + id, true);
+        if (page != null) editor.putInt("totalPages." + id, page.count());
+        editor.apply();
     }
 
     private void togglePlayback() {
@@ -599,81 +634,276 @@ public final class ReaderActivity extends Activity {
                 while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
                 library.edit().putString(PREF_HUB_URL, url).apply();
                 final String hub = url;
-                if (current != null && page != null) {
-                    syncStateToHub(hub, current.id(), pageIndex + 1, page.count());
-                }
-                pullHubQueue(hub);
+                final String openBookId = current != null ? current.id() : null;
+                syncWithHub(hub, openBookId);
             })
             .setNegativeButton("Cancelar", null)
             .show();
     }
 
-    private void syncStateToHub(String hubUrl, String bookId, int pageNum, int totalPages) {
-        worker.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                double pct = totalPages > 0 ? Math.min(100.0, (pageNum * 100.0) / totalPages) : 0.0;
-                String json = "{\"book_id\":\"" + escapeJson(bookId)
-                    + "\",\"device_id\":\"" + DEVICE_ID
-                    + "\",\"position\":" + passageIndex
-                    + ",\"page\":" + pageNum
-                    + ",\"percent\":" + String.format(Locale.US, "%.1f", pct) + "}";
-                conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state").openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(8000);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                byte[] body = json.getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(body);
-                }
-                int code = conn.getResponseCode();
-                if (code >= 200 && code < 300) {
-                    runOnUiThread(() -> toast("Progreso sincronizado con el hub."));
-                } else {
-                    runOnUiThread(() -> toast("Hub respondió HTTP " + code));
-                }
-            } catch (IOException ex) {
-                runOnUiThread(() -> toast("Sin conexión con el hub (modo offline)."));
-            } finally {
-                if (conn != null) conn.disconnect();
+    private void syncWithHub(String hubUrl, String openBookId) {
+        List<String> dirtyIds = new ArrayList<>();
+        for (Map.Entry<String, ?> entry : library.getAll().entrySet()) {
+            String key = entry.getKey();
+            if (key.startsWith("dirty.") && Boolean.TRUE.equals(entry.getValue())) {
+                dirtyIds.add(key.substring(6));
             }
+        }
+        worker.execute(() -> {
+            int synced = 0;
+            int failed = 0;
+            boolean offline = false;
+            for (String bookId : dirtyIds) {
+                int savedPageIndex = Math.max(0, library.getInt("page." + bookId, 0));
+                int savedPassage = Math.max(0, library.getInt("passage." + bookId, 0));
+                int totalPages = Math.max(0, library.getInt("totalPages." + bookId, 0));
+                long updatedAt = library.getLong("updated." + bookId, 0L);
+                try {
+                    boolean ok = pushStateToHub(hubUrl, bookId, savedPageIndex + 1, totalPages, savedPassage, updatedAt);
+                    if (ok) synced++;
+                    else failed++;
+                } catch (IOException ex) {
+                    offline = true;
+                    failed++;
+                    break;
+                }
+            }
+            if (offline) {
+                int pendingCount = dirtyIds.size() - synced;
+                runOnUiThread(() -> toast("Sin conexión con el hub (modo offline). " + pendingCount + " cambio(s) pendiente(s)."));
+                return;
+            }
+            if (synced > 0 && failed == 0) {
+                int count = synced;
+                runOnUiThread(() -> toast(count == 1
+                    ? "Progreso sincronizado con el hub."
+                    : count + " libros sincronizados con el hub."));
+            } else if (failed > 0) {
+                int okCount = synced;
+                int failCount = failed;
+                runOnUiThread(() -> toast("Sincronizados " + okCount + ", fallaron " + failCount + "."));
+            }
+            if (openBookId != null) {
+                pullHubState(hubUrl, openBookId);
+            }
+            pullHubQueue(hubUrl);
         });
+    }
+
+    private boolean pushStateToHub(String hubUrl, String bookId, int pageNum, int totalPages,
+                                   int position, long updatedAtSec) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            double pct = totalPages > 0 ? Math.min(100.0, (pageNum * 100.0) / totalPages) : 0.0;
+            StringBuilder json = new StringBuilder();
+            json.append("{\"book_id\":\"").append(escapeJson(bookId))
+                .append("\",\"device_id\":\"").append(DEVICE_ID)
+                .append("\",\"position\":").append(Math.max(0, position))
+                .append(",\"page\":").append(Math.max(1, pageNum))
+                .append(",\"percent\":").append(String.format(Locale.US, "%.1f", pct));
+            if (updatedAtSec > 0L) {
+                String iso = ISO_UTC_SECONDS.format(Instant.ofEpochSecond(updatedAtSec));
+                json.append(",\"updated_at\":\"").append(iso).append("\"");
+            }
+            json.append("}");
+            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (InputStream is = conn.getInputStream()) {
+                    readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
+                } catch (IOException ignored) {
+                    // Server accepted the state; ignore response body read errors.
+                }
+                long currentUpdated = library.getLong("updated." + bookId, 0L);
+                if (currentUpdated <= updatedAtSec) {
+                    library.edit().putBoolean("dirty." + bookId, false).apply();
+                }
+                return true;
+            }
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void pullHubState(String hubUrl, String bookId) {
+        HttpURLConnection conn = null;
+        try {
+            String encoded = URLEncoder.encode(bookId, StandardCharsets.UTF_8);
+            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state?book_id=" + encoded).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return;
+            String text;
+            try (InputStream is = conn.getInputStream()) {
+                text = readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
+            }
+            JSONObject root = new JSONObject(text);
+            JSONArray states = root.optJSONArray("states");
+            if (states == null || states.length() == 0) return;
+            long bestUpdated = 0L;
+            int bestPage = 0;
+            int bestPos = 0;
+            boolean found = false;
+            for (int i = 0; i < states.length(); i++) {
+                JSONObject item = states.optJSONObject(i);
+                if (item == null) continue;
+                String itemBookId = item.optString("book_id", "");
+                if (!bookId.equals(itemBookId)) continue;
+                long itemUpdated = parseUpdatedAtEpochSeconds(item.optString("updated_at", ""));
+                int itemPage = Math.max(1, item.optInt("page", 1));
+                int itemPos = Math.max(0, item.optInt("position", 0));
+                if (!found || itemUpdated > bestUpdated || (itemUpdated == bestUpdated && itemPage > bestPage)) {
+                    found = true;
+                    bestUpdated = itemUpdated;
+                    bestPage = itemPage;
+                    bestPos = itemPos;
+                }
+            }
+            if (!found) return;
+            final long remoteUpdated = bestUpdated;
+            final int remotePage = bestPage;
+            final int remotePos = bestPos;
+            runOnUiThread(() -> {
+                if (isDestroyed() || current == null || !bookId.equals(current.id())) return;
+                long localUpdated = library.getLong("updated." + bookId, 0L);
+                int localPageNum = pageIndex + 1;
+                boolean hubNewer = (localUpdated > 0L && remoteUpdated > localUpdated)
+                    || (localUpdated == 0L && remotePage > localPageNum);
+                if (!hubNewer) return;
+                int targetPage = Math.max(0, remotePage - 1);
+                if (page != null) targetPage = Math.min(targetPage, page.count() - 1);
+                pause();
+                pageIndex = targetPage;
+                passageIndex = Math.max(0, remotePos);
+                long savedUpdated = remoteUpdated > 0L ? remoteUpdated : (System.currentTimeMillis() / 1000L);
+                library.edit()
+                    .putInt("page." + bookId, pageIndex)
+                    .putInt("passage." + bookId, passageIndex)
+                    .putLong("updated." + bookId, savedUpdated)
+                    .putBoolean("dirty." + bookId, false)
+                    .apply();
+                loadPage(false);
+                toast("Progreso actualizado desde el hub (pág. " + (targetPage + 1) + ").");
+            });
+        } catch (IOException | JSONException ignored) {
+            // Offline-first: ignore unreachable hub or malformed payload.
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private void pullHubQueue(String hubUrl) {
-        worker.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue?status=pending").openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(8000);
-                int code = conn.getResponseCode();
-                if (code >= 200 && code < 300) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    try (InputStream is = conn.getInputStream()) {
-                        byte[] buf = new byte[2048];
-                        int n;
-                        while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
-                    }
-                    String text = out.toString(StandardCharsets.UTF_8);
-                    boolean hasPending = text.contains("\"pending\"");
-                    runOnUiThread(() -> toast(hasPending
-                        ? "Hay libros pendientes en la cola del hub."
-                        : "Cola al día: sin libros pendientes."));
-                }
-            } catch (IOException ex) {
-                // Offline-first: ignore silently when hub is unreachable
-            } finally {
-                if (conn != null) conn.disconnect();
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue?status=pending").openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return;
+            String text;
+            try (InputStream is = conn.getInputStream()) {
+                text = readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
             }
-        });
+            JSONObject root = new JSONObject(text);
+            JSONArray queue = root.optJSONArray("queue");
+            List<String> pendingTitles = new ArrayList<>();
+            if (queue != null) {
+                for (int i = 0; i < queue.length(); i++) {
+                    JSONObject item = queue.optJSONObject(i);
+                    if (item == null) continue;
+                    if (!"pending".equals(item.optString("status", ""))) continue;
+                    String itemTitle = item.optString("title", "").trim();
+                    if (itemTitle.isEmpty()) itemTitle = item.optString("book_id", "").trim();
+                    if (itemTitle.isEmpty()) itemTitle = "Sin título";
+                    pendingTitles.add(itemTitle);
+                }
+            }
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (pendingTitles.isEmpty()) {
+                    toast("Cola al día: sin libros pendientes.");
+                } else {
+                    new AlertDialog.Builder(this)
+                        .setTitle("Cola pendiente (" + pendingTitles.size() + ")")
+                        .setItems(pendingTitles.toArray(new String[0]), null)
+                        .setPositiveButton("Aceptar", null)
+                        .show();
+                }
+            });
+        } catch (IOException | JSONException ignored) {
+            // Offline-first: ignore silently when hub is unreachable or response is invalid.
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readResponseCapped(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            if (total + n > maxBytes) {
+                throw new IOException("Respuesta HTTP excede el límite permitido.");
+            }
+            out.write(buf, 0, n);
+            total += n;
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private static long parseUpdatedAtEpochSeconds(String raw) {
+        if (raw == null) return 0L;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return 0L;
+        try {
+            return OffsetDateTime.parse(trimmed).toEpochSecond();
+        } catch (DateTimeParseException ignored) {}
+        try {
+            return Instant.parse(trimmed).getEpochSecond();
+        } catch (DateTimeParseException ignored) {}
+        try {
+            double val = Double.parseDouble(trimmed);
+            long epoch = (long) val;
+            return epoch > 1_000_000_000_000L ? epoch / 1000L : Math.max(0L, epoch);
+        } catch (NumberFormatException ignored) {}
+        return 0L;
     }
 
     private static String escapeJson(String raw) {
-        return raw == null ? "" : raw.replace("\\", "\\\\").replace("\"", "\\\"");
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder(raw.length() + 16);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private void toast(String text) {

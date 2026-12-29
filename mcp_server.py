@@ -12,6 +12,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import quote, unquote
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -70,6 +71,24 @@ TOOLS: list[dict[str, Any]] = [
             'type': 'object',
             'properties': {'book_id': {'type': 'string'}},
             'required': ['book_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'add_annotation',
+        'description': 'Create a persistent annotation (highlight, note, or bookmark) for a book.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'fragment_idx': {'type': 'integer', 'minimum': 0},
+                'page': {'type': 'integer', 'minimum': 1},
+                'quote': {'type': 'string'},
+                'note': {'type': 'string'},
+                'color': {'type': 'string', 'enum': ['yellow', 'cyan', 'pink', 'green', 'orange']},
+                'source': {'type': 'string', 'enum': ['user', 'agent', 'bookmark']},
+            },
+            'required': ['book_id', 'quote'],
             'additionalProperties': False,
         },
     },
@@ -133,6 +152,18 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        'name': 'get_reading_state',
+        'description': 'Get synchronized reading states (position, page, percent) filtered by book_id and/or device_id.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'device_id': {'type': 'string'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
         'name': 'list_devices',
         'description': 'List registered Lumbre devices and their sync status.',
         'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
@@ -152,6 +183,41 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+_INITIALIZED_DBS: set[str] = set()
+
+
+def _clamp_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, num))
+
+
+def _ensure_db(db_path: Path) -> None:
+    resolved = str(db_path.resolve())
+    if resolved in _INITIALIZED_DBS and db_path.exists():
+        return
+    db_mod.initialize(db_path)
+    _INITIALIZED_DBS.add(resolved)
+
+
+def _validate_book_id(book_id: str) -> str:
+    if (
+        not isinstance(book_id, str)
+        or not book_id.strip()
+        or '\x00' in book_id
+        or '/' in book_id
+        or '\\' in book_id
+        or '..' in book_id
+        or len(book_id) > 256
+    ):
+        raise ValueError('Identificador de libro inválido.')
+    return book_id.strip()
 
 
 def _tool_result(payload: Any, is_error: bool = False) -> dict[str, Any]:
@@ -200,7 +266,7 @@ def call_tool(
     args = dict(arguments or {})
     data, lib, mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
     try:
-        db_mod.initialize(db_path)
+        _ensure_db(db_path)
         with db_mod.connection(db_path) as conn:
             if name == 'lumbre_status':
                 return _tool_result({
@@ -228,13 +294,42 @@ def call_tool(
             if name == 'search_text':
                 q = str(args.get('query') or '').strip()
                 bid = str(args.get('book_id') or '').strip() or None
-                limit = int(args.get('limit') or 25)
+                limit = _clamp_int(args.get('limit'), 25, 1, 200)
                 return _tool_result({'query': q, 'results': db_mod.search_fts(conn, q, book_id=bid, limit=limit)})
             if name == 'get_annotations':
                 bid = str(args.get('book_id') or '').strip()
                 if not bid:
                     return _tool_result({'error': '`book_id` es requerido.'}, is_error=True)
                 return _tool_result({'book_id': bid, 'annotations': annotation_store.list_annotations(conn, bid)})
+            if name == 'add_annotation':
+                bid = str(args.get('book_id') or '').strip()
+                if not bid:
+                    return _tool_result({'error': '`book_id` es requerido.'}, is_error=True)
+                raw_frag = args.get('fragment_idx', 0)
+                if raw_frag is None:
+                    raw_frag = 0
+                if type(raw_frag) is not int or raw_frag < 0:
+                    return _tool_result({'error': '`fragment_idx` debe ser un entero >= 0.'}, is_error=True)
+                raw_page = args.get('page')
+                if raw_page is not None and (type(raw_page) is not int or raw_page < 1):
+                    return _tool_result({'error': '`page` debe ser un entero >= 1.'}, is_error=True)
+                quote_text = args.get('quote')
+                if not isinstance(quote_text, str):
+                    return _tool_result({'error': '`quote` debe ser texto.'}, is_error=True)
+                note = str(args.get('note') or '')
+                color = str(args.get('color') or 'yellow')
+                source = str(args.get('source') or 'agent')
+                created = annotation_store.create_annotation(
+                    conn,
+                    book_id=bid,
+                    fragment_idx=raw_frag,
+                    page=raw_page,
+                    quote=quote_text,
+                    note=note,
+                    color=color,
+                    source=source,
+                )
+                return _tool_result(created)
             if name == 'list_notebooks':
                 return _tool_result({'notebooks': notebooks_mod.list_notebooks(nbs)})
             if name == 'read_notebook':
@@ -244,15 +339,19 @@ def call_tool(
             if name == 'memory_search':
                 q = str(args.get('query') or '').strip()
                 slug = str(args.get('book_slug') or '').strip() or None
-                limit = int(args.get('limit') or 8)
+                limit = _clamp_int(args.get('limit'), 8, 1, 100)
                 return _tool_result({'query': q, 'results': memory_mod.search_memory(conn, q, book_slug=slug, limit=limit)})
             if name == 'memory_add':
                 res = memory_mod.apply_delta(conn, mem, args)
                 return _tool_result(res)
             if name == 'reading_stats':
-                days = int(args.get('days') or 30)
+                days = _clamp_int(args.get('days'), 30, 1, 365)
                 dev = str(args.get('device') or '').strip() or None
                 return _tool_result(stats_mod.get_stats_summary(conn, days=days, device=dev))
+            if name == 'get_reading_state':
+                bid = str(args.get('book_id') or '').strip() or None
+                dev_id = str(args.get('device_id') or '').strip() or None
+                return _tool_result({'states': stats_mod.get_reading_states(conn, book_id=bid, device_id=dev_id)})
             if name == 'list_devices':
                 return _tool_result({'devices': stats_mod.list_devices(conn)})
             if name == 'send_to_device':
@@ -266,6 +365,103 @@ def call_tool(
             return _tool_result({'error': f'Herramienta desconocida: {name}'}, is_error=True)
     except Exception as exc:
         return _tool_result({'error': str(exc)}, is_error=True)
+
+
+def list_resources(
+    *,
+    data_dir: Path | str | None = None,
+    library_dir: Path | str | None = None,
+    memory_dir: Path | str | None = None,
+    notebooks_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    _data, _lib, _mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
+    resources: list[dict[str, Any]] = [
+        {
+            'uri': 'lumbre://catalog',
+            'name': 'Catálogo de libros',
+            'description': 'Libros indexados en SQLite y archivos en disco bajo LECTOR_LIBRARY.',
+            'mimeType': 'application/json',
+        }
+    ]
+    for nb in notebooks_mod.list_notebooks(nbs):
+        nb_name = nb['name']
+        resources.append({
+            'uri': f'lumbre://notebooks/{quote(nb_name, safe="")}',
+            'name': nb_name,
+            'description': f'Notebook Markdown ({nb["size"]} bytes).',
+            'mimeType': 'text/markdown',
+        })
+    _ensure_db(db_path)
+    with db_mod.connection(db_path) as conn:
+        for book in _catalog_rows(conn):
+            bid = book.get('id', '')
+            if not bid:
+                continue
+            title = book.get('title') or bid
+            resources.append({
+                'uri': f'lumbre://annotations/{quote(bid, safe="")}',
+                'name': f'Anotaciones: {title}',
+                'description': 'Resaltados, notas y marcadores del libro.',
+                'mimeType': 'application/json',
+            })
+    return resources
+
+
+def read_resource(
+    uri: str,
+    *,
+    data_dir: Path | str | None = None,
+    library_dir: Path | str | None = None,
+    memory_dir: Path | str | None = None,
+    notebooks_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(uri, str) or not uri.startswith('lumbre://'):
+        raise ValueError('URI de recurso inválida.')
+    _data, lib, _mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
+    if uri == 'lumbre://catalog':
+        _ensure_db(db_path)
+        with db_mod.connection(db_path) as conn:
+            payload = {
+                'catalog': _catalog_rows(conn),
+                'files': opds_mod.list_library_books(lib),
+            }
+        return {
+            'contents': [{
+                'uri': uri,
+                'mimeType': 'application/json',
+                'text': json.dumps(payload, ensure_ascii=False, indent=2),
+            }]
+        }
+    if uri.startswith('lumbre://notebooks/'):
+        raw_name = uri[len('lumbre://notebooks/'):]
+        nb_name = unquote(raw_name)
+        if '\x00' in nb_name or '?' in nb_name or '#' in nb_name:
+            raise ValueError('Nombre de notebook inválido.')
+        content = notebooks_mod.read_notebook(nbs, nb_name)
+        return {
+            'contents': [{
+                'uri': uri,
+                'mimeType': 'text/markdown',
+                'text': content,
+            }]
+        }
+    if uri.startswith('lumbre://annotations/'):
+        raw_bid = uri[len('lumbre://annotations/'):]
+        bid = _validate_book_id(unquote(raw_bid))
+        _ensure_db(db_path)
+        with db_mod.connection(db_path) as conn:
+            payload = {
+                'book_id': bid,
+                'annotations': annotation_store.list_annotations(conn, bid),
+            }
+        return {
+            'contents': [{
+                'uri': uri,
+                'mimeType': 'application/json',
+                'text': json.dumps(payload, ensure_ascii=False, indent=2),
+            }]
+        }
+    raise LookupError(f'Recurso no encontrado: {uri}')
 
 
 def handle_message(
@@ -283,16 +479,47 @@ def handle_message(
 
     if method == 'notifications/initialized' or is_notification:
         return None
+    if method == 'ping':
+        return {'jsonrpc': '2.0', 'id': msg_id, 'result': {}}
     if method == 'initialize':
         return {
             'jsonrpc': '2.0',
             'id': msg_id,
             'result': {
                 'protocolVersion': PROTOCOL_VERSION,
-                'capabilities': {'tools': {}},
+                'capabilities': {'tools': {}, 'resources': {}},
                 'serverInfo': SERVER_INFO,
             },
         }
+    if method == 'resources/list':
+        res_list = list_resources(
+            data_dir=data_dir,
+            library_dir=library_dir,
+            memory_dir=memory_dir,
+            notebooks_dir=notebooks_dir,
+        )
+        return {'jsonrpc': '2.0', 'id': msg_id, 'result': {'resources': res_list}}
+    if method == 'resources/read':
+        uri = params.get('uri') if isinstance(params, Mapping) else None
+        if not isinstance(uri, str) or not uri:
+            return {
+                'jsonrpc': '2.0',
+                'id': msg_id,
+                'error': {'code': -32602, 'message': 'Invalid params: `uri` required'},
+            }
+        try:
+            res = read_resource(
+                uri,
+                data_dir=data_dir,
+                library_dir=library_dir,
+                memory_dir=memory_dir,
+                notebooks_dir=notebooks_dir,
+            )
+        except ValueError as exc:
+            return {'jsonrpc': '2.0', 'id': msg_id, 'error': {'code': -32602, 'message': str(exc)}}
+        except (FileNotFoundError, LookupError) as exc:
+            return {'jsonrpc': '2.0', 'id': msg_id, 'error': {'code': -32002, 'message': str(exc)}}
+        return {'jsonrpc': '2.0', 'id': msg_id, 'result': res}
     if method == 'tools/list':
         return {'jsonrpc': '2.0', 'id': msg_id, 'result': {'tools': TOOLS}}
     if method == 'tools/call':
