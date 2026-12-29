@@ -132,7 +132,17 @@ let scrubberTicks = [];
 let visualSelection = null;
 const prefetchedPages = new Set();
 const followCache = new Map();
+const FOLLOW_CACHE_MAX = 512;
 let followVersion = 0;
+
+function setFollowCache(key, value) {
+  if (followCache.has(key)) followCache.delete(key);
+  followCache.set(key, value);
+  while (followCache.size > FOLLOW_CACHE_MAX) {
+    const oldest = followCache.keys().next().value;
+    followCache.delete(oldest);
+  }
+}
 let dragDepth = 0;
 let sessionStartMs = null;
 const webDeviceId = localStorage.getItem('deviceId') || 'web-browser';
@@ -340,6 +350,7 @@ async function fetchFollowLocation(part) {
   if (!book || book.kind !== 'pdf' || textView) return;
   const fKey = `${book.id}/${state.position}`;
   if (followCache.has(fKey)) {
+    setFollowCache(fKey, followCache.get(fKey));
     renderPdfOverlays(part);
     return;
   }
@@ -348,16 +359,17 @@ async function fetchFollowLocation(part) {
   const currentPos = state.position;
   try {
     const loc = await get(`/books/${currentBookId}/page/${part.page}/locate?position=${currentPos}`);
+    if (book?.id !== currentBookId) return;
     if (loc && loc.locatable !== false) {
-      followCache.set(fKey, normalizeAnnotationRects(loc));
+      setFollowCache(fKey, normalizeAnnotationRects(loc));
     } else {
-      followCache.set(fKey, 'none');
+      setFollowCache(fKey, 'none');
     }
     if (ticket === followVersion && book?.id === currentBookId && state.position === currentPos) {
       renderPdfOverlays(part);
     }
   } catch {
-    followCache.set(fKey, 'none');
+    if (book?.id === currentBookId) setFollowCache(fKey, 'none');
   }
 }
 
@@ -1195,6 +1207,7 @@ async function refreshAnnotations(bookId = book?.id) {
     if (book?.id !== bookId) return;
     annotations = Array.isArray(res) ? res : (res.annotations || []);
   } catch {
+    if (book?.id !== bookId) return;
     annotations = [];
   }
   drawNotes();
@@ -1219,6 +1232,7 @@ async function refreshToc(bookId = book?.id) {
 
 async function createAnnotation({ fragment_idx, page, quote, note, color, source = 'user' } = {}) {
   if (!book) return null;
+  const targetBookId = book.id;
   const idx = Number.isInteger(fragment_idx) ? fragment_idx : state.position;
   const part = book.parts[idx] || book.parts[state.position];
   const payload = {
@@ -1230,11 +1244,13 @@ async function createAnnotation({ fragment_idx, page, quote, note, color, source
     source: typeof source === 'string' && source.trim() ? source.trim() : 'user',
   };
   try {
-    const created = await (await post(`/books/${book.id}/annotations`, payload)).json();
+    const created = await (await post(`/books/${targetBookId}/annotations`, payload)).json();
+    if (book?.id !== targetBookId) return null;
     $('note-text').value = '';
-    await refreshAnnotations(book.id);
+    await refreshAnnotations(targetBookId);
     return created;
   } catch (error) {
+    if (book?.id !== targetBookId) return null;
     message(error.message);
     return null;
   }
@@ -1242,6 +1258,7 @@ async function createAnnotation({ fragment_idx, page, quote, note, color, source
 
 async function updateAnnotation(id, changes) {
   if (!book || !id) return null;
+  const targetBookId = book.id;
   const idx = annotations.findIndex(item => item.id === id);
   if (idx < 0) return null;
   const payload = {};
@@ -1256,18 +1273,20 @@ async function updateAnnotation(id, changes) {
   drawNotes();
   if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
   try {
-    const res = await patch(`/books/${book.id}/annotations/${encodeURIComponent(id)}`, payload);
+    const res = await patch(`/books/${targetBookId}/annotations/${encodeURIComponent(id)}`, payload);
     const updated = await res.json();
+    if (book?.id !== targetBookId) return null;
     if (updated && typeof updated === 'object') {
       annotations = annotations.map(item => (item.id === id ? { ...item, ...updated } : item));
       drawNotes();
-      if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+      if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
     }
     return updated;
   } catch (error) {
+    if (book?.id !== targetBookId) return null;
     annotations = previous;
     drawNotes();
-    if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+    if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
     message(error.message);
     return null;
   }
@@ -1275,17 +1294,19 @@ async function updateAnnotation(id, changes) {
 
 async function deleteAnnotation(id) {
   if (!book || !id) return;
+  const targetBookId = book.id;
   const previous = annotations;
   if (editingAnnotationId === id) editingAnnotationId = null;
   annotations = annotations.filter(item => item.id !== id);
   drawNotes();
   if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
   try {
-    await del(`/books/${book.id}/annotations/${encodeURIComponent(id)}`);
+    await del(`/books/${targetBookId}/annotations/${encodeURIComponent(id)}`);
   } catch (error) {
+    if (book?.id !== targetBookId) return;
     annotations = previous;
     drawNotes();
-    if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+    if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
     message(error.message);
   }
 }
@@ -2052,6 +2073,8 @@ async function restoreBackupFile(file) {
       body: bytes,
       headers: { 'Content-Type': 'application/zip' },
     });
+    prefetchedPages.clear();
+    followCache.clear();
     setBackupStatus('Backup restaurado. Actualizando biblioteca…');
     await Promise.allSettled([
       listBooks(book?.id),

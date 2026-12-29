@@ -129,6 +129,8 @@ public:
     QList<int> prefetched;
     QList<int> storedNarration;
     QList<int> locatedPositions;
+    QMap<int, int> locateDelaysMs;
+    QMap<int, QByteArray> locatePayloads;
     bool rejectSpeech = false;
     bool rejectQuestion = false;
     int progressPosition = -1;
@@ -323,7 +325,9 @@ private:
             const QByteArray query = path.split('?').value(1);
             const int position = query.split('=').value(1).toInt();
             locatedPositions.append(position);
-            payload = R"({"locatable":true,"x":10,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})";
+            payload = locatePayloads.contains(position)
+                ? locatePayloads.value(position)
+                : QByteArrayLiteral(R"({"locatable":true,"x":10,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})");
         } else if (path.contains("/page/")) {
             const int pageIdx = path.indexOf("/page/");
             const int pageNum = path.mid(pageIdx + 6).split('/').value(0).toInt();
@@ -446,6 +450,8 @@ private:
         };
         if (path == "/speak" && delayMs > 0)
             QTimer::singleShot(delayMs, socket, send);
+        else if (path.contains("/locate") && locateDelaysMs.value(path.split('?').value(1).split('=').value(1).toInt(), 0) > 0)
+            QTimer::singleShot(locateDelaysMs.value(path.split('?').value(1).split('=').value(1).toInt()), socket, send);
         else if (path == "/narration" && narrationDelayMs > 0)
             QTimer::singleShot(narrationDelayMs, socket, send);
         else if (path == "/books" && booksDelayMs > 0)
@@ -3453,6 +3459,62 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
         QVERIFY(controller.backupError());
         QVERIFY(controller.backupStatus().contains(QStringLiteral("zip invalido")));
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void supersededHighlightReplyDoesNotOverwriteCurrent() {
+        FakeService service;
+        QVERIFY(service.listen());
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        service.includeOtherBook = true;
+        service.locateDelaysMs.insert(1, 200);
+        service.locatePayloads.insert(
+            1, R"({"locatable":true,"x":111,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})");
+        service.locatePayloads.insert(
+            2, R"({"locatable":true,"x":222,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})");
+
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setReadinessTimeout(2000);
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(service.locatedPositions.contains(0), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.highlight().contains(QStringLiteral("\"x\":10")), 3000);
+
+        QStringList seenHighlights;
+        QObject::connect(&controller, &Controller::highlightChanged, &controller, [&] {
+            seenHighlights.append(controller.highlight());
+        });
+
+        // Request slow highlight for position 1, then immediately supersede with position 2.
+        controller.seek(1);
+        QTRY_VERIFY_WITH_TIMEOUT(service.locatedPositions.contains(1), 3000);
+        controller.seek(2);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.highlight().contains(QStringLiteral("\"x\":222")), 3000);
+
+        // Wait past reply 1's delay and verify the superseded highlight never overwrote position 2.
+        QTest::qWait(280);
+        QCOMPARE(controller.highlight(), QString::fromUtf8(service.locatePayloads.value(2)));
+        for (const QString &h : seenHighlights)
+            QVERIFY(!h.contains(QStringLiteral("\"x\":111")));
+
+        // Switching books while a slow highlight is in flight must not leak the old book's highlight.
+        service.locatedPositions.clear();
+        seenHighlights.clear();
+        controller.seek(1);
+        QTRY_VERIFY_WITH_TIMEOUT(service.locatedPositions.contains(1), 3000);
+        controller.openBook(QStringLiteral("other"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("other"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.mode(), QStringLiteral("paused"), 3000);
+        QTest::qWait(280);
+        QCOMPARE(controller.highlight(), QStringLiteral("{\"locatable\":false}"));
+        for (const QString &h : seenHighlights)
+            QVERIFY(!h.contains(QStringLiteral("\"x\":111")));
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();

@@ -126,6 +126,17 @@ static int is_valid_iso_ts(const char *ts) {
     return 1;
 }
 
+static int is_valid_hub_token(const char *tok) {
+    if (!tok || tok[0] == '\0') return 0;
+    size_t len = 0;
+    for (const char *p = tok; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (++len > 256) return 0;
+        if (c < 0x21 || c > 0x7e) return 0;
+    }
+    return 1;
+}
+
 static int format_utc_now(char *buf, size_t cap) {
     if (!buf || cap < 21) return -1;
     time_t now = time(NULL);
@@ -198,9 +209,17 @@ static int build_http_request(
     const char *method,
     const char *path,
     const HubEndpoint *hub,
-    const char *body
+    const char *body,
+    const char *auth_token
 ) {
     if (!buf || cap == 0 || !method || !path || !hub) return -1;
+    char auth_hdr[300];
+    auth_hdr[0] = '\0';
+    if (auth_token && auth_token[0] != '\0') {
+        if (!is_valid_hub_token(auth_token)) return -1;
+        int an = snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\n", auth_token);
+        if (an < 0 || (size_t)an >= sizeof(auth_hdr)) return -1;
+    }
     size_t body_len = body ? strlen(body) : 0;
     int n;
     if (body_len > 0) {
@@ -209,10 +228,11 @@ static int build_http_request(
             "%s %s HTTP/1.1\r\n"
             "Host: %s:%d\r\n"
             "User-Agent: lumbre-kindle4/0.1\r\n"
+            "%s"
             "Content-Type: application/json\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n%s",
-            method, path, hub->host, hub->port, body_len, body
+            method, path, hub->host, hub->port, auth_hdr, body_len, body
         );
     } else {
         n = snprintf(
@@ -220,8 +240,9 @@ static int build_http_request(
             "%s %s HTTP/1.1\r\n"
             "Host: %s:%d\r\n"
             "User-Agent: lumbre-kindle4/0.1\r\n"
+            "%s"
             "Connection: close\r\n\r\n",
-            method, path, hub->host, hub->port
+            method, path, hub->host, hub->port, auth_hdr
         );
     }
     return (n > 0 && (size_t)n < cap) ? n : -1;
@@ -407,7 +428,8 @@ static int http_exchange(
     const char *method,
     const char *path,
     const char *body,
-    const char *out_path
+    const char *out_path,
+    const char *auth_token
 ) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", hub->port);
@@ -451,7 +473,7 @@ static int http_exchange(
     }
 
     char req[2048];
-    int req_len = build_http_request(req, sizeof(req), method, path, hub, body);
+    int req_len = build_http_request(req, sizeof(req), method, path, hub, body, auth_token);
     if (req_len < 0) {
         close(fd);
         return -1;
@@ -491,7 +513,11 @@ static int http_exchange(
     }
 
     if (status < 200 || status >= 300) {
-        fprintf(stderr, "HTTP error %d\n", status);
+        if (status == 401) {
+            fprintf(stderr, "HTTP error 401: autorización requerida (verificá LUMBRE_HUB_TOKEN)\n");
+        } else {
+            fprintf(stderr, "HTTP error %d\n", status);
+        }
         close(fd);
         return -1;
     }
@@ -686,10 +712,40 @@ static int run_selftest(void) {
     if (build_ack_body(ack_body, sizeof(ack_body), "abc123", "pending") >= 0) return 56;
     if (build_ack_body(tiny, sizeof(tiny), "abc123", "delivered") >= 0) return 57;
 
+    if (!is_valid_hub_token("tok_01-ABC.xyz~")) return 98;
+    if (!is_valid_hub_token("a")) return 99;
+    char tok256[258];
+    memset(tok256, 'x', 256);
+    tok256[256] = '\0';
+    if (!is_valid_hub_token(tok256)) return 100;
+    tok256[256] = 'y';
+    tok256[257] = '\0';
+    if (is_valid_hub_token(tok256)) return 101;
+    if (is_valid_hub_token(NULL) || is_valid_hub_token("") || is_valid_hub_token("bad tok") ||
+        is_valid_hub_token("bad\ttok") || is_valid_hub_token("bad\rtok") ||
+        is_valid_hub_token("bad\ntok") || is_valid_hub_token("bad\x01tok") ||
+        is_valid_hub_token("bad\x7ftok") || is_valid_hub_token("bad\x80tok")) {
+        return 102;
+    }
+
     char req[1024];
-    int n = build_http_request(req, sizeof(req), "POST", "/api/sync/state", &hub, "{\"book_id\":\"demo\",\"page\":5}");
+    int n = build_http_request(req, sizeof(req), "POST", "/api/sync/state", &hub, "{\"book_id\":\"demo\",\"page\":5}", NULL);
     if (n <= 0 || strstr(req, "POST /api/sync/state HTTP/1.1") == NULL) return 8;
     if (strstr(req, "Content-Length: 27") == NULL) return 9;
+    if (strstr(req, "Authorization:") != NULL) return 103;
+
+    n = build_http_request(req, sizeof(req), "GET", "/api/status", &hub, NULL, "");
+    if (n <= 0 || strstr(req, "GET /api/status HTTP/1.1") == NULL) return 104;
+    if (strstr(req, "Authorization:") != NULL) return 105;
+
+    n = build_http_request(req, sizeof(req), "GET", "/api/status", &hub, NULL, "secret-token-123");
+    if (n <= 0 || strstr(req, "Authorization: Bearer secret-token-123\r\n") == NULL) return 106;
+
+    n = build_http_request(req, sizeof(req), "POST", "/api/sync/state", &hub, "{\"book_id\":\"demo\",\"page\":5}", "secret-token-123");
+    if (n <= 0 || strstr(req, "Authorization: Bearer secret-token-123\r\n") == NULL) return 107;
+    if (strstr(req, "Content-Length: 27") == NULL) return 108;
+
+    if (build_http_request(req, sizeof(req), "GET", "/api/status", &hub, NULL, "bad\r\nX-Injected: 1") >= 0) return 109;
 
     /* HTTP header/body splitting tests (including binary body with NUL byte). */
     const char bin_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x89PNG";
@@ -820,11 +876,20 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    const char *auth_token = getenv("LUMBRE_HUB_TOKEN");
+    if (auth_token && auth_token[0] != '\0' && !is_valid_hub_token(auth_token)) {
+        fprintf(stderr, "LUMBRE_HUB_TOKEN inválido (ASCII imprimible sin espacios, máx. 256 bytes)\n");
+        return 2;
+    }
+    if (auth_token && auth_token[0] == '\0') {
+        auth_token = NULL;
+    }
+
     if (strcmp(argv[2], "status") == 0) {
-        return http_exchange(&hub, "GET", "/api/status", NULL, NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", "/api/status", NULL, NULL, auth_token) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "queue") == 0) {
-        return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL, NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL, NULL, auth_token) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "pull") == 0) {
         if (argc < 4) {
@@ -836,7 +901,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "book_id inválido: %s\n", argv[3]);
             return 2;
         }
-        return http_exchange(&hub, "GET", path, NULL, NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", path, NULL, NULL, auth_token) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "ack") == 0) {
         if (argc < 5) {
@@ -848,7 +913,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "item_id o status inválido: %s %s\n", argv[3], argv[4]);
             return 2;
         }
-        return http_exchange(&hub, "POST", "/api/devices/kindle/queue", body, NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "POST", "/api/devices/kindle/queue", body, NULL, auth_token) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "sync") == 0) {
         if (argc < 5) {
@@ -870,7 +935,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "book_id inválido o payload excede límite: %s\n", argv[3]);
             return 2;
         }
-        return http_exchange(&hub, "POST", "/api/sync/state", body, NULL) == 0 ? 0 : 1;
+        return http_exchange(&hub, "POST", "/api/sync/state", body, NULL, auth_token) == 0 ? 0 : 1;
     }
     if (strcmp(argv[2], "page") == 0) {
         if (argc < 5) {
@@ -893,7 +958,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "book_id o ruta inválida: %s\n", argv[3]);
             return 2;
         }
-        return http_exchange(&hub, "GET", path, NULL, out_file) == 0 ? 0 : 1;
+        return http_exchange(&hub, "GET", path, NULL, out_file, auth_token) == 0 ? 0 : 1;
     }
     fprintf(stderr, "Comando desconocido: %s\n", argv[2]);
     return 2;

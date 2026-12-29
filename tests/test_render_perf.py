@@ -121,6 +121,80 @@ class RenderAndCacheTests(unittest.TestCase):
         total_disk = sum(f.stat().st_size for f in cache_dir.rglob('*.png'))
         self.assertLessEqual(total_disk, 2500)
 
+    def test_page_cache_generation_drops_stale_inflight_render(self):
+        cache_dir = self.root / 'gen_cache'
+        cache = books.PageRenderCache(cache_dir=cache_dir)
+        started = threading.Event()
+        release = threading.Event()
+        stale_png = b'\x89PNG\r\n\x1a\nstale'
+
+        def slow_render(_source, _page, scale_to=1500, fmt='rgb', crop=False):
+            started.set()
+            release.wait(timeout=5)
+            return stale_png
+
+        result = {}
+        try:
+            with patch.object(books, 'render_pdf_page', side_effect=slow_render):
+                t = threading.Thread(
+                    target=lambda: result.setdefault(
+                        'png', cache.render_page('b1', self.pdf_path, 1)
+                    )
+                )
+                t.start()
+                self.assertTrue(started.wait(timeout=5))
+                cache.clear()
+                release.set()
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(result['png'], stale_png)
+            self.assertIsNone(cache.get_png('b1', 1))
+            self.assertEqual(cache.memory_bytes(), 0)
+            self.assertEqual(list(cache_dir.rglob('*.png')), [])
+        finally:
+            release.set()
+            cache.shutdown(wait=True)
+
+    def test_page_cache_render_page_deduplicates_concurrent_misses(self):
+        cache = books.PageRenderCache(cache_dir=self.root / 'dedupe_cache')
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+        fake_png = b'\x89PNG\r\n\x1a\ndedupe'
+
+        def counting_render(_source, _page, scale_to=1500, fmt='rgb', crop=False):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            started.set()
+            release.wait(timeout=5)
+            return fake_png
+
+        try:
+            with patch.object(books, 'render_pdf_page', side_effect=counting_render):
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = [
+                        pool.submit(cache.render_page, 'b1', self.pdf_path, 1)
+                        for _ in range(6)
+                    ]
+                    self.assertTrue(started.wait(timeout=5))
+                    time.sleep(0.05)
+                    release.set()
+                    results = [f.result(timeout=5) for f in futures]
+            self.assertEqual(calls, 1)
+            self.assertEqual(results, [fake_png] * 6)
+            self.assertEqual(cache._render_inflight, {})
+
+            # Exception cleans up _render_inflight so subsequent calls don't hang
+            with patch.object(books, 'render_pdf_page', side_effect=RuntimeError('boom')):
+                with self.assertRaises(RuntimeError):
+                    cache.render_page('b1', self.pdf_path, 2)
+            self.assertEqual(cache._render_inflight, {})
+        finally:
+            release.set()
+            cache.shutdown(wait=True)
+
 
 class HttpKeepAliveAndEinkTests(unittest.TestCase):
     def setUp(self):
@@ -506,6 +580,53 @@ class OpdsParityAndCacheTests(unittest.TestCase):
             clock[0] += opds_mod.CATALOG_CACHE_TTL + 0.1
             opds_mod.list_library_books(self.lib_dir)
             self.assertEqual(len(scan_calls), 3)
+
+    def test_opds_search_self_link_encodes_query(self):
+        (self.lib_dir / 'sci fi & co.epub').write_bytes(b'epub-data')
+        root_feed = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')
+        self.assertIn(b'<link rel="self" href="http://127.0.0.1:8788/opds"', root_feed)
+
+        search_feed = opds_mod.build_opds_feed(
+            self.lib_dir,
+            base_url='http://127.0.0.1:8788',
+            query='sci fi & co',
+        )
+        self.assertIn(
+            b'<link rel="self" href="http://127.0.0.1:8788/opds/search?q=sci%20fi%20%26%20co"',
+            search_feed,
+        )
+
+    def test_opds_negative_cover_cache_ttl_and_clear(self):
+        bad_pdf = self.lib_dir / 'corrupt.pdf'
+        bad_pdf.write_bytes(b'not-a-valid-pdf')
+        calls = 0
+
+        def failing_render(_path):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError('corrupt pdf')
+
+        clock = [100.0]
+        with patch.object(opds_mod.time, 'monotonic', side_effect=lambda: clock[0]):
+            # Calling without a PDF renderer must not poison the negative cache
+            self.assertIsNone(opds_mod.cached_cover(self.cache_dir, bad_pdf, render_pdf_page1=None))
+            self.assertIsNone(opds_mod.cached_cover(self.cache_dir, bad_pdf, render_pdf_page1=failing_render))
+            self.assertEqual(calls, 1)
+
+            # Repeat within TTL skips re-rendering
+            clock[0] += opds_mod.NEGATIVE_COVER_TTL - 1.0
+            self.assertIsNone(opds_mod.cached_cover(self.cache_dir, bad_pdf, render_pdf_page1=failing_render))
+            self.assertEqual(calls, 1)
+
+            # Advancing past TTL retries rendering
+            clock[0] += 2.0
+            self.assertIsNone(opds_mod.cached_cover(self.cache_dir, bad_pdf, render_pdf_page1=failing_render))
+            self.assertEqual(calls, 2)
+
+            # clear_caches() drops negative cache immediately
+            opds_mod.clear_caches()
+            self.assertIsNone(opds_mod.cached_cover(self.cache_dir, bad_pdf, render_pdf_page1=failing_render))
+            self.assertEqual(calls, 3)
 
 
 if __name__ == '__main__':

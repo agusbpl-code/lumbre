@@ -75,6 +75,7 @@ public final class ReaderActivity extends Activity {
     private static final int ACCENT = 0xffffd60a;
     private static final int PICK_PDF = 1;
     private static final String PREF_HUB_URL = "lumbre_hub_url";
+    private static final String PREF_HUB_TOKEN = "lumbre_hub_token";
     private static final String PREF_PENDING_STATS_EVENTS = "stats.pending_events";
     private static final String DEVICE_ID = "tablet";
     private static final int MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
@@ -650,30 +651,57 @@ public final class ReaderActivity extends Activity {
     }
 
     private void promptAndSyncHub() {
-        String saved = library.getString(PREF_HUB_URL, "");
-        EditText input = new EditText(this);
-        input.setHint("http://192.168.0.10:8788");
-        input.setText(saved);
+        String savedUrl = library.getString(PREF_HUB_URL, "");
+        String savedToken = library.getString(PREF_HUB_TOKEN, "");
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        EditText urlInput = new EditText(this);
+        urlInput.setHint("http://192.168.0.10:8788");
+        urlInput.setSingleLine(true);
+        urlInput.setText(savedUrl);
+        form.addView(urlInput);
+
+        EditText tokenInput = new EditText(this);
+        tokenInput.setHint("Token de hub (opcional)");
+        tokenInput.setSingleLine(true);
+        tokenInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+            | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setText(savedToken);
+        LinearLayout.LayoutParams tokenLp = new LinearLayout.LayoutParams(-1, -2);
+        tokenLp.topMargin = dp(10);
+        form.addView(tokenInput, tokenLp);
+
         new AlertDialog.Builder(this)
             .setTitle("Sincronizar con Hub Lumbre")
-            .setView(input)
+            .setView(form)
             .setPositiveButton("Sincronizar", (d, w) -> {
-                String url = input.getText().toString().trim();
+                String url = urlInput.getText().toString().trim();
                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
                     toast("Ingresá una URL http:// válida.");
                     return;
                 }
                 while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
-                library.edit().putString(PREF_HUB_URL, url).apply();
+                String token = tokenInput.getText().toString().trim();
+                if (!token.isEmpty() && !isValidHubToken(token)) {
+                    toast("Token de hub inválido: no se permiten espacios ni caracteres de control.");
+                    return;
+                }
+                SharedPreferences.Editor editor = library.edit().putString(PREF_HUB_URL, url);
+                if (token.isEmpty()) editor.remove(PREF_HUB_TOKEN);
+                else editor.putString(PREF_HUB_TOKEN, token);
+                editor.apply();
                 final String hub = url;
+                final String hubToken = token;
                 final String openBookId = current != null ? current.id() : null;
-                syncWithHub(hub, openBookId);
+                syncWithHub(hub, hubToken, openBookId);
             })
             .setNegativeButton("Cancelar", null)
             .show();
     }
 
-    private void syncWithHub(String hubUrl, String openBookId) {
+    private void syncWithHub(String hubUrl, String hubToken, String openBookId) {
         flushReadingSession();
         startReadingSession();
         List<String> dirtyIds = new ArrayList<>();
@@ -687,13 +715,19 @@ public final class ReaderActivity extends Activity {
             int synced = 0;
             int failed = 0;
             boolean offline = false;
+            boolean[] unauthorized = new boolean[1];
             for (String bookId : dirtyIds) {
                 int savedPageIndex = Math.max(0, library.getInt("page." + bookId, 0));
                 int savedPassage = Math.max(0, library.getInt("passage." + bookId, 0));
                 int totalPages = Math.max(0, library.getInt("totalPages." + bookId, 0));
                 long updatedAt = library.getLong("updated." + bookId, 0L);
                 try {
-                    boolean ok = pushStateToHub(hubUrl, bookId, savedPageIndex + 1, totalPages, savedPassage, updatedAt);
+                    boolean ok = pushStateToHub(hubUrl, hubToken, bookId, savedPageIndex + 1, totalPages,
+                        savedPassage, updatedAt, unauthorized);
+                    if (unauthorized[0]) {
+                        failed++;
+                        break;
+                    }
                     if (ok) synced++;
                     else failed++;
                 } catch (IOException ex) {
@@ -702,12 +736,20 @@ public final class ReaderActivity extends Activity {
                     break;
                 }
             }
+            if (unauthorized[0]) {
+                notifyUnauthorized();
+                return;
+            }
             if (!offline) {
                 try {
-                    if (!flushStatsToHub(hubUrl)) failed++;
+                    if (!flushStatsToHub(hubUrl, hubToken, unauthorized)) failed++;
                 } catch (IOException ex) {
                     offline = true;
                 }
+            }
+            if (unauthorized[0]) {
+                notifyUnauthorized();
+                return;
             }
             if (offline) {
                 int pendingCount = dirtyIds.size() - synced;
@@ -725,14 +767,21 @@ public final class ReaderActivity extends Activity {
                 runOnUiThread(() -> toast("Sincronizados " + okCount + ", fallaron " + failCount + "."));
             }
             if (openBookId != null) {
-                pullHubState(hubUrl, openBookId);
+                pullHubState(hubUrl, hubToken, openBookId, unauthorized);
+                if (unauthorized[0]) {
+                    notifyUnauthorized();
+                    return;
+                }
             }
-            pullHubQueue(hubUrl);
+            pullHubQueue(hubUrl, hubToken, unauthorized);
+            if (unauthorized[0]) {
+                notifyUnauthorized();
+            }
         });
     }
 
-    private boolean pushStateToHub(String hubUrl, String bookId, int pageNum, int totalPages,
-                                   int position, long updatedAtSec) throws IOException {
+    private boolean pushStateToHub(String hubUrl, String hubToken, String bookId, int pageNum, int totalPages,
+                                   int position, long updatedAtSec, boolean[] unauthorized) throws IOException {
         HttpURLConnection conn = null;
         try {
             double pct = totalPages > 0 ? Math.min(100.0, (pageNum * 100.0) / totalPages) : 0.0;
@@ -747,10 +796,7 @@ public final class ReaderActivity extends Activity {
                 json.append(",\"updated_at\":\"").append(iso).append("\"");
             }
             json.append("}");
-            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state").openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(new URL(hubUrl + "/api/sync/state"), "POST", hubUrl, hubToken);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
             byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
@@ -758,6 +804,10 @@ public final class ReaderActivity extends Activity {
                 os.write(body);
             }
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return false;
+            }
             if (code >= 200 && code < 300) {
                 try (InputStream is = conn.getInputStream()) {
                     readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
@@ -776,15 +826,16 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private void pullHubState(String hubUrl, String bookId) {
+    private void pullHubState(String hubUrl, String hubToken, String bookId, boolean[] unauthorized) {
         HttpURLConnection conn = null;
         try {
             String encoded = URLEncoder.encode(bookId, StandardCharsets.UTF_8);
-            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state?book_id=" + encoded).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(new URL(hubUrl + "/api/sync/state?book_id=" + encoded), "GET", hubUrl, hubToken);
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return;
+            }
             if (code < 200 || code >= 300) return;
             String text;
             try (InputStream is = conn.getInputStream()) {
@@ -846,14 +897,17 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private void pullHubQueue(String hubUrl) {
+    private void pullHubQueue(String hubUrl, String hubToken, boolean[] unauthorized) {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue?status=pending").openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(
+                new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue?status=pending"),
+                "GET", hubUrl, hubToken);
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return;
+            }
             if (code < 200 || code >= 300) return;
             String text;
             try (InputStream is = conn.getInputStream()) {
@@ -891,7 +945,7 @@ public final class ReaderActivity extends Activity {
                         .setItems(labels, (dialog, which) -> {
                             QueueItem selected = pendingItems.get(which);
                             toast("Descargando «" + selected.title() + "»…");
-                            worker.execute(() -> downloadQueueItem(hubUrl, selected));
+                            worker.execute(() -> downloadQueueItem(hubUrl, hubToken, selected));
                         })
                         .setPositiveButton("Cerrar", null)
                         .show();
@@ -904,7 +958,7 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private void downloadQueueItem(String hubUrl, QueueItem item) {
+    private void downloadQueueItem(String hubUrl, String hubToken, QueueItem item) {
         String safeBookId = sanitizeBookId(item.bookId());
         if (safeBookId.isEmpty()) safeBookId = sanitizeBookId(item.id());
         if (safeBookId.isEmpty()) safeBookId = UUID.randomUUID().toString();
@@ -912,10 +966,15 @@ public final class ReaderActivity extends Activity {
 
         File tempFile = null;
         HttpURLConnection conn = null;
+        boolean[] unauthorized = new boolean[1];
         try {
             String rawDownloadUrl = item.downloadUrl();
             if (rawDownloadUrl.isEmpty()) {
-                rawDownloadUrl = fetchOpdsDownloadUrl(hubUrl, item.title(), item.bookId());
+                rawDownloadUrl = fetchOpdsDownloadUrl(hubUrl, hubToken, item.title(), item.bookId(), unauthorized);
+                if (unauthorized[0]) {
+                    notifyUnauthorized();
+                    return;
+                }
                 if (rawDownloadUrl == null || rawDownloadUrl.isEmpty()) {
                     runOnUiThread(() -> toast("No se encontró «" + displayTitle + "» en el catálogo del hub."));
                     return;
@@ -929,15 +988,33 @@ public final class ReaderActivity extends Activity {
                 throw new IOException("Ruta de destino inválida.");
             }
 
-            conn = (HttpURLConnection) resolved.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
-            int code = conn.getResponseCode();
-            String finalProtocol = conn.getURL() != null && conn.getURL().getProtocol() != null
-                ? conn.getURL().getProtocol().toLowerCase(Locale.US) : "";
+            URL currentUrl = resolved;
+            int code = -1;
+            for (int hop = 0; hop <= 5; hop++) {
+                conn = openHubConnection(currentUrl, "GET", hubUrl, hubToken);
+                conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
+                code = conn.getResponseCode();
+                if (isRedirectStatus(code)) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (location == null || location.trim().isEmpty() || hop == 5) {
+                        throw new IOException("Redirección inválida.");
+                    }
+                    URL nextUrl = resolveAllowedHttpUrl(currentUrl.toString(), location);
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                break;
+            }
+            String finalProtocol = currentUrl.getProtocol() != null
+                ? currentUrl.getProtocol().toLowerCase(Locale.US) : "";
             if (!"http".equals(finalProtocol) && !"https".equals(finalProtocol)) {
                 throw new IOException("Esquema de redirección no permitido.");
+            }
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                notifyUnauthorized();
+                return;
             }
             if (code < 200 || code >= 300) {
                 throw new IOException("HTTP " + code);
@@ -983,11 +1060,12 @@ public final class ReaderActivity extends Activity {
             boolean confirmed = false;
             if (!item.id().isEmpty()) {
                 try {
-                    confirmed = postQueueItemStatus(hubUrl, item.id(), "downloaded");
+                    confirmed = postQueueItemStatus(hubUrl, hubToken, item.id(), "downloaded", unauthorized);
                 } catch (IOException ignored) {
                     confirmed = false;
                 }
             }
+            final boolean authFailed = unauthorized[0];
             final String msg = confirmed || item.id().isEmpty()
                 ? "Descargado «" + displayTitle + "»."
                 : "Descargado «" + displayTitle + "» (pendiente de confirmar en el hub).";
@@ -995,7 +1073,7 @@ public final class ReaderActivity extends Activity {
                 if (isDestroyed()) return;
                 refreshShelf();
                 open(downloadedBook);
-                toast(msg);
+                toast(authFailed ? "Token de hub requerido o inválido." : msg);
             });
         } catch (IOException | RuntimeException ex) {
             runOnUiThread(() -> toast("No se pudo descargar «" + displayTitle + "»."));
@@ -1005,16 +1083,17 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private String fetchOpdsDownloadUrl(String hubUrl, String targetTitle, String targetBookId)
-            throws IOException {
+    private String fetchOpdsDownloadUrl(String hubUrl, String hubToken, String targetTitle,
+                                        String targetBookId, boolean[] unauthorized) throws IOException {
         HttpURLConnection conn = null;
         try {
             URL opdsUrl = resolveAllowedHttpUrl(hubUrl, "/opds");
-            conn = (HttpURLConnection) opdsUrl.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(opdsUrl, "GET", hubUrl, hubToken);
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return null;
+            }
             if (code < 200 || code >= 300) return null;
             String xml;
             try (InputStream is = conn.getInputStream()) {
@@ -1109,15 +1188,15 @@ public final class ReaderActivity extends Activity {
         return partialHref;
     }
 
-    private boolean postQueueItemStatus(String hubUrl, String itemId, String status) throws IOException {
+    private boolean postQueueItemStatus(String hubUrl, String hubToken, String itemId, String status,
+                                        boolean[] unauthorized) throws IOException {
         HttpURLConnection conn = null;
         try {
             String json = "{\"item_id\":\"" + escapeJson(itemId)
                 + "\",\"status\":\"" + escapeJson(status) + "\"}";
-            conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue").openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(
+                new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue"),
+                "POST", hubUrl, hubToken);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
             byte[] body = json.getBytes(StandardCharsets.UTF_8);
@@ -1125,6 +1204,10 @@ public final class ReaderActivity extends Activity {
                 os.write(body);
             }
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return false;
+            }
             if (code >= 200 && code < 300) {
                 try (InputStream is = conn.getInputStream()) {
                     readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
@@ -1202,7 +1285,7 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private boolean flushStatsToHub(String hubUrl) throws IOException {
+    private boolean flushStatsToHub(String hubUrl, String hubToken, boolean[] unauthorized) throws IOException {
         JSONArray eventsSnapshot;
         Set<String> flushedEventKeys = new HashSet<>();
         JSONArray booksSnapshot = new JSONArray();
@@ -1264,10 +1347,7 @@ public final class ReaderActivity extends Activity {
 
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/stats").openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn = openHubConnection(new URL(hubUrl + "/api/sync/stats"), "POST", hubUrl, hubToken);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
             byte[] body = payload.getBytes(StandardCharsets.UTF_8);
@@ -1275,6 +1355,10 @@ public final class ReaderActivity extends Activity {
                 os.write(body);
             }
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                unauthorized[0] = true;
+                return false;
+            }
             if (code >= 200 && code < 300) {
                 try (InputStream is = conn.getInputStream()) {
                     readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
@@ -1325,6 +1409,64 @@ public final class ReaderActivity extends Activity {
             + ev.optInt("page", 0) + "|"
             + ev.optLong("start_time", 0L) + "|"
             + ev.optLong("duration", 0L);
+    }
+
+    private static boolean isValidHubToken(String token) {
+        if (token == null || token.isEmpty() || token.length() > 256) return false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c < 0x21 || c > 0x7e) return false;
+        }
+        return true;
+    }
+
+    private static int effectivePort(URL url) {
+        int port = url.getPort();
+        return port != -1 ? port : url.getDefaultPort();
+    }
+
+    private static boolean isSameOrigin(URL target, String hubUrl) {
+        if (target == null || hubUrl == null || hubUrl.isEmpty()) return false;
+        try {
+            URL hub = new URL(hubUrl);
+            String targetProto = target.getProtocol();
+            String hubProto = hub.getProtocol();
+            String targetHost = target.getHost();
+            String hubHost = hub.getHost();
+            if (targetProto == null || hubProto == null || targetHost == null || hubHost == null) {
+                return false;
+            }
+            return targetProto.equalsIgnoreCase(hubProto)
+                && targetHost.equalsIgnoreCase(hubHost)
+                && effectivePort(target) == effectivePort(hub);
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isRedirectStatus(int code) {
+        return code == HttpURLConnection.HTTP_MOVED_PERM
+            || code == HttpURLConnection.HTTP_MOVED_TEMP
+            || code == HttpURLConnection.HTTP_SEE_OTHER
+            || code == 307
+            || code == 308;
+    }
+
+    private HttpURLConnection openHubConnection(URL url, String method, String hubUrl, String token)
+            throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+        conn.setInstanceFollowRedirects(false);
+        if (token != null && !token.isEmpty() && isValidHubToken(token) && isSameOrigin(url, hubUrl)) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+        }
+        return conn;
+    }
+
+    private void notifyUnauthorized() {
+        runOnUiThread(() -> toast("Token de hub requerido o inválido."));
     }
 
     private static URL resolveAllowedHttpUrl(String hubUrl, String rawUrl) throws IOException {

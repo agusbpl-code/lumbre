@@ -5,6 +5,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import mimetypes
@@ -77,6 +78,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 _RESTORE_LOCK = threading.Lock()
+_HUB_SYNC_LOCK = threading.Lock()
 _DB_GATE_COND = threading.Condition(threading.Lock())
 _DB_GATE_LOCAL = threading.local()
 _DB_GATE_READERS = 0
@@ -178,7 +180,7 @@ def _index_missing_books(conn):
     return count
 
 
-def _store_toc_safe(conn, identifier, name, data):
+def _extract_toc_safe(name, data):
     extractor = getattr(books_mod, 'extract_toc', None)
     if extractor is None or not data:
         return None
@@ -186,10 +188,34 @@ def _store_toc_safe(conn, identifier, name, data):
         toc = extractor(name, data)
     except Exception:
         toc = []
-    if isinstance(toc, list):
-        db_mod.set_book_toc(conn, identifier, toc)
-        return toc
-    return []
+    return toc if isinstance(toc, list) else None
+
+
+def _store_toc_safe(conn, identifier, name, data):
+    extractor = getattr(books_mod, 'extract_toc', None)
+    if extractor is None or not data:
+        return None
+    toc = _extract_toc_safe(name, data)
+    if toc is None:
+        return []
+    db_mod.set_book_toc(conn, identifier, toc)
+    return toc
+
+
+def _compute_annotation_rect_json(pdf_source, page, quote, book_id):
+    if not pdf_source or not page or not isinstance(quote, str) or type(page) is not int or page < 1:
+        return None
+    clean_quote = quote.strip()[:4000]
+    if not clean_quote:
+        return None
+    locator = getattr(annotation_store, 'book_fragment_location', book_fragment_location)
+    try:
+        location = locator(pdf_source, page, clean_quote, book_id=book_id)
+        if location is not None:
+            return json.dumps(location, ensure_ascii=False)
+    except Exception:
+        return None
+    return None
 
 
 _FTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lumbre-fts')
@@ -439,12 +465,13 @@ def refresh_library():
         known = {row[0] for row in conn.execute('SELECT id FROM books')}
 
     def insert(book, source):
+        src_path = _book_disk_path(source)
+        toc = _extract_toc_safe(src_path.name, src_path) if src_path is not None else None
         with database() as conn:
             conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
                          (book['id'], json.dumps(book), source))
-            src_path = _book_disk_path(source)
-            if src_path is not None:
-                _store_toc_safe(conn, book['id'], src_path.name, src_path)
+            if toc is not None:
+                db_mod.set_book_toc(conn, book['id'], toc)
         _schedule_fts_index(book['id'], book.get('parts', []))
         _invalidate_catalog_cache()
         known.add(book['id'])
@@ -587,17 +614,24 @@ def _get_book_toc(identifier, book):
         if toc is not None:
             return toc
         row = conn.execute('SELECT pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
-        data = None
-        name = f"{book.get('title', identifier)}.{book.get('kind', 'pdf')}"
-        if row:
-            blob, source = row[0], row[1]
-            data = _book_disk_path(source) or blob
-            if source:
-                name = Path(source).name
-        if data and book.get('kind') in ('pdf', 'epub'):
-            extracted = _store_toc_safe(conn, identifier, name, data)
-            return extracted or []
+    data = None
+    name = f"{book.get('title', identifier)}.{book.get('kind', 'pdf')}"
+    if row:
+        blob, source = row[0], row[1]
+        data = _book_disk_path(source) or blob
+        if source:
+            name = Path(source).name
+    if data and book.get('kind') in ('pdf', 'epub'):
+        extractor = getattr(books_mod, 'extract_toc', None)
+        if extractor is None:
+            return []
+        extracted = _extract_toc_safe(name, data)
+        if extracted is not None:
+            with database() as conn:
+                db_mod.set_book_toc(conn, identifier, extracted)
+            return extracted
         return []
+    return []
 
 
 def _slugify(text):
@@ -679,11 +713,52 @@ def _set_sync_cursor(conn, base, kind, seq):
     )
 
 
+def _validate_hub_token(raw):
+    if raw is None or raw == '':
+        return ''
+    if not isinstance(raw, str):
+        raise ValueError('LUMBRE_HUB_TOKEN inválido.')
+    if len(raw) > 256 or any(not (0x21 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError(
+            'LUMBRE_HUB_TOKEN inválido: usá solo caracteres ASCII imprimibles sin espacios (máximo 256).'
+        )
+    return raw
+
+
+def _verify_bearer_token(auth_header, expected_token):
+    if not isinstance(auth_header, str) or not expected_token:
+        return False
+    parts = auth_header.split(' ')
+    if len(parts) != 2 or parts[0].lower() != 'bearer':
+        return False
+    candidate = parts[1]
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode('utf-8'), expected_token.encode('utf-8'))
+
+
+def _hub_request(url, data=None, headers=None, method=None):
+    hdrs = dict(headers or {})
+    token = _validate_hub_token(os.environ.get('LUMBRE_HUB_TOKEN', ''))
+    if token and not any(k.lower() == 'authorization' for k in hdrs):
+        hdrs['Authorization'] = f'Bearer {token}'
+    return Request(url, data=data, headers=hdrs, method=method)
+
+
 def _sync_with_hub(hub_url):
     """Push/pull memory deltas, reading state, notebooks, and reading stats with a remote Lumbre hub."""
     base = (hub_url or '').strip().rstrip('/')
     if not base:
         return {'ok': False, 'reason': 'no_hub_url'}
+    if not _HUB_SYNC_LOCK.acquire(blocking=False):
+        return {'ok': False, 'reason': 'sync_in_progress'}
+    try:
+        return _sync_with_hub_locked(base)
+    finally:
+        _HUB_SYNC_LOCK.release()
+
+
+def _sync_with_hub_locked(base):
     with database() as conn:
         push_seq = _get_sync_cursor(conn, base, 'push_seq')
         pull_seq = _get_sync_cursor(conn, base, 'pull_seq')
@@ -707,7 +782,7 @@ def _sync_with_hub(hub_url):
                 batch = memory_mod.list_deltas_since(conn, push_seq, limit=_SYNC_BATCH_SIZE)
             if not batch:
                 break
-            req = Request(
+            req = _hub_request(
                 base + '/api/sync/memory',
                 json.dumps({'deltas': batch, 'device_id': DEVICE_ID}, ensure_ascii=False).encode('utf-8'),
                 {'Content-Type': 'application/json'},
@@ -729,7 +804,8 @@ def _sync_with_hub(hub_url):
                 break
 
         while True:
-            with urlopen(f'{base}/api/sync/memory?since={pull_seq}', timeout=10) as resp:
+            req = _hub_request(f'{base}/api/sync/memory?since={pull_seq}')
+            with urlopen(req, timeout=10) as resp:
                 status = getattr(resp, 'status', 200)
                 if not (200 <= status < 300):
                     raise RuntimeError(f'HTTP {status}')
@@ -771,7 +847,7 @@ def _sync_with_hub(hub_url):
 
         for i in range(0, len(states), _SYNC_BATCH_SIZE):
             chunk = states[i:i + _SYNC_BATCH_SIZE]
-            req = Request(
+            req = _hub_request(
                 base + '/api/sync/state',
                 json.dumps({'states': chunk}, ensure_ascii=False).encode('utf-8'),
                 {'Content-Type': 'application/json'},
@@ -782,7 +858,8 @@ def _sync_with_hub(hub_url):
                     raise RuntimeError(f'HTTP {status}')
 
         # Pull remote reading states and merge with local (LWW UTC)
-        with urlopen(f'{base}/api/sync/state', timeout=10) as resp:
+        req = _hub_request(f'{base}/api/sync/state')
+        with urlopen(req, timeout=10) as resp:
             status = getattr(resp, 'status', 200)
             if not (200 <= status < 300):
                 raise RuntimeError(f'HTTP {status}')
@@ -825,7 +902,8 @@ def _sync_with_hub(hub_url):
         # Bidirectionally sync notebooks
         local_notebooks = notebooks_mod.list_notebooks(NOTEBOOKS_DIR)
         local_nb_names = {entry['name'] for entry in local_notebooks}
-        with urlopen(f'{base}/api/sync/notebooks', timeout=10) as resp:
+        req = _hub_request(f'{base}/api/sync/notebooks')
+        with urlopen(req, timeout=10) as resp:
             status = getattr(resp, 'status', 200)
             if not (200 <= status < 300):
                 raise RuntimeError(f'HTTP {status}')
@@ -842,7 +920,8 @@ def _sync_with_hub(hub_url):
                 except ValueError:
                     continue
                 try:
-                    with urlopen(f'{base}/api/sync/notebooks/{quote(safe_name, safe="")}', timeout=10) as resp:
+                    req = _hub_request(f'{base}/api/sync/notebooks/{quote(safe_name, safe="")}')
+                    with urlopen(req, timeout=10) as resp:
                         status = getattr(resp, 'status', 200)
                         if not (200 <= status < 300):
                             raise RuntimeError(f'HTTP {status}')
@@ -871,7 +950,7 @@ def _sync_with_hub(hub_url):
                 continue
             if safe_name in remote_contents and local_content == remote_contents[safe_name]:
                 continue
-            req = Request(
+            req = _hub_request(
                 base + '/api/sync/notebooks',
                 json.dumps({'name': safe_name, 'content': local_content}, ensure_ascii=False).encode('utf-8'),
                 {'Content-Type': 'application/json'},
@@ -923,7 +1002,7 @@ def _sync_with_hub(hub_url):
                 e_chunk = event_chunks[idx] if idx < len(event_chunks) else []
                 if not b_chunk and not e_chunk:
                     continue
-                req = Request(
+                req = _hub_request(
                     base + '/api/sync/stats',
                     json.dumps({'device': dev, 'books': b_chunk, 'page_events': e_chunk}, ensure_ascii=False).encode('utf-8'),
                     {'Content-Type': 'application/json'},
@@ -1143,6 +1222,7 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         path = urlsplit(self.path).path
         hub_mode = bool(getattr(self.server, 'hub_mode', False))
+        hub_token = getattr(self.server, 'hub_token', '') or ''
         is_sync_or_opds = (
             path.startswith('/api/sync/')
             or path == '/api/status'
@@ -1159,8 +1239,16 @@ class Handler(BaseHTTPRequestHandler):
             if hub_mode:
                 if not host:
                     return self.output({'error': 'Host inválido.'}, status=403)
-                if method in ('POST', 'PATCH', 'DELETE') and req_origin is not None and req_origin != f'http://{host}':
+                if method in ('POST', 'PATCH', 'DELETE') and req_origin is not None and req_origin not in (f'http://{host}', f'https://{host}'):
                     return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
+                if hub_token:
+                    auth_header = self.headers.get('Authorization') or ''
+                    if not _verify_bearer_token(auth_header, hub_token):
+                        return self.output(
+                            {'error': 'Token de hub requerido o inválido.'},
+                            status=401,
+                            headers={'WWW-Authenticate': 'Bearer realm="lumbre"'},
+                        )
             else:
                 if host != expected_origin.removeprefix('http://'):
                     return self.output({'error': 'Servidor local.'}, status=403)
@@ -1273,13 +1361,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/backup':
                 inc_raw = (query.get('include_books', ['0'])[0] or '0').strip().lower()
                 include_books = inc_raw in ('1', 'true', 'yes', 'si')
-                zip_path = backup_mod.create_backup_zip(
-                    DB_PATH,
-                    MEMORY_DIR,
-                    NOTEBOOKS_DIR,
-                    LIBRARY,
-                    include_books=include_books,
-                )
+                with _db_read_gate():
+                    zip_path = backup_mod.create_backup_zip(
+                        DB_PATH,
+                        MEMORY_DIR,
+                        NOTEBOOKS_DIR,
+                        LIBRARY,
+                        include_books=include_books,
+                    )
                 try:
                     return self.stream_file(
                         zip_path,
@@ -1557,6 +1646,9 @@ class Handler(BaseHTTPRequestHandler):
                 _clear_page_etag_cache()
                 opds_mod.clear_caches()
                 _clear_page_cache()
+                clear_fn = getattr(NARRATION, 'clear', None)
+                if callable(clear_fn):
+                    clear_fn()
             return self.output(result, status=200)
         if path == '/import':
             data = self.body(50 * 1024 * 1024)
@@ -1572,13 +1664,15 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError as exc:
                     print(f'No se pudo copiar a la biblioteca: {exc}', file=sys.stderr, flush=True)
             pdf_blob = data if (book['kind'] == 'pdf' and not source) else None
+            toc = _extract_toc_safe(name, data)
             with database() as conn:
                 conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, ?, ?)',
                              (book['id'], json.dumps(book), pdf_blob, source))
                 if source and existing_source is None:
                     conn.execute('UPDATE books SET source=? WHERE id=?', (source, book['id']))
                 db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
-                _store_toc_safe(conn, book['id'], name, data)
+                if toc is not None:
+                    db_mod.set_book_toc(conn, book['id'], toc)
             _invalidate_catalog_cache()
             _invalidate_status_disk_cache()
             return self.output(dict(id=book['id']))
@@ -1601,8 +1695,10 @@ class Handler(BaseHTTPRequestHandler):
                 items = data['states'][:_SYNC_BATCH_SIZE]
                 applied = []
                 default_dev = getattr(self.server, 'device_id', DEVICE_ID)
+                updated_progress = []
                 with database() as conn:
                     seen_devs = set()
+                    affected_books = set()
                     for item in items:
                         if not isinstance(item, dict):
                             raise ValueError('Estado de lectura inválido.')
@@ -1617,8 +1713,15 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         applied.append(res)
                         seen_devs.add(res['device_id'])
+                        affected_books.add(res['book_id'])
                     for dev_id in seen_devs:
                         stats_mod.register_device(conn, dev_id, name=dev_id)
+                    for bid in sorted(affected_books):
+                        latest = stats_mod._latest_book_state(conn, bid)
+                        if latest is not None:
+                            updated_progress.append((bid, latest['position']))
+                for bid, pos in updated_progress:
+                    _update_catalog_progress(bid, pos)
                 return self.output({'applied': len(applied), 'states': applied})
             book_id = data.get('book_id') or data.get('id')
             dev_id = data.get('device_id') or getattr(self.server, 'device_id', DEVICE_ID)
@@ -1626,9 +1729,13 @@ class Handler(BaseHTTPRequestHandler):
             page = data.get('page', 1)
             percent = data.get('percent', 0.0)
             updated_at = data.get('updated_at')
+            latest = None
             with database() as conn:
                 res = stats_mod.sync_reading_state(conn, book_id, dev_id, position, page=page, percent=percent, updated_at=updated_at)
                 stats_mod.register_device(conn, dev_id, name=dev_id)
+                latest = stats_mod._latest_book_state(conn, res['book_id'])
+            if latest is not None:
+                _update_catalog_progress(res['book_id'], latest['position'])
             return self.output(res)
 
         if path == '/api/sync/notebooks':
@@ -1715,7 +1822,9 @@ class Handler(BaseHTTPRequestHandler):
             color = data.get('color', 'yellow')
             source = data.get('source', 'user')
             rect_json = data.get('rect_json')
-            pdf_bytes = _book_pdf_source_or_none(identifier) if book.get('kind') == 'pdf' and rect_json is None else None
+            if rect_json is None and book.get('kind') == 'pdf':
+                pdf_source = _book_pdf_source_or_none(identifier)
+                rect_json = _compute_annotation_rect_json(pdf_source, page, quote, identifier)
             with database() as conn:
                 created = annotation_store.create_annotation(
                     conn,
@@ -1727,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
                     color=color,
                     source=source,
                     rect_json=rect_json,
-                    pdf_bytes=pdf_bytes,
+                    pdf_bytes=None,
                 )
                 _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
                 _sync_book_notebook_safe(conn, identifier, book.get('title', identifier))
@@ -1841,9 +1950,25 @@ class Handler(BaseHTTPRequestHandler):
             created_annotations = []
             sync_acts = []
             if act_list:
-                pdf_bytes = _book_pdf_source_or_none(identifier) if book.get('kind') == 'pdf' else None
+                needs_pdf_bbox = book.get('kind') == 'pdf' and any(
+                    act['type'] in ('highlight', 'bookmark') for act in act_list
+                )
+                pdf_source = _book_pdf_source_or_none(identifier) if needs_pdf_bbox else None
+                precomputed_rects = []
+                for act in act_list:
+                    if act['type'] == 'highlight':
+                        precomputed_rects.append(
+                            _compute_annotation_rect_json(pdf_source, act['page'], act['quote'], identifier)
+                        )
+                    elif act['type'] == 'bookmark':
+                        part = book['parts'][act['fragment_idx']]
+                        precomputed_rects.append(
+                            _compute_annotation_rect_json(pdf_source, act['page'], part.get('text', ''), identifier)
+                        )
+                    else:
+                        precomputed_rects.append(None)
                 with database() as conn:
-                    for act in act_list:
+                    for act, rect_json in zip(act_list, precomputed_rects):
                         kind = act['type']
                         if kind == 'highlight':
                             created = annotation_store.create_annotation(
@@ -1855,7 +1980,8 @@ class Handler(BaseHTTPRequestHandler):
                                 note=act.get('note', ''),
                                 color=act.get('color', 'yellow'),
                                 source='agent',
-                                pdf_bytes=pdf_bytes,
+                                rect_json=rect_json,
+                                pdf_bytes=None,
                             )
                             created_annotations.append(created)
                             _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
@@ -1871,7 +1997,8 @@ class Handler(BaseHTTPRequestHandler):
                                 note=act.get('label', f"Página {act['page']}"),
                                 color='cyan',
                                 source='bookmark',
-                                pdf_bytes=pdf_bytes,
+                                rect_json=rect_json,
+                                pdf_bytes=None,
                             )
                             created_annotations.append(created)
                             _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
@@ -1932,6 +2059,8 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     elif sync_res.get('reason') == 'no_hub_url':
                         answer = 'No hay hub remoto configurado para sincronizar.'
+                    elif sync_res.get('reason') == 'sync_in_progress':
+                        answer = 'Ya hay una sincronización en curso.'
                     else:
                         answer = f"No se pudo sincronizar con el hub: {sync_res.get('error', 'error desconocido')}."
 
@@ -1963,6 +2092,10 @@ def main():
 
     if not 0 <= port <= 65535:
         parser.exit(2, 'El puerto debe estar entre 0 y 65535.\n')
+    try:
+        hub_token = _validate_hub_token(os.environ.get('LUMBRE_HUB_TOKEN', ''))
+    except ValueError as exc:
+        parser.exit(2, f'{exc}\n')
     os.umask(0o077)
     DATA.mkdir(parents=True, exist_ok=True)
     try:
@@ -1992,6 +2125,7 @@ def main():
                 parser.exit(1, f'No se pudo abrir el servidor local (puerto {port}, error {exc.errno}).\n')
             server.auth = ChatGPTProvider(DATA)
             server.hub_mode = hub_mode
+            server.hub_token = hub_token
             server.run_mode = run_mode
             server.hub_url = (args.hub_url or '').strip()
             server.device_id = stats_mod.sanitize_device_name(args.device_id)

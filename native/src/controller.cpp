@@ -13,6 +13,7 @@
 #include <QSaveFile>
 #include <QFutureWatcher>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -79,6 +80,42 @@ int averageLevel(const QByteArray &pcm) {
 
 int durationMs(int bytes) {
     return bytes * 1000 / 32000;
+}
+
+QHash<const Controller *, QList<QPointer<QNetworkReply>>> &inflightPrefetchReplies() {
+    static QHash<const Controller *, QList<QPointer<QNetworkReply>>> map;
+    return map;
+}
+
+void trackPrefetchReply(const Controller *owner, QNetworkReply *reply) {
+    inflightPrefetchReplies()[owner].append(reply);
+}
+
+void untrackPrefetchReply(const Controller *owner, QNetworkReply *reply) {
+    auto it = inflightPrefetchReplies().find(owner);
+    if (it == inflightPrefetchReplies().end())
+        return;
+    auto &list = it.value();
+    for (auto lit = list.begin(); lit != list.end(); ) {
+        if (!(*lit) || lit->data() == reply)
+            lit = list.erase(lit);
+        else
+            ++lit;
+    }
+    if (list.isEmpty())
+        inflightPrefetchReplies().erase(it);
+}
+
+void abortPrefetchReplies(const Controller *owner) {
+    auto it = inflightPrefetchReplies().find(owner);
+    if (it == inflightPrefetchReplies().end())
+        return;
+    const QList<QPointer<QNetworkReply>> replies = std::move(it.value());
+    inflightPrefetchReplies().erase(it);
+    for (const QPointer<QNetworkReply> &reply : replies) {
+        if (reply)
+            reply->abort();
+    }
 }
 
 } // namespace
@@ -176,6 +213,7 @@ Controller::Controller(QObject *parent)
 Controller::~Controller() {
     cancelConversation(false);
     stopRecording();
+    abortPrefetchReplies(this);
     stopServer();
 }
 
@@ -435,13 +473,15 @@ void Controller::stopServer() {
         m_libraryReply = nullptr;
     }
     if (m_highlightReply) {
-        m_highlightReply->abort();
+        QNetworkReply *stale = m_highlightReply;
         m_highlightReply = nullptr;
+        stale->abort();
     }
     if (m_searchReply) {
         m_searchReply->abort();
         m_searchReply = nullptr;
     }
+    abortPrefetchReplies(this);
     if (m_progressDirty && m_ready)
         saveProgress();
     m_progressTimer.stop();
@@ -595,6 +635,12 @@ void Controller::openBook(const QString &id) {
     }
     clearAudio();
     resetNarration();
+    if (m_highlightReply) {
+        QNetworkReply *stale = m_highlightReply;
+        m_highlightReply = nullptr;
+        stale->abort();
+    }
+    abortPrefetchReplies(this);
     m_prefetchedPages.clear();
     m_inflightPages.clear();
     if (m_pageImageCache)
@@ -704,8 +750,8 @@ void Controller::loadBook(const QString &id) {
                 initialPos = best >= 0 ? best : loaded.size() - 1;
             }
         }
-        setPosition(initialPos);
         setFormat(book.value(QStringLiteral("kind")).toString());
+        setPosition(initialPos);
         setPageImageUrl(pageUrlFor(page()));
         m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
         m_lastStatsPage = page();
@@ -2008,6 +2054,7 @@ QUrl Controller::pageUrlFor(int pageNum) const {
 void Controller::refreshCurrentPageUrl() {
     if (m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
         return;
+    abortPrefetchReplies(this);
     m_prefetchedPages.clear();
     m_inflightPages.clear();
     if (m_pageImageCache)
@@ -2397,6 +2444,7 @@ void Controller::restoreBackup(const QString &srcPath) {
             setBackupState(false, true, detail.isEmpty() ? tr("No se pudo restaurar el respaldo.") : detail);
             return;
         }
+        abortPrefetchReplies(this);
         m_prefetchedPages.clear();
         m_inflightPages.clear();
         if (m_pageImageCache)
@@ -2426,6 +2474,7 @@ void Controller::restoreBackup(const QString &srcPath) {
                 }
                 clearAudio();
                 resetNarration();
+                abortPrefetchReplies(this);
                 m_prefetchedPages.clear();
                 m_inflightPages.clear();
                 if (m_pageImageCache)
@@ -2638,7 +2687,9 @@ void Controller::prefetchAdjacentPages(int currentPage) {
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
         request.setTransferTimeout(15000);
         QNetworkReply *reply = m_network->get(request);
+        trackPrefetchReply(this, reply);
         connect(reply, &QNetworkReply::finished, this, [this, reply, cacheKey, cache = m_pageImageCache, gen, target] {
+            untrackPrefetchReply(this, reply);
             reply->deleteLater();
             if (!cache || gen != cache->currentGeneration())
                 return;
@@ -3174,8 +3225,9 @@ void Controller::requestHighlight(int page, int position) {
         return;
     }
     if (m_highlightReply) {
-        m_highlightReply->abort();
+        QNetworkReply *stale = m_highlightReply;
         m_highlightReply = nullptr;
+        stale->abort();
     }
     QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2/locate?position=%3")
         .arg(QString::fromUtf8(QUrl::toPercentEncoding(m_bookId))).arg(page).arg(position)));
@@ -3185,9 +3237,10 @@ void Controller::requestHighlight(int page, int position) {
     QNetworkReply *reply = m_network->get(request);
     m_highlightReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        if (m_highlightReply == reply)
-            m_highlightReply = nullptr;
         reply->deleteLater();
+        if (m_highlightReply != reply)
+            return;
+        m_highlightReply = nullptr;
         if (!m_ready || reply->error() != QNetworkReply::NoError || !reply->isOpen())
             return;
         setHighlight(QString::fromUtf8(reply->readAll()));

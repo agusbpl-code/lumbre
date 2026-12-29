@@ -145,14 +145,20 @@ class MultiDeviceE2ETests(unittest.TestCase):
         with urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode('utf-8'))
 
-    def _run_kindle(self, *args):
+    def _run_kindle(self, *args, token=None):
         self.assertIsNotNone(self.kindle_bin, 'Compilador C requerido para pruebas de cliente Kindle')
+        env = os.environ.copy()
+        if token is None:
+            env.pop('LUMBRE_HUB_TOKEN', None)
+        else:
+            env['LUMBRE_HUB_TOKEN'] = token
         return subprocess.run(
             [self.kindle_bin, self.base, *args],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
+            env=env,
         )
 
     def _mcp(self, method, params=None, msg_id=1):
@@ -231,6 +237,55 @@ class MultiDeviceE2ETests(unittest.TestCase):
         if shutil.which('pdftoppm'):
             out_png = self.root / 'page1.png'
             pg = self._run_kindle('page', self.book_id, '1', '600', str(out_png))
+            self.assertEqual(pg.returncode, 0, msg=pg.stderr)
+            png_bytes = out_png.read_bytes()
+            self.assertTrue(png_bytes.startswith(PNG_MAGIC))
+            self.assertGreater(len(png_bytes), 500)
+
+    @unittest.skipUnless(shutil.which('cc') or shutil.which('gcc'), 'Compilador C requerido')
+    def test_kindle_cli_hub_bearer_auth(self):
+        token = 'lumbre-test-secret-0123456789'
+        self.server.hub_mode = True
+        self.server.hub_token = token
+
+        # Without token -> HTTP 401 and non-zero exit mentioning LUMBRE_HUB_TOKEN.
+        no_auth = self._run_kindle('status')
+        self.assertNotEqual(no_auth.returncode, 0)
+        self.assertIn('401', no_auth.stderr)
+        self.assertIn('LUMBRE_HUB_TOKEN', no_auth.stderr)
+
+        # Wrong token -> HTTP 401.
+        bad_auth = self._run_kindle('status', token='wrong-token')
+        self.assertNotEqual(bad_auth.returncode, 0)
+        self.assertIn('401', bad_auth.stderr)
+
+        # CRLF token -> rejected locally with exit code 2 before connecting.
+        crlf_auth = self._run_kindle('status', token='abc\r\nX-Injected: 1')
+        self.assertEqual(crlf_auth.returncode, 2)
+        self.assertIn('LUMBRE_HUB_TOKEN', crlf_auth.stderr)
+
+        # Valid token -> status, sync, pull, and page succeed.
+        st = self._run_kindle('status', token=token)
+        self.assertEqual(st.returncode, 0, msg=st.stderr)
+        self.assertEqual(json.loads(st.stdout)['service'], 'lumbre')
+
+        sy = self._run_kindle('sync', self.book_id, '2', '3', token=token)
+        self.assertEqual(sy.returncode, 0, msg=sy.stderr)
+        synced = json.loads(sy.stdout)
+        self.assertTrue(synced.get('updated_at'))
+
+        pl = self._run_kindle('pull', self.book_id, token=token)
+        self.assertEqual(pl.returncode, 0, msg=pl.stderr)
+        states = json.loads(pl.stdout)['states']
+        kindle_states = [s for s in states if s['device_id'] == 'kindle' and s['book_id'] == self.book_id]
+        self.assertEqual(len(kindle_states), 1)
+        self.assertEqual(kindle_states[0]['page'], 2)
+        self.assertEqual(kindle_states[0]['position'], 3)
+        self.assertEqual(kindle_states[0]['updated_at'], synced['updated_at'])
+
+        if shutil.which('pdftoppm'):
+            out_png = self.root / 'page1_auth.png'
+            pg = self._run_kindle('page', self.book_id, '1', '600', str(out_png), token=token)
             self.assertEqual(pg.returncode, 0, msg=pg.stderr)
             png_bytes = out_png.read_bytes()
             self.assertTrue(png_bytes.startswith(PNG_MAGIC))

@@ -6,6 +6,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event, Lock
 
@@ -130,19 +131,21 @@ class NarrationCache:
 
             def _job(target_path=path, frag_idx=idx, frag_text=text, mode=voice_key, fn=synth_fn, event=done_event):
                 try:
-                    if target_path.is_file():
-                        return
-                    with self.lock:
-                        if target_path in self.recent:
+                    lock_ctx = self.cloud_lock if mode == 'cloud' else nullcontext()
+                    with lock_ctx:
+                        if target_path.is_file():
                             return
-                    if frag_text is None:
-                        audio = fn(frag_idx)
-                    else:
-                        audio = fn(frag_text)
-                    if audio is not None:
-                        self._store_recent(target_path, audio)
-                        if mode == 'cloud':
-                            self.write(target_path, audio)
+                        with self.lock:
+                            if target_path in self.recent:
+                                return
+                        if frag_text is None:
+                            audio = fn(frag_idx)
+                        else:
+                            audio = fn(frag_text)
+                        if audio is not None:
+                            self._store_recent(target_path, audio)
+                            if mode == 'cloud':
+                                self.write(target_path, audio)
                 except Exception:
                     pass
                 finally:
@@ -151,15 +154,38 @@ class NarrationCache:
                             self._inflight.pop(target_path, None)
                     event.set()
 
-            self._executor.submit(_job)
+            try:
+                self._executor.submit(_job)
+            except Exception:
+                with self.lock:
+                    if self._inflight.get(path) is done_event:
+                        self._inflight.pop(path, None)
+                done_event.set()
+                continue
             scheduled.append(idx)
         return scheduled
+
+    def clear(self):
+        """Clear in-memory audio LRU and wake any pending in-flight waiters."""
+        with self.lock:
+            self.recent.clear()
+            self._recent_bytes = 0
+            events = list(self._inflight.values())
+            self._inflight.clear()
+        for event in events:
+            event.set()
 
     def shutdown(self, wait=False):
         self._executor.shutdown(wait=wait)
 
     def clip(self, identifier, index, text, mode, total, voice_mode='local'):
         if voice_mode == 'cloud':
+            folder = self.folder(identifier, voice_mode)
+            path = folder / f'{index}.wav'
+            with self.lock:
+                inflight = self._inflight.get(path) if path not in self.recent else None
+            if inflight is not None:
+                inflight.wait(timeout=30.0)
             with self.cloud_lock:
                 return self._clip(identifier, index, text, mode, total, voice_mode)
         return self._clip(identifier, index, text, mode, total, voice_mode)
@@ -182,7 +208,7 @@ class NarrationCache:
                     else:
                         inflight = self._inflight.get(path)
                 if inflight is not None:
-                    inflight.wait()
+                    inflight.wait(timeout=30.0)
                     audio = self._get_recent(path)
                     if audio is None:
                         try:
@@ -200,7 +226,7 @@ class NarrationCache:
                     audio = cloud_speech(text) if voice_mode == 'cloud' else speak(text, background=mode != 'play')
 
         if not from_disk:
-            if mode == 'prefetch':
+            if mode == 'prefetch' or (mode == 'play' and voice_mode != 'cloud'):
                 self._store_recent(path, audio)
             elif mode in ('save', 'prepare') or voice_mode == 'cloud':
                 self.write(path, audio)

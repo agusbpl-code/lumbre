@@ -888,7 +888,10 @@ class PageRenderCache:
         self._layouts = OrderedDict()
         self._lock = threading.Lock()
         self._disk_writes = 0
+        self._evicting = False
+        self._generation = 0
         self._inflight = set()
+        self._render_inflight = {}
         self._closed = False
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='lumbre-page')
 
@@ -939,6 +942,7 @@ class PageRenderCache:
             if cached is not None:
                 self._pages[key] = cached
                 return cached
+            gen = self._generation
         disk = self._png_path(*key)
         if disk is not None and disk.is_file():
             try:
@@ -946,16 +950,19 @@ class PageRenderCache:
                 os.utime(disk, None)
             except OSError:
                 return None
-            self._store_png_mem(key, data)
+            self._store_png_mem(key, data, expected_gen=gen)
             return data
         return None
 
-    def _store_png_mem(self, key, data):
+    def _store_png_mem(self, key, data, expected_gen=None):
         size = len(data)
         # Refuse single items larger than half the RAM budget (KOReader willAccept lesson)
-        if self.max_memory_bytes > 0 and size > max(1, self.max_memory_bytes // 2):
-            return
+        oversized = self.max_memory_bytes > 0 and size > max(1, self.max_memory_bytes // 2)
         with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                return False
+            if oversized:
+                return True
             old = self._pages.pop(key, None)
             if old is not None:
                 self._mem_bytes = max(0, self._mem_bytes - len(old))
@@ -964,44 +971,56 @@ class PageRenderCache:
             while (len(self._pages) > self.max_memory_pages) or (self._mem_bytes > self.max_memory_bytes):
                 _, evicted = self._pages.popitem(last=False)
                 self._mem_bytes = max(0, self._mem_bytes - len(evicted))
+        return True
 
     def _evict_disk_if_needed(self, force=False):
         if self.cache_dir is None or not self.cache_dir.is_dir():
             return
-        self._disk_writes += 1
-        if not force and (self._disk_writes % 8 != 0):
-            return
-        entries = []
-        total = 0
-        for root, _, files in os.walk(self.cache_dir):
-            for name in files:
-                if not name.endswith('.png'):
-                    continue
-                fp = Path(root) / name
+        with self._lock:
+            self._disk_writes += 1
+            should_run = force or (self._disk_writes % 8 == 0)
+            if not should_run or self._evicting:
+                return
+            self._evicting = True
+        try:
+            entries = []
+            total = 0
+            for root, _, files in os.walk(self.cache_dir):
+                for name in files:
+                    if not name.endswith('.png'):
+                        continue
+                    fp = Path(root) / name
+                    try:
+                        st = fp.stat()
+                        entries.append((st.st_mtime_ns, st.st_size, fp))
+                        total += st.st_size
+                    except OSError:
+                        continue
+            if total <= self.max_disk_bytes:
+                return
+            entries.sort(key=lambda item: item[0])
+            for _, sz, fp in entries:
+                if total <= self.max_disk_bytes:
+                    break
                 try:
-                    st = fp.stat()
-                    entries.append((st.st_mtime_ns, st.st_size, fp))
-                    total += st.st_size
+                    fp.unlink()
+                    total -= sz
                 except OSError:
                     continue
-        if total <= self.max_disk_bytes:
-            return
-        entries.sort(key=lambda item: item[0])
-        for _, sz, fp in entries:
-            if total <= self.max_disk_bytes:
-                break
-            try:
-                fp.unlink()
-                total -= sz
-            except OSError:
-                continue
+        finally:
+            with self._lock:
+                self._evicting = False
 
-    def put_png(self, book_id, page, data, dpi=1500, fmt='rgb', crop=False):
+    def put_png(self, book_id, page, data, dpi=1500, fmt='rgb', crop=False, expected_gen=None):
         key = self._norm_key(book_id, page, dpi, fmt, crop)
-        self._store_png_mem(key, data)
+        if not self._store_png_mem(key, data, expected_gen=expected_gen):
+            return data
         disk = self._png_path(*key)
         if disk is not None:
             try:
+                with self._lock:
+                    if expected_gen is not None and self._generation != expected_gen:
+                        return data
                 _atomic_write(disk, data)
                 self._evict_disk_if_needed(force=(len(data) >= self.max_disk_bytes // 4))
             except OSError:
@@ -1015,29 +1034,37 @@ class PageRenderCache:
             if cached is not None:
                 self._layouts[key] = cached
                 return cached
+            gen = self._generation
         disk = self._json_path(book_id, page, dpi, kind)
         if disk is not None and disk.is_file():
             try:
                 data = json.loads(disk.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 return None
-            self._store_json_mem(key, data)
+            self._store_json_mem(key, data, expected_gen=gen)
             return data
         return None
 
-    def _store_json_mem(self, key, data):
+    def _store_json_mem(self, key, data, expected_gen=None):
         with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                return False
             self._layouts.pop(key, None)
             self._layouts[key] = data
             while len(self._layouts) > self.max_memory_layouts:
                 self._layouts.popitem(last=False)
+        return True
 
-    def _put_json(self, book_id, page, dpi, kind, data):
+    def _put_json(self, book_id, page, dpi, kind, data, expected_gen=None):
         key = (str(book_id), int(page), int(dpi), kind)
-        self._store_json_mem(key, data)
+        if not self._store_json_mem(key, data, expected_gen=expected_gen):
+            return data
         disk = self._json_path(book_id, page, dpi, kind)
         if disk is not None:
             try:
+                with self._lock:
+                    if expected_gen is not None and self._generation != expected_gen:
+                        return data
                 _atomic_write(disk, json.dumps(data, ensure_ascii=False).encode('utf-8'))
             except OSError:
                 pass
@@ -1046,14 +1073,14 @@ class PageRenderCache:
     def get_words(self, book_id, page, dpi=1500):
         return self._get_json(book_id, page, dpi, 'words')
 
-    def put_words(self, book_id, page, words_data, dpi=1500):
-        return self._put_json(book_id, page, dpi, 'words', words_data)
+    def put_words(self, book_id, page, words_data, dpi=1500, expected_gen=None):
+        return self._put_json(book_id, page, dpi, 'words', words_data, expected_gen=expected_gen)
 
     def get_layout(self, book_id, page, dpi=1500):
         return self._get_json(book_id, page, dpi, 'layout')
 
-    def put_layout(self, book_id, page, layout_data, dpi=1500):
-        return self._put_json(book_id, page, dpi, 'layout', layout_data)
+    def put_layout(self, book_id, page, layout_data, dpi=1500, expected_gen=None):
+        return self._put_json(book_id, page, dpi, 'layout', layout_data, expected_gen=expected_gen)
 
     def render_page(self, book_id, pdf_source_fn, page, dpi=1500, fmt='rgb', crop=False):
         """Return cached PNG bytes for `(book_id, page, dpi, fmt, crop)`, rendering on miss."""
@@ -1061,9 +1088,38 @@ class PageRenderCache:
         hit = self.get_png(*key)
         if hit is not None:
             return hit
-        source = pdf_source_fn() if callable(pdf_source_fn) else pdf_source_fn
-        png = render_pdf_page(source, key[1], scale_to=key[2], fmt=key[3], crop=key[4])
-        return self.put_png(key[0], key[1], png, dpi=key[2], fmt=key[3], crop=key[4])
+        with self._lock:
+            cached = self._pages.pop(key, None)
+            if cached is not None:
+                self._pages[key] = cached
+                return cached
+            wait_event = self._render_inflight.get(key)
+            if wait_event is None:
+                my_event = threading.Event()
+                self._render_inflight[key] = my_event
+                gen = self._generation
+                is_owner = True
+            else:
+                is_owner = False
+        if not is_owner:
+            wait_event.wait(timeout=30.0)
+            hit = self.get_png(*key)
+            if hit is not None:
+                return hit
+            with self._lock:
+                gen = self._generation
+            source = pdf_source_fn() if callable(pdf_source_fn) else pdf_source_fn
+            png = render_pdf_page(source, key[1], scale_to=key[2], fmt=key[3], crop=key[4])
+            return self.put_png(key[0], key[1], png, dpi=key[2], fmt=key[3], crop=key[4], expected_gen=gen)
+        try:
+            source = pdf_source_fn() if callable(pdf_source_fn) else pdf_source_fn
+            png = render_pdf_page(source, key[1], scale_to=key[2], fmt=key[3], crop=key[4])
+            return self.put_png(key[0], key[1], png, dpi=key[2], fmt=key[3], crop=key[4], expected_gen=gen)
+        finally:
+            with self._lock:
+                if self._render_inflight.get(key) is my_event:
+                    self._render_inflight.pop(key, None)
+            my_event.set()
 
     def prefetch_pages(self, book_id, pdf_source_fn, pages, dpi=1500, fmt='rgb', crop=False):
         """Schedule deduplicated background renders for `pages` using max_workers=2."""
@@ -1102,6 +1158,7 @@ class PageRenderCache:
 
     def clear(self):
         with self._lock:
+            self._generation += 1
             self._pages.clear()
             self._layouts.clear()
             self._mem_bytes = 0

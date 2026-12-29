@@ -43,6 +43,8 @@ CATALOG_CACHE_TTL = 2.0
 MAX_FEED_CACHE_ENTRIES = 128
 MAX_COVER_CACHE_ENTRIES = 64
 MAX_COVER_CACHE_BYTES = 16 * 1024 * 1024
+NEGATIVE_COVER_TTL = 30.0
+MAX_NEGATIVE_COVER_ENTRIES = 256
 
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[str, tuple[float, int, list[tuple[dict[str, Any], tuple[str, int, int]]]]] = {}
@@ -51,6 +53,7 @@ _FEED_CACHE: OrderedDict[tuple[str, str, str, str], tuple[float, int, bytes]] = 
 _COVER_CACHE_LOCK = threading.Lock()
 _COVER_CACHE: OrderedDict[tuple[str, int, int], tuple[bytes, str]] = OrderedDict()
 _COVER_CACHE_BYTES = 0
+_NEGATIVE_COVER_CACHE: OrderedDict[tuple[str, int, int], float] = OrderedDict()
 
 
 def clear_caches() -> None:
@@ -59,6 +62,7 @@ def clear_caches() -> None:
     with _COVER_CACHE_LOCK:
         _COVER_CACHE.clear()
         _COVER_CACHE_BYTES = 0
+        _NEGATIVE_COVER_CACHE.clear()
     with _CATALOG_LOCK:
         _CATALOG_CACHE.clear()
         _FEED_CACHE.clear()
@@ -78,6 +82,7 @@ def _cover_ram_put(key: tuple[str, int, int], data: bytes, mime: str) -> None:
     if size > MAX_COVER_CACHE_BYTES or MAX_COVER_CACHE_ENTRIES <= 0:
         return
     with _COVER_CACHE_LOCK:
+        _NEGATIVE_COVER_CACHE.pop(key, None)
         old = _COVER_CACHE.pop(key, None)
         if old is not None:
             _COVER_CACHE_BYTES -= len(old[0])
@@ -86,6 +91,30 @@ def _cover_ram_put(key: tuple[str, int, int], data: bytes, mime: str) -> None:
         while len(_COVER_CACHE) > MAX_COVER_CACHE_ENTRIES or _COVER_CACHE_BYTES > MAX_COVER_CACHE_BYTES:
             _, (evicted_data, _) = _COVER_CACHE.popitem(last=False)
             _COVER_CACHE_BYTES -= len(evicted_data)
+
+
+def _cover_neg_hit(key: tuple[str, int, int]) -> bool:
+    now = time.monotonic()
+    with _COVER_CACHE_LOCK:
+        exp = _NEGATIVE_COVER_CACHE.get(key)
+        if exp is None:
+            return False
+        if now < exp:
+            _NEGATIVE_COVER_CACHE.move_to_end(key)
+            return True
+        _NEGATIVE_COVER_CACHE.pop(key, None)
+        return False
+
+
+def _cover_neg_put(key: tuple[str, int, int]) -> None:
+    if NEGATIVE_COVER_TTL <= 0 or MAX_NEGATIVE_COVER_ENTRIES <= 0:
+        return
+    exp = time.monotonic() + NEGATIVE_COVER_TTL
+    with _COVER_CACHE_LOCK:
+        _NEGATIVE_COVER_CACHE[key] = exp
+        _NEGATIVE_COVER_CACHE.move_to_end(key)
+        while len(_NEGATIVE_COVER_CACHE) > MAX_NEGATIVE_COVER_ENTRIES:
+            _NEGATIVE_COVER_CACHE.popitem(last=False)
 
 
 def resolve_library_file(library_dir: Path | str, raw_rel: str) -> Path:
@@ -232,6 +261,7 @@ def build_opds_feed(
 
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     feed_id = f'urn:lumbre:opds:{escape(query_val or "root")}'
+    self_href = f'{prefix}/opds/search?q={quote(query_val, safe="")}' if query_val else f'{prefix}/opds'
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<feed xmlns="http://www.w3.org/2005/Atom" '
@@ -240,7 +270,7 @@ def build_opds_feed(
         f'  <title>{escape(title)}</title>',
         f'  <updated>{now}</updated>',
         '  <author><name>Lumbre</name></author>',
-        f'  <link rel="self" href="{escape(prefix)}/opds" '
+        f'  <link rel="self" href="{escape(self_href)}" '
         'type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>',
         f'  <link rel="start" href="{escape(prefix)}/opds" '
         'type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>',
@@ -359,6 +389,8 @@ def cached_cover(
     ram_hit = _cover_ram_get(ram_key)
     if ram_hit is not None:
         return ram_hit
+    if _cover_neg_hit(ram_key):
+        return None
 
     cache_key = f'{ram_key[0]}:{ram_key[1]}:{ram_key[2]}'.encode('utf-8')
     cache_path = Path(cache_dir) / f'{hashlib.sha256(cache_key).hexdigest()}.cover'
@@ -377,6 +409,8 @@ def cached_cover(
 
     result = extract_cover(file_path, render_pdf_page1=render_pdf_page1)
     if not result:
+        if render_pdf_page1 is not None or file_path.suffix.lower() != '.pdf':
+            _cover_neg_put(ram_key)
         return None
     data, mime = result
     try:

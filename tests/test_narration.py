@@ -211,3 +211,105 @@ class NarrationCacheTests(TestCase):
                     self.assertEqual(stat_spy.call_count, 8)
             finally:
                 cache.shutdown(wait=True)
+
+    def test_prefetch_submit_failure_cleans_inflight_and_unblocks_clip(self):
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', return_value=b'RIFFrecovered') as speak_mock:
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root)
+            try:
+                with patch.object(cache._executor, 'submit', side_effect=RuntimeError('pool down')):
+                    scheduled = cache.prefetch('book', 'local', [(0, 'Hola.')], lambda t: b'RIFF' + t.encode())
+                self.assertEqual(scheduled, [])
+                self.assertEqual(cache._inflight, {})
+                audio = cache.clip('book', 0, 'Hola.', 'play', 1)
+                self.assertEqual(audio, b'RIFFrecovered')
+                speak_mock.assert_called_once()
+            finally:
+                cache.shutdown(wait=True)
+
+    def test_play_mode_local_audio_is_cached_in_ram_lru(self):
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', side_effect=lambda text, **_: b'RIFF' + text.encode()) as speak_mock:
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root)
+            try:
+                first = cache.clip('book', 0, 'Replay.', 'play', 1)
+                second = cache.clip('book', 0, 'Replay.', 'play', 1)
+                self.assertEqual(first, b'RIFFReplay.')
+                self.assertEqual(second, b'RIFFReplay.')
+                self.assertEqual(speak_mock.call_count, 1)
+                self.assertFalse(root.exists())
+                with patch.object(Path, 'read_bytes', side_effect=AssertionError('should hit RAM LRU')):
+                    self.assertEqual(cache.cached_audio('book', 0), b'RIFFReplay.')
+            finally:
+                cache.shutdown(wait=True)
+
+    def test_clear_empties_recent_and_wakes_inflight_waiters(self):
+        with TemporaryDirectory() as directory:
+            cache = narration.NarrationCache(Path(directory) / 'narration')
+            try:
+                p0 = Path('0.wav')
+                cache._store_recent(p0, b'RIFF1234')
+                ev = threading.Event()
+                cache._inflight[Path('1.wav')] = ev
+                self.assertEqual(cache._recent_bytes, 8)
+                cache.clear()
+                self.assertEqual(cache.recent, {})
+                self.assertEqual(cache._recent_bytes, 0)
+                self.assertEqual(cache._inflight, {})
+                self.assertTrue(ev.is_set())
+            finally:
+                cache.shutdown(wait=True)
+
+    def test_cloud_prefetch_serializes_and_coalesces_with_clip_without_deadlock(self):
+        started = threading.Event()
+        release = threading.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+        counter_lock = threading.Lock()
+
+        def cloud_synth(text):
+            nonlocal active, max_active, calls
+            with counter_lock:
+                calls += 1
+                active += 1
+                max_active = max(max_active, active)
+            if text == 'Primero.':
+                started.set()
+                release.wait(timeout=5)
+            with counter_lock:
+                active -= 1
+            return b'RIFFcloud-' + text.encode()
+
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'cloud_speech', side_effect=cloud_synth):
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root, prefetch_workers=2)
+            try:
+                scheduled = cache.prefetch(
+                    'book', 'cloud', [(0, 'Primero.'), (1, 'Segundo.')], cloud_synth
+                )
+                self.assertEqual(scheduled, [0, 1])
+                self.assertTrue(started.wait(timeout=5))
+
+                result = {}
+
+                def run_clip():
+                    result['audio'] = cache.clip('book', 0, 'Primero.', 'play', 2, 'cloud')
+
+                waiter = threading.Thread(target=run_clip)
+                waiter.start()
+                release.set()
+                waiter.join(timeout=5)
+                self.assertFalse(waiter.is_alive())
+                self.assertEqual(result['audio'], b'RIFFcloud-Primero.')
+                cache.shutdown(wait=True)
+                self.assertEqual(max_active, 1)
+                self.assertEqual(calls, 2)
+            finally:
+                release.set()
+                cache.shutdown(wait=True)
