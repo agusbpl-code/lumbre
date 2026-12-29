@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import shutil
+import subprocess
 import unicodedata
 from typing import Protocol
 from urllib.error import HTTPError, URLError
@@ -9,7 +11,10 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 API = 'https://api.openai.com/v1'
+GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta'
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_CLI_OUTPUT_BYTES = 1 * 1024 * 1024
+_GEMINI_MODEL_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 INSTRUCTIONS = (
     'Respondé en español, en 2 a 5 frases fáciles de escuchar. Fundamentá la respuesta en los '
     'fragmentos y mencioná su página o sección cuando ayude. Si el material es insuficiente, decilo. '
@@ -202,3 +207,313 @@ class OpenAIProvider:
         if not answer:
             raise ValueError('El modelo no devolvió una respuesta de texto.')
         return answer
+
+
+class GeminiApiProvider:
+    """Google AI Studio REST provider using Gemini generateContent with header auth."""
+    models = ('gemini-2.5-flash', 'gemini-2.5-pro')
+
+    def answer(self, question, excerpts, history, model=''):
+        chosen_model = (model or os.environ.get('GEMINI_MODEL') or self.models[0]).strip()
+        if not chosen_model or not _GEMINI_MODEL_RE.fullmatch(chosen_model):
+            raise ValueError('Elegí un modelo válido de Gemini.')
+        key = (os.environ.get('GEMINI_API_KEY') or '').strip()
+        if not key:
+            raise ValueError('Configurá GEMINI_API_KEY en el proceso local.')
+        contents = []
+        for turn in _sanitize_history(history):
+            role = 'model' if turn['role'] == 'assistant' else 'user'
+            contents.append({'role': role, 'parts': [{'text': turn['content']}]})
+        contents.append({
+            'role': 'user',
+            'parts': [{'text': json.dumps(dict(question=question, excerpts=excerpts), ensure_ascii=False)}],
+        })
+        payload = {
+            'system_instruction': {'parts': [{'text': INSTRUCTIONS}]},
+            'contents': contents,
+        }
+        url = f'{GEMINI_API}/models/{chosen_model}:generateContent'
+        request = Request(
+            url,
+            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            {
+                'x-goog-api-key': key,
+                'Content-Type': 'application/json',
+            },
+        )
+        result = _read_json_response(request, timeout=35, provider_name='Gemini')
+        candidates = result.get('candidates')
+        if candidates is None:
+            candidates = []
+        elif not isinstance(candidates, list):
+            raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+        chunks = []
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+            content = cand.get('content')
+            if content is None:
+                continue
+            if not isinstance(content, dict):
+                raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+            parts = content.get('parts')
+            if parts is None:
+                continue
+            if not isinstance(parts, list):
+                raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+            for part in parts:
+                if not isinstance(part, dict):
+                    raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+                text = part.get('text')
+                if isinstance(text, str):
+                    chunks.append(text)
+                elif text is not None:
+                    raise ValueError('Gemini devolvió un formato de respuesta inesperado.')
+            if chunks:
+                break
+        answer = '\n'.join(chunks).strip()
+        if not answer:
+            raise ValueError('Gemini no devolvió una respuesta de texto.')
+        return answer
+
+
+def _validate_http_url(raw_url, provider_name='El proveedor'):
+    cleaned = (raw_url or '').strip().rstrip('/')
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError(f'La URL de {provider_name} debe usar http o https y tener un host válido.')
+    return cleaned
+
+
+class OpenAICompatProvider:
+    """Standard /v1/chat/completions provider for LM Studio, vLLM, Groq, OpenRouter, DeepSeek, llama.cpp."""
+    models = ()
+
+    def __init__(self, base_url=None, api_key=None, default_model=None):
+        self._explicit_base_url = base_url is not None
+        self._explicit_api_key = api_key is not None
+        self._explicit_model = default_model is not None
+        raw_url = (base_url if self._explicit_base_url else os.environ.get('OPENAI_COMPAT_URL', '')).strip().rstrip('/')
+        self.base_url = _validate_http_url(raw_url, 'OpenAI-compatible') if raw_url else ''
+        self.api_key = (api_key if self._explicit_api_key else os.environ.get('OPENAI_COMPAT_KEY', '')).strip()
+        self.default_model = (
+            default_model if self._explicit_model else os.environ.get('OPENAI_COMPAT_MODEL', 'local-model')
+        ).strip() or 'local-model'
+
+    def answer(self, question, excerpts, history, model=''):
+        base_url = self.base_url
+        if not self._explicit_base_url and not base_url:
+            env_url = os.environ.get('OPENAI_COMPAT_URL', '')
+            if env_url.strip():
+                base_url = _validate_http_url(env_url, 'OpenAI-compatible')
+        if not base_url:
+            raise ValueError('Configurá OPENAI_COMPAT_URL con una URL http o https válida.')
+        chosen_model = (model or self.default_model or os.environ.get('OPENAI_COMPAT_MODEL', 'local-model')).strip()
+        if not chosen_model:
+            raise ValueError('Configurá un modelo válido para OpenAI-compatible.')
+        api_key = self.api_key if self._explicit_api_key else (os.environ.get('OPENAI_COMPAT_KEY') or '').strip()
+        messages = [{'role': 'system', 'content': INSTRUCTIONS}]
+        messages.extend(_sanitize_history(history))
+        messages.append({
+            'role': 'user',
+            'content': json.dumps(dict(question=question, excerpts=excerpts), ensure_ascii=False),
+        })
+        payload = dict(model=chosen_model, messages=messages)
+        headers = {'Content-Type': 'application/json'}
+        if api_key:
+            headers['Authorization'] = 'Bearer ' + api_key
+        endpoint = base_url + ('/chat/completions' if base_url.endswith('/v1') else '/v1/chat/completions')
+        request = Request(
+            endpoint,
+            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers,
+        )
+        result = _read_json_response(request, timeout=60, provider_name='OpenAI-compatible')
+        choices = result.get('choices')
+        if not isinstance(choices, list) or not choices:
+            raise ValueError('OpenAI-compatible no devolvió una respuesta de texto.')
+        first = choices[0]
+        if not isinstance(first, dict):
+            raise ValueError('OpenAI-compatible devolvió un formato de respuesta inesperado.')
+        message = first.get('message')
+        if not isinstance(message, dict):
+            raise ValueError('OpenAI-compatible devolvió un formato de respuesta inesperado.')
+        content = message.get('content')
+        if content is not None and not isinstance(content, str):
+            raise ValueError('OpenAI-compatible devolvió un formato de respuesta inesperado.')
+        answer = (content or '').strip()
+        if not answer:
+            raise ValueError('OpenAI-compatible no devolvió una respuesta de texto.')
+        return answer
+
+
+def build_cli_args(binary_path, prompt='', *, mode='stdin', extra_args=None):
+    """Build a safe argv list for LocalCliProvider (pure and testable, always shell=False)."""
+    binary = str(binary_path or '')
+    if not binary or any(ord(c) < 32 for c in binary):
+        raise ValueError('El ejecutable CLI configurado no es válido.')
+    chosen_mode = str(mode or 'stdin').strip().lower()
+    if chosen_mode not in ('stdin', 'print'):
+        raise ValueError('El modo del CLI local debe ser "stdin" o "print".')
+    argv = [binary]
+    for arg in (extra_args or ()):
+        text = str(arg)
+        if '\x00' in text:
+            raise ValueError('Los argumentos del CLI local no pueden contener caracteres nulos.')
+        argv.append(text)
+    if chosen_mode == 'print':
+        argv.extend(['--print', str(prompt)])
+    return argv
+
+
+class LocalCliProvider:
+    """Optional user-configured local CLI adapter (never default, always shell=False)."""
+    models = ()
+
+    def __init__(self, command=None, *, mode=None, extra_args=None, timeout=60):
+        self._explicit_command = command is not None
+        self._explicit_mode = mode is not None
+        self.command = (command if self._explicit_command else os.environ.get('LECTOR_CLI_COMMAND', '')).strip()
+        self.mode = (mode if self._explicit_mode else os.environ.get('LECTOR_CLI_MODE', 'stdin')).strip().lower()
+        self.extra_args = tuple(extra_args or ())
+        self.timeout = max(1, min(300, int(timeout)))
+
+    def answer(self, question, excerpts, history, model=''):
+        cmd = self.command if self._explicit_command else os.environ.get('LECTOR_CLI_COMMAND', '').strip()
+        if not cmd or any(c.isspace() or ord(c) < 32 for c in cmd):
+            raise ValueError('Configurá LECTOR_CLI_COMMAND con un ejecutable válido (ej. agy o gemini).')
+        binary = shutil.which(cmd)
+        if not binary:
+            raise ValueError(f'No se encontró el ejecutable CLI configurado ({cmd}).')
+        mode = self.mode if self._explicit_mode else os.environ.get('LECTOR_CLI_MODE', 'stdin').strip().lower()
+        safe_history = _sanitize_history(history)
+        payload = json.dumps(
+            dict(
+                instructions=INSTRUCTIONS,
+                question=question,
+                excerpts=excerpts,
+                history=safe_history,
+                **({'model': model.strip()} if model and model.strip() else {}),
+            ),
+            ensure_ascii=False,
+        )
+        argv = build_cli_args(binary, payload, mode=mode, extra_args=self.extra_args)
+        stdin_bytes = payload.encode('utf-8') if mode == 'stdin' else None
+        try:
+            proc = subprocess.run(
+                argv,
+                input=stdin_bytes,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+                shell=False,
+            )
+        except FileNotFoundError:
+            raise ValueError(f'No se encontró el ejecutable CLI configurado ({cmd}).') from None
+        except subprocess.TimeoutExpired:
+            raise ValueError(f'El CLI local ({cmd}) tardó demasiado y se canceló.') from None
+        except OSError:
+            raise ValueError(f'No se pudo ejecutar el CLI local ({cmd}).') from None
+        if proc.returncode != 0:
+            raise ValueError(f'El CLI local ({cmd}) devolvió un error (código {proc.returncode}).')
+        stdout = proc.stdout or b''
+        if len(stdout) > MAX_CLI_OUTPUT_BYTES:
+            raise ValueError(f'La respuesta del CLI local ({cmd}) supera el tamaño máximo permitido.')
+        answer = stdout.decode('utf-8', errors='replace').strip()
+        if not answer:
+            raise ValueError(f'El CLI local ({cmd}) no devolvió una respuesta de texto.')
+        return answer
+
+
+PROVIDER_CATALOG = (
+    {
+        'id': 'mock',
+        'label': 'Modo de prueba local',
+        'kind': 'mock',
+        'env_vars': (),
+        'models': (),
+    },
+    {
+        'id': 'ollama',
+        'label': 'Ollama (local)',
+        'kind': 'local',
+        'env_vars': ('LECTOR_OLLAMA_URL', 'LECTOR_OLLAMA_MODEL'),
+        'models': OllamaProvider.models,
+    },
+    {
+        'id': 'openai_compat',
+        'label': 'Servidor OpenAI-compatible',
+        'kind': 'local_or_cloud',
+        'env_vars': ('OPENAI_COMPAT_URL', 'OPENAI_COMPAT_KEY', 'OPENAI_COMPAT_MODEL'),
+        'models': (),
+    },
+    {
+        'id': 'openai',
+        'label': 'OpenAI API',
+        'kind': 'cloud',
+        'env_vars': ('OPENAI_API_KEY', 'OPENAI_MODEL'),
+        'models': OpenAIProvider.models,
+    },
+    {
+        'id': 'gemini',
+        'label': 'Google Gemini API',
+        'kind': 'cloud',
+        'env_vars': ('GEMINI_API_KEY', 'GEMINI_MODEL'),
+        'models': GeminiApiProvider.models,
+    },
+    {
+        'id': 'local_cli',
+        'label': 'CLI local (opcional)',
+        'kind': 'cli',
+        'env_vars': ('LECTOR_CLI_COMMAND', 'LECTOR_CLI_MODE'),
+        'models': (),
+    },
+)
+
+
+def _is_provider_configured(provider_id, env):
+    if provider_id == 'mock':
+        return True
+    if provider_id == 'ollama':
+        return bool((env.get('LECTOR_OLLAMA_URL') or '').strip())
+    if provider_id == 'openai_compat':
+        return bool((env.get('OPENAI_COMPAT_URL') or '').strip())
+    if provider_id == 'openai':
+        return bool((env.get('OPENAI_API_KEY') or '').strip())
+    if provider_id == 'gemini':
+        return bool((env.get('GEMINI_API_KEY') or '').strip())
+    if provider_id == 'local_cli':
+        cmd = (env.get('LECTOR_CLI_COMMAND') or '').strip()
+        return bool(cmd and not any(c.isspace() or ord(c) < 32 for c in cmd) and shutil.which(cmd))
+    return False
+
+
+def get_provider_catalog(env=None):
+    """Return provider metadata for UI/Settings without ever exposing secret values."""
+    source = os.environ if env is None else env
+    return [
+        {
+            'id': entry['id'],
+            'label': entry['label'],
+            'kind': entry['kind'],
+            'env_vars': list(entry['env_vars']),
+            'configured': _is_provider_configured(entry['id'], source),
+            'models': list(entry['models']),
+        }
+        for entry in PROVIDER_CATALOG
+    ]
+
+
+def summarize_table_prompt(table_text, context_text=''):
+    """Return a concise Spanish prompt for summarizing a table for read-aloud TTS."""
+    parts = [
+        'Resumí la siguiente tabla en español en 2 a 4 frases claras para lectura en voz alta.',
+        'Destacá qué ejes o columnas compara, la tendencia principal y los valores clave.',
+        'No leas barras verticales ("|"), bordes ni celdas vacías una por una.',
+    ]
+    ctx = (context_text or '').strip()
+    if ctx:
+        parts.append(f'Contexto cercano: {ctx}')
+    tbl = (table_text or '').strip()
+    parts.append(f'Tabla:\n{tbl}')
+    return '\n'.join(parts)

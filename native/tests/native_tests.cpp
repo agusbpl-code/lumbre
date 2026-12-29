@@ -125,6 +125,7 @@ public:
     QMap<QString, QByteArray> extraBooks;
     int delayMs = 0;
     int speechRequests = 0;
+    QStringList spokenTexts;
     int narrationDelayMs = 0;
     QList<int> prefetched;
     QList<int> storedNarration;
@@ -163,8 +164,15 @@ public:
     QList<int> requestedPages;
     int nextAnnotationId = 1;
     int annotationsPosts = 0;
+    QByteArray lastAnnotationPostBody;
     int annotationsPatches = 0;
     int annotationsDeletes = 0;
+    QMap<int, QJsonArray> pageBlocksMap;
+    QMap<int, QJsonObject> pageWordsMap;
+    QByteArray tableSummaryPayload = R"({"summary":"Resumen breve de la tabla."})";
+    bool rejectTableSummary = false;
+    int tableSummaryRequests = 0;
+    QByteArray lastTableSummaryBody;
     bool rejectAnnotationPatch = false;
     QByteArray lastAnnotationPatchBody;
     QByteArray lastAnnotationPatchPath;
@@ -241,6 +249,7 @@ private:
         } else if (path.contains("/annotations")) {
             if (method == "POST") {
                 ++annotationsPosts;
+                lastAnnotationPostBody = body;
                 QJsonObject item = QJsonDocument::fromJson(body).object();
                 item.insert(QStringLiteral("id"), QStringLiteral("ann-%1").arg(nextAnnotationId++));
                 item.insert(QStringLiteral("rect_json"),
@@ -308,6 +317,35 @@ private:
             buffer.open(QIODevice::WriteOnly);
             image.save(&buffer, "PNG");
             type = "image/png";
+        } else if (path.endsWith("/table-summary") && method == "POST") {
+            ++tableSummaryRequests;
+            lastTableSummaryBody = body;
+            if (rejectTableSummary) {
+                payload = R"({"error":"summary unavailable"})";
+                status = "500 Internal Server Error";
+            } else {
+                payload = tableSummaryPayload;
+            }
+        } else if (path.contains("/page/") && path.endsWith("/blocks")) {
+            const int pageIdx = path.indexOf("/page/");
+            const int pageNum = path.mid(pageIdx + 6).split('/').value(0).toInt();
+            if (pageBlocksMap.contains(pageNum)) {
+                payload = QJsonDocument(QJsonObject{
+                    {QStringLiteral("blocks"), pageBlocksMap.value(pageNum)}
+                }).toJson(QJsonDocument::Compact);
+            } else {
+                payload = R"({"error":"no blocks"})";
+                status = "404 Not Found";
+            }
+        } else if (path.contains("/page/") && path.endsWith("/words")) {
+            const int pageIdx = path.indexOf("/page/");
+            const int pageNum = path.mid(pageIdx + 6).split('/').value(0).toInt();
+            if (pageWordsMap.contains(pageNum)) {
+                payload = QJsonDocument(pageWordsMap.value(pageNum)).toJson(QJsonDocument::Compact);
+            } else {
+                payload = R"({"error":"no words"})";
+                status = "404 Not Found";
+            }
         } else if (path.startsWith("/books/") && !path.contains("/page/")) {
             ++bookDetailRequests;
             const QString id = QString::fromUtf8(path.mid(int(qstrlen("/books/"))));
@@ -350,8 +388,9 @@ private:
         } else if (path == "/speak") {
             ++speechRequests;
             lastOrigin = header(head, "origin");
-            payload = QByteArray("RIFF")
-                + QJsonDocument::fromJson(body).object().value(QStringLiteral("text")).toString().toUtf8();
+            const QString spokenText = QJsonDocument::fromJson(body).object().value(QStringLiteral("text")).toString();
+            spokenTexts.append(spokenText);
+            payload = QByteArray("RIFF") + spokenText.toUtf8();
             type = "audio/wav";
         } else if (path == "/progress") {
             progressPosition = QJsonDocument::fromJson(body).object()
@@ -1627,7 +1666,9 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
         QQuickItem *fragment = item(window->contentItem(), QStringLiteral("fragment"));
         QVERIFY(fragment);
-        QCOMPARE(fragment->property("text").toString(), QStringLiteral("Primera frase de prueba."));
+        QTRY_VERIFY(fragment->property("text").toString().contains(QStringLiteral("Primera frase de prueba.")));
+        QVERIFY(fragment->property("text").toString().contains(QStringLiteral("Segunda frase de prueba.")));
+        QCOMPARE(controller.text(), QStringLiteral("Primera frase de prueba."));
         QCOMPARE(window->title(), QStringLiteral("Muestra sintética"));
 
         auto *reader = item(window->contentItem(), "readerView");
@@ -1753,9 +1794,18 @@ private slots:
         QTRY_VERIFY(!controller.conversationEnabled());
         QTRY_VERIFY(!conversationIndicator->isVisible());
 
+        // Bare Right / Left now turn pages; Shift+Right / Shift+Left step fragments.
         QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(controller.page(), 2);
+        QCOMPARE(controller.position(), 2);
+        QCOMPARE(controller.text(), QStringLiteral("Tercera frase de prueba."));
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(controller.page(), 1);
+        QCOMPARE(controller.position(), 0);
+        QTest::keyClick(window, Qt::Key_Right, Qt::ShiftModifier);
         QTRY_COMPARE(controller.position(), 1);
-        QCOMPARE(fragment->property("text").toString(), QStringLiteral("Segunda frase de prueba."));
+        QCOMPARE(controller.text(), QStringLiteral("Segunda frase de prueba."));
+        QVERIFY(fragment->property("text").toString().contains(QStringLiteral("Segunda frase de prueba.")));
         controller.toggleTextView();
         QTRY_VERIFY(pageImage->isVisible());
         question->forceActiveFocus();
@@ -3516,6 +3566,228 @@ private slots:
         for (const QString &h : seenHighlights)
             QVERIFY(!h.contains(QStringLiteral("\"x\":111")));
 
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void fullPageEpubRendersMultipleParagraphsWithExactHighlight() {
+        qmlWarnings.clear();
+        FakeService service;
+        QJsonObject epub{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Hijacking Bitcoin")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 2},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Capítulo Uno")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Frase repetida.")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Frase repetida.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Segunda página.")}},
+            }}
+        };
+        service.book = QJsonDocument(epub).toJson(QJsonDocument::Compact);
+        service.pageBlocksMap.insert(1, QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1},
+                        {QStringLiteral("text"), QStringLiteral("Capítulo Uno")}, {QStringLiteral("fragment_idx"), 0}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("p")},
+                        {QStringLiteral("text"), QStringLiteral("Frase repetida.")}, {QStringLiteral("fragment_idx"), 1}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("p")},
+                        {QStringLiteral("text"), QStringLiteral("Frase repetida.")}, {QStringLiteral("fragment_idx"), 2}},
+        });
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 4, 3000);
+        // Full page shows ALL paragraphs on page 1, not just one sentence!
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageText().contains(QStringLiteral("Capítulo Uno")), 3000);
+        QVERIFY(controller.pageText().contains(QStringLiteral("Frase repetida.")));
+        QVERIFY(!controller.pageText().contains(QStringLiteral("Segunda página.")));
+        QCOMPARE(controller.pageBlocks().size(), 3);
+
+        // First duplicate highlights at earlier offset than second duplicate.
+        controller.seek(1);
+        const int firstStart = controller.activeFragmentStart();
+        const int firstEnd = controller.activeFragmentEnd();
+        QVERIFY(firstStart >= 0 && firstEnd > firstStart);
+        QCOMPARE(controller.pageText().mid(firstStart, firstEnd - firstStart), QStringLiteral("Frase repetida."));
+
+        controller.seek(2);
+        const int secondStart = controller.activeFragmentStart();
+        const int secondEnd = controller.activeFragmentEnd();
+        QVERIFY(secondStart > firstEnd);
+        QCOMPARE(controller.pageText().mid(secondStart, secondEnd - secondStart), QStringLiteral("Frase repetida."));
+
+        const QString rich = controller.pageRichText(QStringLiteral("#ffffff"), QStringLiteral("#224466"));
+        QVERIFY(rich.contains(QStringLiteral("<h2")));
+        QCOMPARE(rich.count(QStringLiteral("background-color:#224466;")), 1);
+
+        QQuickItem *fragment = item(window->contentItem(), QStringLiteral("fragment"));
+        QVERIFY(fragment);
+        QVERIFY(fragment->property("text").toString().contains(QStringLiteral("Capítulo Uno")));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void addAnnotationQuotePostsExactSelectedSubstring() {
+        FakeService service;
+        QJsonObject pdf = demoBook();
+        pdf.insert(QStringLiteral("kind"), QStringLiteral("pdf"));
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        service.pageWordsMap.insert(1, QJsonObject{
+            {QStringLiteral("width"), 600.0},
+            {QStringLiteral("height"), 800.0},
+            {QStringLiteral("words"), QJsonArray{
+                QJsonObject{{QStringLiteral("xMin"), 50.0}, {QStringLiteral("yMin"), 100.0},
+                            {QStringLiteral("xMax"), 120.0}, {QStringLiteral("yMax"), 120.0},
+                            {QStringLiteral("text"), QStringLiteral("Primera")}},
+                QJsonObject{{QStringLiteral("xMin"), 128.0}, {QStringLiteral("yMin"), 100.0},
+                            {QStringLiteral("xMax"), 180.0}, {QStringLiteral("yMax"), 120.0},
+                            {QStringLiteral("text"), QStringLiteral("frase")}},
+            }}
+        });
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        // PDF word boxes fetched automatically for page 1.
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageWords().value(QStringLiteral("words")).toList().size() == 2, 3000);
+
+        const QString rectJson = QStringLiteral("{\"locatable\":true,\"x\":10,\"y\":20,\"width\":100,\"height\":24,\"imageWidth\":1200,\"imageHeight\":1600}");
+        controller.addAnnotationQuote(QStringLiteral("frase de"), QStringLiteral("nota precisa"), QStringLiteral("pink"), 1, rectJson);
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 1, 3000);
+        const QJsonObject posted = QJsonDocument::fromJson(service.lastAnnotationPostBody).object();
+        QCOMPARE(posted.value(QStringLiteral("quote")).toString(), QStringLiteral("frase de"));
+        QCOMPARE(posted.value(QStringLiteral("note")).toString(), QStringLiteral("nota precisa"));
+        QCOMPARE(posted.value(QStringLiteral("color")).toString(), QStringLiteral("pink"));
+        QCOMPARE(posted.value(QStringLiteral("page")).toInt(), 1);
+        QCOMPARE(posted.value(QStringLiteral("rect_json")).toString(), rectJson);
+        controller.stop();
+    }
+
+    void tableReadAloudSummarizesAndFallsBackGracefully() {
+        FakeService service;
+        QJsonObject tableBook{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Libro con tabla")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 2},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Introducción.")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("| Col A | Col B |\n| 1 | 2 |")},
+                            {QStringLiteral("block_type"), QStringLiteral("table")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Conclusión.")}},
+            }}
+        };
+        service.book = QJsonDocument(tableBook).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        // Play fragment 0, advance to table fragment 1.
+        controller.play();
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 1, 3000);
+        QCOMPARE(service.spokenTexts.at(0), QStringLiteral("Introducción."));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+
+        controller.audioFinished();
+        QCOMPARE(controller.position(), 1);
+        QCOMPARE(controller.blockType(), QStringLiteral("table"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.tableSummaryRequests, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 2, 3000);
+        QCOMPARE(service.spokenTexts.at(1), QStringLiteral("El agente le resumirá la tabla."));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.tableSummaryText(), QStringLiteral("Resumen breve de la tabla."), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+
+        // Intro finished -> speaks the returned summary.
+        controller.audioFinished();
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 3, 3000);
+        QCOMPARE(service.spokenTexts.at(2), QStringLiteral("Resumen breve de la tabla."));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+
+        // Summary finished -> resumes next fragment!
+        controller.audioFinished();
+        QCOMPARE(controller.position(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 4, 3000);
+        QCOMPARE(service.spokenTexts.at(3), QStringLiteral("Conclusión."));
+
+        // Error fallback: when /table-summary returns 500, falls back to speaking raw table text.
+        service.rejectTableSummary = true;
+        service.spokenTexts.clear();
+        controller.seek(1);
+        QTRY_COMPARE_WITH_TIMEOUT(service.tableSummaryRequests, 2, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 1, 3000);
+        QCOMPARE(service.spokenTexts.at(0), QStringLiteral("El agente le resumirá la tabla."));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.tableSummaryText().isEmpty(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 3000);
+        controller.audioFinished();
+        QTRY_COMPARE_WITH_TIMEOUT(service.spokenTexts.size(), 2, 3000);
+        QCOMPARE(service.spokenTexts.at(1), QStringLiteral("| Col A | Col B |\n| 1 | 2 |"));
+
+        controller.stop();
+    }
+
+    void openSourceProvidersAcceptedAndOrderedInSettings() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.setProvider(QStringLiteral("gemini"));
+        QCOMPARE(controller.provider(), QStringLiteral("gemini"));
+        controller.setProvider(QStringLiteral("openai_compat"));
+        QCOMPARE(controller.provider(), QStringLiteral("openai_compat"));
+        controller.setProvider(QStringLiteral("local_cli"));
+        QCOMPARE(controller.provider(), QStringLiteral("local_cli"));
+
+        auto *settingsDialog = window->findChild<QObject *>(QStringLiteral("settingsDialog"));
+        QVERIFY(settingsDialog);
+        QMetaObject::invokeMethod(settingsDialog, "open");
+        QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("opened").toBool(), 3000);
+        auto *settingsContent = settingsDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+        auto *providerCombo = item(settingsContent, QStringLiteral("provider"));
+        QVERIFY(providerCombo);
+        const QVariantList model = providerCombo->property("model").toList();
+        QStringList values;
+        for (const QVariant &v : model)
+            values.append(v.toMap().value(QStringLiteral("value")).toString());
+        QVERIFY(values.contains(QStringLiteral("mock")));
+        QVERIFY(values.contains(QStringLiteral("ollama")));
+        QVERIFY(values.contains(QStringLiteral("gemini")));
+        QVERIFY(values.contains(QStringLiteral("openai_compat")));
+        QVERIFY(values.contains(QStringLiteral("local_cli")));
+        QVERIFY(values.contains(QStringLiteral("api")));
+        QVERIFY(values.contains(QStringLiteral("chatgpt")));
+        QVERIFY(values.indexOf(QStringLiteral("ollama")) < values.indexOf(QStringLiteral("chatgpt")));
+        QVERIFY(values.indexOf(QStringLiteral("gemini")) < values.indexOf(QStringLiteral("chatgpt")));
+        QVERIFY(values.indexOf(QStringLiteral("openai_compat")) < values.indexOf(QStringLiteral("chatgpt")));
+        QVERIFY(values.indexOf(QStringLiteral("local_cli")) < values.indexOf(QStringLiteral("chatgpt")));
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
     }

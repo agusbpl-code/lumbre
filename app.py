@@ -38,6 +38,7 @@ import db as db_mod
 import memory as memory_mod
 import notebooks as notebooks_mod
 import opds as opds_mod
+import providers as providers_mod
 import shelf
 import stats as stats_mod
 from books import DEMO, command, extract, fragments, fragment_location as book_fragment_location
@@ -66,6 +67,9 @@ _RE_ANN = re.compile(rf'/books/({BOOK_ID_RE})/annotations')
 _RE_ANN_ITEM = re.compile(rf'/books/({BOOK_ID_RE})/annotations/([a-f0-9]{{32}})')
 _RE_ANN_EXPORT = re.compile(rf'/books/({BOOK_ID_RE})/annotations/export\.md')
 _RE_LOCATE = re.compile(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/locate')
+_RE_PAGE_BLOCKS = re.compile(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/blocks')
+_RE_PAGE_WORDS = re.compile(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/words')
+_RE_TABLE_SUMMARY = re.compile(rf'/books/({BOOK_ID_RE})/table-summary')
 _RE_COVER = re.compile(r'/cover/(.*)')
 _RE_DEVICE_QUEUE = re.compile(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue')
 _RE_DEVICE_QUEUE_ITEM = re.compile(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue/([a-f0-9]{32})')
@@ -153,6 +157,307 @@ def _set_playback_speed(conn, rate):
         (str(clamped),),
     )
     return clamped
+
+
+_KNOWN_PROVIDERS = ('mock', 'api', 'openai', 'chatgpt', 'ollama', 'gemini', 'openai_compat', 'local_cli')
+_LLM_ACTION_PROVIDERS = ('api', 'openai', 'chatgpt', 'ollama', 'gemini', 'openai_compat', 'local_cli')
+_SECRET_EXACT_KEYS = frozenset({'api_key', 'apikey', 'secret', 'token', 'password', 'credentials', 'authorization', 'auth_header'})
+_SECRET_KEY_SUFFIXES = ('_api_key', '_apikey', '_secret', '_token', '_password', '_credential', '_credentials')
+_RE_TABLE_SEP = re.compile(r'^[\s|+\-:=]+$')
+
+
+def _normalize_provider_name(name):
+    raw = str(name or 'mock').strip().lower()
+    return raw or 'mock'
+
+
+def _strip_secrets(obj):
+    if isinstance(obj, dict):
+        clean = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _SECRET_EXACT_KEYS or kl.endswith(_SECRET_KEY_SUFFIXES):
+                continue
+            clean[k] = _strip_secrets(v)
+        return clean
+    if isinstance(obj, list):
+        return [_strip_secrets(item) for item in obj]
+    return obj
+
+
+def _provider_models(cls_name, default=()):
+    cls = getattr(providers_mod, cls_name, None)
+    models = getattr(cls, 'models', None)
+    if isinstance(models, (list, tuple)):
+        return list(models)
+    return list(default)
+
+
+def _provider_catalog(auth=None):
+    chatgpt_connected = False
+    chatgpt_models = []
+    if auth is not None:
+        try:
+            chatgpt_connected = bool((auth.status() or {}).get('connected'))
+        except Exception:
+            chatgpt_connected = False
+        try:
+            chatgpt_models = list(auth.models() or [])
+        except Exception:
+            chatgpt_models = []
+    chatgpt_entry = {
+        'id': 'chatgpt',
+        'label': 'ChatGPT (OAuth)',
+        'kind': 'oauth',
+        'configured': chatgpt_connected,
+        'env_vars': [],
+        'models': chatgpt_models,
+    }
+    catalog_fn = getattr(providers_mod, 'get_provider_catalog', None)
+    if callable(catalog_fn):
+        try:
+            catalog = catalog_fn()
+            if isinstance(catalog, list):
+                cleaned = _strip_secrets(catalog)
+                if not any(isinstance(item, dict) and item.get('id') == 'chatgpt' for item in cleaned):
+                    cleaned.append(chatgpt_entry)
+                return cleaned
+            if isinstance(catalog, dict):
+                return _strip_secrets(catalog)
+        except Exception:
+            pass
+    local_cli_cmd = (os.environ.get('LECTOR_CLI_COMMAND') or '').strip()
+    local_cli_configured = bool(
+        local_cli_cmd
+        and not any(c.isspace() or ord(c) < 32 for c in local_cli_cmd)
+        and shutil.which(local_cli_cmd)
+    )
+    return [
+        {
+            'id': 'mock',
+            'label': 'Modo de prueba local',
+            'kind': 'mock',
+            'configured': True,
+            'env_vars': [],
+            'models': [],
+        },
+        {
+            'id': 'ollama',
+            'label': 'Ollama (local)',
+            'kind': 'local',
+            'configured': bool((os.environ.get('LECTOR_OLLAMA_URL') or '').strip()),
+            'env_vars': ['LECTOR_OLLAMA_URL', 'LECTOR_OLLAMA_MODEL'],
+            'models': _provider_models('OllamaProvider', OllamaProvider.models),
+        },
+        {
+            'id': 'openai_compat',
+            'label': 'Servidor OpenAI-compatible',
+            'kind': 'local_or_cloud',
+            'configured': bool((os.environ.get('OPENAI_COMPAT_URL') or '').strip()),
+            'env_vars': ['OPENAI_COMPAT_URL', 'OPENAI_COMPAT_KEY', 'OPENAI_COMPAT_MODEL'],
+            'models': _provider_models('OpenAICompatProvider', ()),
+        },
+        {
+            'id': 'openai',
+            'label': 'OpenAI API',
+            'kind': 'cloud',
+            'configured': bool((os.environ.get('OPENAI_API_KEY') or '').strip()),
+            'env_vars': ['OPENAI_API_KEY', 'OPENAI_MODEL'],
+            'models': _provider_models('OpenAIProvider', OpenAIProvider.models),
+        },
+        {
+            'id': 'gemini',
+            'label': 'Google Gemini API',
+            'kind': 'cloud',
+            'configured': bool((os.environ.get('GEMINI_API_KEY') or '').strip()),
+            'env_vars': ['GEMINI_API_KEY', 'GEMINI_MODEL'],
+            'models': _provider_models('GeminiApiProvider', ('gemini-2.5-flash', 'gemini-2.5-pro')),
+        },
+        {
+            'id': 'local_cli',
+            'label': 'CLI local (opcional)',
+            'kind': 'cli',
+            'configured': local_cli_configured,
+            'env_vars': ['LECTOR_CLI_COMMAND', 'LECTOR_CLI_MODE'],
+            'models': _provider_models('LocalCliProvider', ()),
+        },
+        chatgpt_entry,
+    ]
+
+
+def _get_provider_settings(conn):
+    rows = conn.execute(
+        "SELECT key, value FROM settings WHERE key IN ('provider', 'provider_model')"
+    ).fetchall()
+    mapping = {row[0]: row[1] for row in rows}
+    prov = _normalize_provider_name(mapping.get('provider', 'mock'))
+    if prov not in _KNOWN_PROVIDERS:
+        prov = 'mock'
+    model = str(mapping.get('provider_model') or '').strip()
+    return prov, model
+
+
+def _set_provider_settings(conn, provider_name=None, model=None):
+    if provider_name is not None:
+        prov = _normalize_provider_name(provider_name)
+        if prov not in _KNOWN_PROVIDERS:
+            raise ValueError(f'Proveedor inválido: {prov}.')
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('provider', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (prov,),
+        )
+    if model is not None:
+        if not isinstance(model, str) or len(model) > 128:
+            raise ValueError('Modelo inválido.')
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('provider_model', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (model.strip(),),
+        )
+
+
+def provider(name, auth=None):
+    """Instantiate an LLM provider by name, guarding optional providers."""
+    canonical = _normalize_provider_name(name)
+    if canonical == 'mock':
+        return MockProvider()
+    if canonical in ('api', 'openai'):
+        return OpenAIProvider()
+    if canonical == 'chatgpt':
+        if auth is None:
+            raise ValueError('Proveedor ChatGPT no disponible.')
+        return auth
+    if canonical == 'ollama':
+        return OllamaProvider()
+    if canonical == 'gemini':
+        cls = getattr(providers_mod, 'GeminiApiProvider', None)
+        if cls is None:
+            raise ValueError('Proveedor Gemini no disponible en esta instalación.')
+        return cls()
+    if canonical == 'openai_compat':
+        cls = getattr(providers_mod, 'OpenAICompatProvider', None)
+        if cls is None:
+            raise ValueError('Proveedor OpenAI compatible no disponible en esta instalación.')
+        return cls()
+    if canonical == 'local_cli':
+        cls = getattr(providers_mod, 'LocalCliProvider', None)
+        if cls is None:
+            raise ValueError('Proveedor CLI local no disponible en esta instalación.')
+        return cls()
+    raise ValueError(f'Proveedor desconocido: {canonical}.')
+
+
+def _normalize_page_words(source, page_num, identifier):
+    norm_fn = getattr(books_mod, 'page_words_normalized', None)
+    if callable(norm_fn):
+        raw = norm_fn(source, page_num, book_id=identifier)
+        if isinstance(raw, dict) and isinstance(raw.get('words'), list):
+            width = raw.get('width')
+            height = raw.get('height')
+            words_in = raw['words']
+            if all(isinstance(w, dict) and 'x' in w and 'y' in w and 'w' in w and 'h' in w for w in words_in):
+                words = [
+                    {
+                        'text': str(w.get('text', '')),
+                        'x': round(max(0.0, min(1.0, float(w['x']))), 6),
+                        'y': round(max(0.0, min(1.0, float(w['y']))), 6),
+                        'w': round(max(0.0, min(1.0, float(w['w']))), 6),
+                        'h': round(max(0.0, min(1.0, float(w['h']))), 6),
+                        'line': int(w.get('line', 0)),
+                    }
+                    for w in words_in
+                ]
+                return {'book_id': identifier, 'page': page_num, 'width': width, 'height': height, 'words': words}
+            layout = raw
+        else:
+            layout = books_mod.page_words(source, page_num, book_id=identifier)
+    else:
+        layout = books_mod.page_words(source, page_num, book_id=identifier)
+
+    width = layout.get('width')
+    height = layout.get('height')
+    raw_words = layout.get('words') or []
+    if not width or not height:
+        return {'book_id': identifier, 'page': page_num, 'width': width, 'height': height, 'words': []}
+
+    w_f = float(width)
+    h_f = float(height)
+    words = []
+    line = 0
+    line_cy = None
+    line_h = 0.0
+    for item in raw_words:
+        if not isinstance(item, dict):
+            continue
+        x_min = float(item.get('xMin', 0.0))
+        y_min = float(item.get('yMin', 0.0))
+        x_max = float(item.get('xMax', x_min))
+        y_max = float(item.get('yMax', y_min))
+        wh = max(1.0, y_max - y_min)
+        cy = (y_min + y_max) / 2.0
+        if line_cy is None:
+            line_cy = cy
+            line_h = wh
+        elif abs(cy - line_cy) > max(2.0, 0.5 * max(wh, line_h)):
+            line += 1
+            line_cy = cy
+            line_h = wh
+        else:
+            line_h = max(line_h, wh)
+        x = max(0.0, min(1.0, x_min / w_f))
+        y = max(0.0, min(1.0, y_min / h_f))
+        nw = max(0.0, min(1.0 - x, (x_max - x_min) / w_f))
+        nh = max(0.0, min(1.0 - y, (y_max - y_min) / h_f))
+        words.append({
+            'text': str(item.get('text', '')),
+            'x': round(x, 6),
+            'y': round(y, 6),
+            'w': round(nw, 6),
+            'h': round(nh, 6),
+            'line': line,
+        })
+    return {'book_id': identifier, 'page': page_num, 'width': width, 'height': height, 'words': words}
+
+
+def _mock_table_summary(clean_text, page=None):
+    raw_lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
+    content_lines = [line for line in raw_lines if not _RE_TABLE_SEP.fullmatch(line)]
+    if not content_lines:
+        loc = f' (página {page})' if page else ''
+        return f'Resumen de tabla{loc}: tabla sin filas de datos legibles.'
+
+    def _split_row(line):
+        if '|' in line:
+            cells = [c.strip() for c in line.strip('|').split('|')]
+            return [c for c in cells if c]
+        if '\t' in line:
+            return [c.strip() for c in line.split('\t') if c.strip()]
+        return [re.sub(r'\s+', ' ', line).strip()]
+
+    rows = [_split_row(line) for line in content_lines]
+    header = rows[0]
+    data_count = max(0, len(rows) - 1)
+    clean_header = [cell.replace('|', ' ').strip() for cell in header[:8] if cell.strip()]
+    loc = f' (página {page})' if page else ''
+    if len(clean_header) > 1:
+        header_desc = ', '.join(clean_header)
+        row_label = 'fila de datos' if data_count == 1 else 'filas de datos'
+        return (
+            f'Resumen de tabla{loc}: {data_count} {row_label} '
+            f'con columnas {header_desc}. '
+            f'Podés abrir la tabla original para consultar cada cifra.'
+        )
+    total_rows = len(content_lines)
+    row_label = 'fila' if total_rows == 1 else 'filas'
+    preview = clean_header[0][:80] if clean_header else ''
+    if preview:
+        return (
+            f'Resumen de tabla{loc}: {total_rows} {row_label}, '
+            f'encabezada por «{preview}». '
+            f'Podés abrir la tabla original para consultar cada cifra.'
+        )
+    return f'Resumen de tabla{loc}: {total_rows} {row_label}.'
 
 
 def _index_if_needed(conn, identifier, book):
@@ -1204,12 +1509,25 @@ class Handler(BaseHTTPRequestHandler):
     def _config_payload(self):
         with database() as conn:
             speed = _get_playback_speed(conn)
+            active_provider, active_model = _get_provider_settings(conn)
+        local_cli_cmd = (os.environ.get('LECTOR_CLI_COMMAND') or '').strip()
+        local_cli_configured = bool(
+            local_cli_cmd
+            and not any(c.isspace() or ord(c) < 32 for c in local_cli_cmd)
+            and shutil.which(local_cli_cmd)
+        )
         return dict(
             voice=can_listen(),
             wake=can_wake(),
-            openai=bool(os.environ.get('OPENAI_API_KEY')),
-            ollama=bool(os.environ.get('LECTOR_OLLAMA_URL')),
+            openai=bool((os.environ.get('OPENAI_API_KEY') or '').strip()),
+            ollama=bool((os.environ.get('LECTOR_OLLAMA_URL') or '').strip()),
+            gemini=bool((os.environ.get('GEMINI_API_KEY') or '').strip()),
+            openai_compat=bool((os.environ.get('OPENAI_COMPAT_URL') or '').strip()),
+            local_cli=local_cli_configured,
             chatgpt=self.server.auth.status(),
+            provider=active_provider,
+            model=active_model,
+            providers=_provider_catalog(self.server.auth),
             library=str(LIBRARY),
             memory=str(MEMORY_DIR),
             notebooks=str(NOTEBOOKS_DIR),
@@ -1497,8 +1815,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_cover(cover)
             if path == '/models/api':
                 return self.output(list(OpenAIProvider.models))
+            if path == '/models/openai':
+                return self.output(list(OpenAIProvider.models))
             if path == '/models/ollama':
                 return self.output(list(OllamaProvider.models))
+            if path == '/models/gemini':
+                return self.output(_provider_models('GeminiApiProvider', ('gemini-2.5-flash', 'gemini-2.5-pro')))
+            if path == '/models/openai_compat':
+                return self.output(_provider_models('OpenAICompatProvider', ()))
+            if path == '/models/local_cli':
+                return self.output(_provider_models('LocalCliProvider', ()))
             if path == '/models/chatgpt':
                 return self.output(self.server.auth.models())
             if path == '/auth/callback':
@@ -1601,6 +1927,60 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(dict(book, position=position, narrationSaved=NARRATION.saved(identifier),
                                         cloudNarrationSaved=NARRATION.saved(identifier, 'cloud')))
 
+            blocks_match = _RE_PAGE_BLOCKS.fullmatch(path)
+            if blocks_match:
+                identifier, page = blocks_match.groups()
+                try:
+                    book = read_book(identifier)
+                except ValueError:
+                    return self.output({'error': 'No se encontró el libro.'}, status=404)
+                page_num = int(page)
+                total_pages = int(book.get('pages') or 0)
+                if not 1 <= page_num <= total_pages:
+                    return self.output({'error': 'Número de página inválido.'}, status=404)
+                parts = book.get('parts') or []
+                blocks = [
+                    {
+                        'idx': idx,
+                        'page': int(part.get('page', page_num)),
+                        'text': part.get('text', ''),
+                        'block_type': part.get('block_type') or part.get('type') or 'paragraph',
+                        'heading': part.get('heading'),
+                    }
+                    for idx, part in enumerate(parts)
+                    if int(part.get('page', -1)) == page_num
+                ]
+                return self.output({
+                    'book_id': identifier,
+                    'page': page_num,
+                    'pages': total_pages,
+                    'blocks': blocks,
+                })
+
+            words_match = _RE_PAGE_WORDS.fullmatch(path)
+            if words_match:
+                identifier, page = words_match.groups()
+                try:
+                    book = read_book(identifier)
+                except ValueError:
+                    return self.output({'error': 'No se encontró el libro.'}, status=404)
+                if book.get('kind') != 'pdf':
+                    return self.output({'error': 'Solo disponible para libros PDF.'}, status=404)
+                page_num = int(page)
+                total_pages = int(book.get('pages') or 0)
+                if not 1 <= page_num <= total_pages:
+                    return self.output({'error': 'Número de página inválido.'}, status=404)
+                pdf_source = _book_pdf_source_or_none(identifier)
+                if pdf_source is None:
+                    return self.output({'error': 'No se encontró el PDF del libro.'}, status=404)
+                payload = _normalize_page_words(pdf_source, page_num, identifier)
+                body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                etag = f'"{hashlib.sha256(body).hexdigest()[:16]}"'
+                cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
+                if _etag_matches(self.headers.get('If-None-Match'), etag):
+                    return self.output(b'', 'application/json; charset=utf-8', status=304, headers=cache_headers)
+                return self.output(body, 'application/json; charset=utf-8', headers=cache_headers)
+
             locate_match = _RE_LOCATE.fullmatch(path)
             if locate_match:
                 identifier, page = locate_match.groups()
@@ -1688,7 +2068,9 @@ class Handler(BaseHTTPRequestHandler):
             wake_stop(self.read_json().get('session'))
             return self.output({'ok': True})
 
-        data = self.read_json(limit=512 * 1024 if path.startswith('/api/sync/') else 24576)
+        table_summary_match = _RE_TABLE_SUMMARY.fullmatch(path)
+        json_limit = 512 * 1024 if path.startswith('/api/sync/') else (128 * 1024 if table_summary_match else 24576)
+        data = self.read_json(limit=json_limit)
 
         if path == '/api/sync/state':
             if isinstance(data.get('states'), list):
@@ -1803,7 +2185,94 @@ class Handler(BaseHTTPRequestHandler):
             with database() as conn:
                 if 'playback_speed' in data:
                     _set_playback_speed(conn, data['playback_speed'])
+                if 'provider' in data or 'model' in data:
+                    _set_provider_settings(
+                        conn,
+                        provider_name=data.get('provider') if 'provider' in data else None,
+                        model=data.get('model') if 'model' in data else None,
+                    )
             return self.output(self._config_payload())
+
+        if table_summary_match:
+            identifier = table_summary_match.group(1)
+            try:
+                book = read_book(identifier)
+            except ValueError:
+                return self.output({'error': 'No se encontró el libro.'}, status=404)
+            text = data.get('text')
+            if not isinstance(text, str):
+                raise ValueError('El texto de la tabla debe ser una cadena.')
+            clean_text = text.strip()
+            if not clean_text:
+                raise ValueError('El texto de la tabla no puede estar vacío.')
+            if len(clean_text) > 16000:
+                raise ValueError('El texto de la tabla supera los 16000 caracteres.')
+            context_text = data.get('context', '')
+            if context_text is None:
+                context_text = ''
+            if not isinstance(context_text, str):
+                raise ValueError('Contexto de tabla inválido.')
+            context_text = context_text.strip()[:4000]
+            page = data.get('page')
+            total_pages = int(book.get('pages') or 0)
+            if page is not None:
+                if type(page) is not int or not 1 <= page <= total_pages:
+                    raise ValueError('Número de página inválido.')
+            fragment_idx = data.get('fragment_idx')
+            parts = book.get('parts') or []
+            if fragment_idx is not None:
+                if type(fragment_idx) is not int or (parts and not 0 <= fragment_idx < len(parts)):
+                    raise ValueError('Índice de fragmento inválido.')
+                if page is None and parts:
+                    page = parts[fragment_idx].get('page')
+            with database() as conn:
+                cfg_provider, cfg_model = _get_provider_settings(conn)
+            provider_name = _normalize_provider_name(data.get('provider') if 'provider' in data else cfg_provider)
+            model = data.get('model', cfg_model if 'provider' not in data else '')
+            if not isinstance(model, str):
+                raise ValueError('Modelo inválido.')
+            if provider_name == 'mock':
+                summary = _mock_table_summary(clean_text, page=page)
+            else:
+                active_provider = provider(provider_name, auth=self.server.auth)
+                prompt_fn = getattr(providers_mod, 'summarize_table_prompt', None)
+                if callable(prompt_fn):
+                    try:
+                        question = prompt_fn(clean_text, context_text)
+                    except TypeError:
+                        question = prompt_fn(clean_text)
+                    excerpts = (
+                        context_text
+                        if clean_text in str(question)
+                        else (f'Contexto cercano: {context_text}\n\nTabla:\n{clean_text}' if context_text else f'Tabla:\n{clean_text}')
+                    )
+                else:
+                    question = (
+                        'Resumí esta tabla en español en 2 a 4 frases claras y concisas pensadas para leerse en voz alta. '
+                        'Explicá los ejes o columnas, las tendencias principales y las cifras clave. '
+                        'No leas barras verticales (|), guiones ni celdas crudas una por una.'
+                    )
+                    excerpts = (
+                        (f"Libro: {book.get('title', '')}\n" if book.get('title') else '')
+                        + (f'Página: {page}\n' if page else '')
+                        + (f'Contexto cercano: {context_text}\n' if context_text else '')
+                        + f'Tabla:\n{clean_text}'
+                    )
+                if model and provider_name in _LLM_ACTION_PROVIDERS:
+                    raw_answer = active_provider.answer(question, excerpts, [], model=model)
+                else:
+                    raw_answer = active_provider.answer(question, excerpts, [])
+                summary, _ = action_router.extract_llm_response(
+                    raw_answer, book=book, position=fragment_idx or 0, catalog=[]
+                )
+                summary = (summary or raw_answer or '').strip()[:4000]
+            return self.output({
+                'book_id': identifier,
+                'page': page,
+                'fragment_idx': fragment_idx,
+                'provider': provider_name,
+                'summary': summary,
+            })
 
         ann_post = _RE_ANN.fullmatch(path)
         if ann_post:
@@ -1914,14 +2383,8 @@ class Handler(BaseHTTPRequestHandler):
                 answer = local_answer or ''
                 act_list = action_router.validate_actions(local_actions, book=book, position=index, catalog=catalog)
             else:
-                available = {
-                    'mock': MockProvider(),
-                    'api': OpenAIProvider(),
-                    'chatgpt': self.server.auth,
-                    'ollama': OllamaProvider(),
-                }
-                provider_name = data.get('provider', 'mock')
-                provider = available[provider_name]
+                provider_name = _normalize_provider_name(data.get('provider', 'mock'))
+                active_provider = provider(provider_name, auth=self.server.auth)
                 history = data.get('history', [])[-4:]
                 if not isinstance(history, list) or any(not isinstance(turn, dict) for turn in history):
                     raise ValueError('Historial inválido.')
@@ -1936,11 +2399,11 @@ class Handler(BaseHTTPRequestHandler):
                         target_bid = (study_intent.get('book') or {}).get('id') or identifier
                         ann_hits = annotation_store.list_annotations(conn, target_bid)
                 excerpts = context(book, index, question, memory_snippets=mem_hits, annotations=ann_hits)
-                if model and provider_name in ('api', 'chatgpt', 'ollama'):
-                    raw_answer = provider.answer(question, excerpts, history, model=model)
+                if model and provider_name in _LLM_ACTION_PROVIDERS:
+                    raw_answer = active_provider.answer(question, excerpts, history, model=model)
                 else:
-                    raw_answer = provider.answer(question, excerpts, history)
-                if provider_name in ('api', 'chatgpt', 'ollama'):
+                    raw_answer = active_provider.answer(question, excerpts, history)
+                if provider_name in _LLM_ACTION_PROVIDERS:
                     answer, act_list = action_router.extract_llm_response(
                         raw_answer, book=book, position=index, catalog=catalog
                     )

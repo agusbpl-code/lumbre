@@ -27,26 +27,146 @@ DEMO = [
 
 
 class XHTML(HTMLParser):
+    HEADING_TAGS = frozenset({'h1', 'h2', 'h3', 'h4'})
+    BLOCK_TAGS = frozenset({'p', 'li', 'div', 'section', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4'})
+
     def __init__(self):
         super().__init__()
         self.skip = 0
         self.parts = []
+        self.blocks = []
+        self._buf = []
+        self._heading_depth = 0
+        self._table_depth = 0
+        self._table_rows = []
+        self._current_row = None
+        self._current_cell = None
+
+    def _flush_text_block(self):
+        if self._buf:
+            text = ' '.join(''.join(self._buf).split())
+            self._buf = []
+            if text:
+                block = {'text': text, 'block_type': 'text'}
+                if self._heading_depth > 0:
+                    block['heading'] = True
+                self.blocks.append(block)
 
     def handle_starttag(self, tag, attrs):
         if tag in ('script', 'style', 'head', 'svg'):
             self.skip += 1
-        if not self.skip and tag in ('p', 'br', 'li', 'div', 'section', 'h1', 'h2', 'h3', 'tr'):
+            return
+        if self.skip:
+            return
+        if tag == 'table':
+            if self._table_depth == 0:
+                self._flush_text_block()
+                self._table_rows = []
+                self._current_row = None
+                self._current_cell = None
+            self._table_depth += 1
+            self.parts.append(' ')
+            return
+        if self._table_depth > 0:
+            if tag == 'tr':
+                if self._table_depth == 1:
+                    self._current_row = []
+                self.parts.append(' ')
+            elif tag in ('th', 'td'):
+                if self._table_depth == 1:
+                    if self._current_row is None:
+                        self._current_row = []
+                    self._current_cell = []
+            elif tag == 'br' and self._current_cell is not None:
+                self._current_cell.append(' ')
+                self.parts.append(' ')
+            return
+        if tag in self.HEADING_TAGS:
+            self._flush_text_block()
+            self._heading_depth += 1
+            self.parts.append(' ')
+        elif tag in ('p', 'br', 'li', 'div', 'section', 'tr', 'blockquote', 'pre'):
+            if tag != 'br':
+                self._flush_text_block()
+            else:
+                self._buf.append(' ')
             self.parts.append(' ')
 
     def handle_endtag(self, tag):
         if tag in ('script', 'style', 'head', 'svg'):
             self.skip = max(0, self.skip - 1)
-        if tag in ('p', 'li', 'div', 'section', 'h1', 'h2', 'h3', 'td'):
+            return
+        if self.skip:
+            return
+        if self._table_depth > 0:
+            if tag in ('th', 'td'):
+                if self._table_depth == 1 and self._current_cell is not None:
+                    cell = ' '.join(''.join(self._current_cell).split())
+                    self._current_row.append(cell)
+                    self._current_cell = None
+                self.parts.append(' ')
+            elif tag == 'tr':
+                if self._table_depth == 1 and self._current_row is not None:
+                    if self._current_cell is not None:
+                        cell = ' '.join(''.join(self._current_cell).split())
+                        self._current_row.append(cell)
+                        self._current_cell = None
+                    if any(self._current_row):
+                        self._table_rows.append(self._current_row)
+                    self._current_row = None
+            elif tag == 'table':
+                self._table_depth -= 1
+                if self._table_depth == 0:
+                    if self._current_row is not None:
+                        if self._current_cell is not None:
+                            cell = ' '.join(''.join(self._current_cell).split())
+                            self._current_row.append(cell)
+                        if any(self._current_row):
+                            self._table_rows.append(self._current_row)
+                    lines = [' | '.join(row) for row in self._table_rows if any(row)]
+                    if lines:
+                        self.blocks.append({'text': '\n'.join(lines), 'block_type': 'table'})
+                    self._table_rows = []
+                    self._current_row = None
+                    self._current_cell = None
+            return
+        if tag in self.HEADING_TAGS:
+            self._flush_text_block()
+            self._heading_depth = max(0, self._heading_depth - 1)
+            self.parts.append(' ')
+        elif tag in ('p', 'li', 'div', 'section', 'td', 'blockquote', 'pre'):
+            self._flush_text_block()
             self.parts.append(' ')
 
     def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
+        if self.skip:
+            return
+        self.parts.append(data)
+        if self._table_depth > 0:
+            if self._current_cell is not None:
+                self._current_cell.append(data)
+            elif self._table_depth > 1:
+                return
+        else:
+            self._buf.append(data)
+
+    def close(self):
+        super().close()
+        if self._table_depth > 0:
+            if self._current_row is not None:
+                if self._current_cell is not None:
+                    cell = ' '.join(''.join(self._current_cell).split())
+                    self._current_row.append(cell)
+                if any(self._current_row):
+                    self._table_rows.append(self._current_row)
+            lines = [' | '.join(row) for row in self._table_rows if any(row)]
+            if lines:
+                self.blocks.append({'text': '\n'.join(lines), 'block_type': 'table'})
+            self._table_depth = 0
+            self._table_rows = []
+            self._current_row = None
+            self._current_cell = None
+        self._flush_text_block()
 
 
 def command(args, data=None, timeout=40):
@@ -85,7 +205,8 @@ def _sha256_source(source):
     return digest.hexdigest()
 
 
-def epub_sections(source):
+def _epub_parse_sections(source):
+    """Parse EPUB spine sections into (title, plain_sections, structured_blocks)."""
     zip_target = source if isinstance(source, (str, Path)) else io.BytesIO(source)
     with zipfile.ZipFile(zip_target) as archive:
         entries = archive.infolist()
@@ -105,6 +226,7 @@ def epub_sections(source):
         manifest = {node.attrib['id']: node.attrib['href'] for node in package.findall('./{*}manifest/{*}item')}
         title = package.find('./{*}metadata/{*}title')
         sections = []
+        block_sections = []
         for ref in package.findall('./{*}spine/{*}itemref'):
             if ref.get('linear') == 'no':
                 continue
@@ -114,27 +236,134 @@ def epub_sections(source):
             entry = posixpath.normpath(posixpath.join(posixpath.dirname(opf), unquote(link.path)))
             html = XHTML()
             html.feed(archive.read(entry).decode('utf-8-sig', errors='replace'))
+            html.close()
             sections.append(''.join(html.parts))
-        return (title.text or '') if title is not None else '', sections
+            block_sections.append(html.blocks)
+        return (title.text or '') if title is not None else '', sections, block_sections
+
+
+def epub_sections(source):
+    title, sections, _ = _epub_parse_sections(source)
+    return title, sections
+
+
+_TABLE_CAPTION_RE = re.compile(r'^(?:table|tabla)\s+\d+\b', re.IGNORECASE)
+_MULTI_COL_RE = re.compile(r'(?:\t|\s{2,})')
+_NUMERIC_TOKEN_RE = re.compile(r'[-+]?\d+(?:[.,]\d+)?%?')
+
+
+def _is_probable_pdf_table_block(block):
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if _TABLE_CAPTION_RE.match(lines[0]):
+        return True
+    if len(lines) < 3:
+        return False
+    col_lines = 0
+    numeric_col_lines = 0
+    for line in lines:
+        cols = [c for c in _MULTI_COL_RE.split(line) if c.strip()]
+        if len(cols) >= 3 or (len(cols) >= 2 and any(_NUMERIC_TOKEN_RE.search(c) for c in cols)):
+            col_lines += 1
+            if any(_NUMERIC_TOKEN_RE.search(c) for c in cols):
+                numeric_col_lines += 1
+    return col_lines >= 3 and numeric_col_lines >= 2
+
+
+def _append_sentence_fragments(result, page, text, *, heading=False):
+    for sentence in re.split(r'(?<=[.!?…])\s+', text):
+        while len(sentence) > 300:
+            split = sentence.rfind(' ', 120, 300)
+            split = 300 if split == -1 else split
+            item = dict(page=page, text=sentence[:split])
+            if heading:
+                item['heading'] = True
+            result.append(item)
+            sentence = sentence[split:].strip()
+        if sentence:
+            item = dict(page=page, text=sentence)
+            if heading:
+                item['heading'] = True
+            result.append(item)
+        if len(result) > 60000:
+            raise ValueError('El documento contiene demasiados fragmentos.')
+
+
+def _append_table_fragments(result, page, table_text, max_chars=2000):
+    lines = [line.rstrip() for line in table_text.splitlines() if line.strip()]
+    if not lines:
+        return
+    if len('\n'.join(lines)) <= max_chars:
+        result.append(dict(page=page, text='\n'.join(lines), block_type='table'))
+        if len(result) > 60000:
+            raise ValueError('El documento contiene demasiados fragmentos.')
+        return
+    header = lines[0]
+    chunk = [header]
+    size = len(header)
+    for line in lines[1:]:
+        add_len = len(line) + 1
+        if len(chunk) > 1 and size + add_len > max_chars:
+            result.append(dict(page=page, text='\n'.join(chunk), block_type='table'))
+            if len(result) > 60000:
+                raise ValueError('El documento contiene demasiados fragmentos.')
+            chunk = [header, line]
+            size = len(header) + add_len
+        else:
+            chunk.append(line)
+            size += add_len
+    if chunk:
+        result.append(dict(page=page, text='\n'.join(chunk), block_type='table'))
+        if len(result) > 60000:
+            raise ValueError('El documento contiene demasiados fragmentos.')
+
+
+def _fragments_from_blocks(block_sections):
+    result = []
+    for page, blocks in enumerate(block_sections, 1):
+        for block in blocks:
+            raw_text = block.get('text') or ''
+            if block.get('block_type') == 'table':
+                _append_table_fragments(result, page, raw_text)
+            else:
+                text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', raw_text)
+                text = ' '.join(text.split())
+                if text:
+                    _append_sentence_fragments(result, page, text, heading=bool(block.get('heading')))
+    if not result:
+        raise ValueError('El archivo no contiene texto legible.')
+    return result
 
 
 def fragments(sections, *, visual_pages=False):
     result = []
     for page, raw in enumerate(sections, 1):
+        if visual_pages:
+            raw_blocks = re.split(r'\n\s*\n+', raw)
+            page_start = len(result)
+            for block in raw_blocks:
+                if _is_probable_pdf_table_block(block):
+                    cleaned = '\n'.join(
+                        re.sub(r'(?:\t|[ ]{2,})', ' | ', line.strip())
+                        for line in block.splitlines() if line.strip()
+                    )
+                    _append_table_fragments(result, page, cleaned)
+                else:
+                    text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', block)
+                    text = ' '.join(text.split())
+                    if text:
+                        _append_sentence_fragments(result, page, text)
+            if len(result) == page_start:
+                result.append(dict(
+                    page=page,
+                    text='Esta página está disponible en vista de página y no contiene texto extraíble.',
+                ))
+            continue
         text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', raw)
         text = ' '.join(text.split())
-        if visual_pages and not text:
-            text = 'Esta página está disponible en vista de página y no contiene texto extraíble.'
-        for sentence in re.split(r'(?<=[.!?…])\s+', text):
-            while len(sentence) > 300:
-                split = sentence.rfind(' ', 120, 300)
-                split = 300 if split == -1 else split
-                result.append(dict(page=page, text=sentence[:split]))
-                sentence = sentence[split:].strip()
-            if sentence:
-                result.append(dict(page=page, text=sentence))
-            if len(result) > 60000:
-                raise ValueError('El documento contiene demasiados fragmentos.')
+        if text:
+            _append_sentence_fragments(result, page, text)
     if not result:
         raise ValueError('El archivo no contiene texto legible.')
     return result
@@ -152,16 +381,19 @@ def extract(name, source, *, book_id=None):
         if len(raw) > 8_000_000:
             raise ValueError('El texto extraído supera 8 MB.')
         sections = raw.decode().removesuffix('\f').split('\f')
+        parts = fragments(sections, visual_pages=True)
+        pages = len(sections)
     elif kind == 'epub':
         try:
-            title, sections = epub_sections(source)
+            title, sections, block_sections = _epub_parse_sections(source)
         except (KeyError, ET.ParseError, zipfile.BadZipFile, RuntimeError, OSError) as exc:
             raise ValueError('No se pudo abrir el EPUB.') from exc
+        parts = _fragments_from_blocks(block_sections)
+        pages = len(sections)
     else:
         raise ValueError('Elegí un PDF o EPUB válido.')
     digest = book_id if book_id is not None else _sha256_source(source)
-    return dict(id=digest, title=title or name, kind=kind,
-                parts=fragments(sections, visual_pages=kind == 'pdf'), pages=len(sections))
+    return dict(id=digest, title=title or name, kind=kind, parts=parts, pages=pages)
 
 
 def png_size(data):
@@ -277,6 +509,55 @@ def page_words(data, page, book_id=None):
                           text=match.group(5)))
     result = dict(width=width, height=height, words=words)
     return DEFAULT_PAGE_CACHE.put_words(cache_id, page, result, dpi=1500)
+
+
+def page_words_normalized(source, page, *, book_id=None):
+    """Palabras de la página con coords normalizadas 0.0..1.0 y número de línea."""
+    page_num = int(page)
+    layout = page_words(source, page_num, book_id=book_id)
+    width = layout.get('width')
+    height = layout.get('height')
+    raw_words = layout.get('words') or []
+    if not width or not height or width <= 0 or height <= 0 or not raw_words:
+        return dict(page=page_num, width=width, height=height, words=[])
+
+    # Sort top-to-bottom, left-to-right and assign 0-based visual line numbers.
+    ordered = sorted(
+        raw_words,
+        key=lambda w: ((w['yMin'] + w['yMax']) * 0.5, w['xMin']),
+    )
+    normalized = []
+    line_idx = -1
+    line_mid = None
+    line_h = None
+    for w in ordered:
+        x0 = float(w['xMin'])
+        y0 = float(w['yMin'])
+        x1 = float(w['xMax'])
+        y1 = float(w['yMax'])
+        h = max(0.0, y1 - y0)
+        mid = (y0 + y1) * 0.5
+        if line_mid is None or abs(mid - line_mid) > max(2.0, min(line_h, h or line_h) * 0.6):
+            line_idx += 1
+            line_mid = mid
+            line_h = h or 10.0
+        else:
+            line_mid = (line_mid + mid) * 0.5
+            line_h = max(line_h, h)
+        nx = max(0.0, min(1.0, x0 / width))
+        ny = max(0.0, min(1.0, y0 / height))
+        nw = max(0.0, min(1.0 - nx, (x1 - x0) / width))
+        nh = max(0.0, min(1.0 - ny, (y1 - y0) / height))
+        normalized.append(dict(
+            text=w['text'],
+            x=round(nx, 6),
+            y=round(ny, 6),
+            w=round(nw, 6),
+            h=round(nh, 6),
+            line=line_idx,
+        ))
+    normalized.sort(key=lambda item: (item['line'], item['x']))
+    return dict(page=page_num, width=width, height=height, words=normalized)
 
 
 def _norm_word(word):

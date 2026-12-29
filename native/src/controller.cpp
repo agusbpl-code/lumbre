@@ -47,8 +47,10 @@ QSettings readerSettings() {
 }
 
 bool validProvider(const QString &provider) {
-    return provider == QStringLiteral("mock") || provider == QStringLiteral("api")
-        || provider == QStringLiteral("chatgpt") || provider == QStringLiteral("ollama");
+    return provider == QStringLiteral("mock") || provider == QStringLiteral("ollama")
+        || provider == QStringLiteral("gemini") || provider == QStringLiteral("openai_compat")
+        || provider == QStringLiteral("local_cli") || provider == QStringLiteral("api")
+        || provider == QStringLiteral("chatgpt");
 }
 
 QString modelSetting(const QString &provider) {
@@ -422,6 +424,27 @@ int Controller::page() const {
     return m_parts.value(m_position).toMap().value(QStringLiteral("page")).toInt();
 }
 
+QString Controller::blockType() const {
+    return m_parts.value(m_position).toMap().value(QStringLiteral("block_type")).toString();
+}
+
+QVariantMap Controller::pageWords() const {
+    return m_pageWordsCache.value(page());
+}
+
+QVariantMap Controller::pageWordsFor(int pageNum) const {
+    return m_pageWordsCache.value(pageNum);
+}
+
+void Controller::clearTableSummary() {
+    setTableSummaryText({});
+}
+
+void Controller::seekBlockFragment(int fragmentIdx) {
+    if (fragmentIdx >= 0 && fragmentIdx < m_parts.size())
+        seek(fragmentIdx);
+}
+
 void Controller::start() {
     if (m_starting || m_ready)
         return;
@@ -480,6 +503,14 @@ void Controller::stopServer() {
     if (m_searchReply) {
         m_searchReply->abort();
         m_searchReply = nullptr;
+    }
+    if (m_pageBlocksReply) {
+        m_pageBlocksReply->abort();
+        m_pageBlocksReply = nullptr;
+    }
+    if (m_tableSummaryReply) {
+        m_tableSummaryReply->abort();
+        m_tableSummaryReply = nullptr;
     }
     abortPrefetchReplies(this);
     if (m_progressDirty && m_ready)
@@ -643,6 +674,9 @@ void Controller::openBook(const QString &id) {
     abortPrefetchReplies(this);
     m_prefetchedPages.clear();
     m_inflightPages.clear();
+    clearPageCaches();
+    resetTableSummaryState();
+    setTableSummaryText({});
     if (m_pageImageCache)
         m_pageImageCache->clear();
     m_jumpStack.clear();
@@ -719,8 +753,16 @@ void Controller::loadBook(const QString &id) {
         QVariantList loaded;
         for (const QJsonValue &part : parts) {
             const QJsonObject object = part.toObject();
-            loaded.append(QVariantMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
-                                      {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}});
+            QString bType = object.value(QStringLiteral("block_type")).toString();
+            if (bType.isEmpty())
+                bType = object.value(QStringLiteral("blockType")).toString();
+            if (bType.isEmpty())
+                bType = object.value(QStringLiteral("type")).toString();
+            QVariantMap partMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
+                                {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}};
+            if (!bType.isEmpty())
+                partMap.insert(QStringLiteral("block_type"), bType.toLower());
+            loaded.append(partMap);
         }
         setBookId(id);
         setTitle(book.value(QStringLiteral("title")).toString());
@@ -756,6 +798,9 @@ void Controller::loadBook(const QString &id) {
         m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
         m_lastStatsPage = page();
         setMode(QStringLiteral("paused"));
+        refreshPageBlocks(page());
+        if (m_format == QStringLiteral("pdf") && !m_textView)
+            fetchPageWords(page());
         if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
             m_narrationBook = id;
             if (book.value(QStringLiteral("narrationSaved")).toBool())
@@ -933,6 +978,7 @@ void Controller::setVoiceMode(const QString &mode) {
     cancelConversation(false);
     if (m_mode == QStringLiteral("reading"))
         setMode(QStringLiteral("paused"));
+    resetTableSummaryState();
     ++m_revision;
     m_voiceMode = mode;
     readerSettings().setValue(QStringLiteral("voiceMode"), mode);
@@ -1093,6 +1139,7 @@ void Controller::pause() {
     if (m_mode != QStringLiteral("reading"))
         return;
     setMode(QStringLiteral("paused"));
+    resetTableSummaryState();
     // A reply still on its way belongs to the reading that just ended.
     ++m_revision;
     if (m_speech) {
@@ -1112,6 +1159,8 @@ void Controller::seek(int position) {
         && m_conversationState != QStringLiteral("off"))
         cancelConversation(true);
     const bool reading = m_mode == QStringLiteral("reading");
+    resetTableSummaryState();
+    m_lastSummarizedTablePos = -1;
     setPosition(target);
     m_prepareIndex = target;
     ++m_revision;
@@ -1141,9 +1190,31 @@ void Controller::requestNarration() {
     if (spoken.isEmpty())
         return;
 
+    if (m_mode == QStringLiteral("reading")
+        && blockType() == QStringLiteral("table")
+        && m_lastSummarizedTablePos != m_position) {
+        startTableSummary(m_position);
+        return;
+    }
+
+    requestSpeakText(spoken, revision);
+}
+
+void Controller::requestSpeakText(const QString &spoken, int revision) {
+    if (spoken.isEmpty())
+        return;
+
     if (m_speech)
         m_speech->abort();
-    QNetworkReply *reply = postNarration(QStringLiteral("/speak"), m_position, {});
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/speak"))));
+    request.setTransferTimeout(m_voiceMode == QStringLiteral("local") ? 15000 : 60000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QJsonObject payload{{QStringLiteral("id"), m_bookId},
+                              {QStringLiteral("position"), m_position},
+                              {QStringLiteral("voiceMode"), m_voiceMode},
+                              {QStringLiteral("text"), spoken}};
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
     m_speech = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
         reply->deleteLater();
@@ -1178,6 +1249,93 @@ void Controller::requestNarration() {
         setAudioSource(QUrl::fromLocalFile(m_audioPath));
         emit audioRequested(m_audioSource);
     });
+}
+
+void Controller::startTableSummary(int position) {
+    resetTableSummaryState();
+    m_lastSummarizedTablePos = position;
+    m_tableSummaryPhase = TableSummaryPhase::Intro;
+    m_tableSummaryPosition = position;
+    m_tableSummaryReady = false;
+    m_pendingTableSummary.clear();
+    setTableSummaryText(tr("El agente le resumirá la tabla…"));
+
+    const int revision = m_revision;
+    const QString book = m_bookId;
+    const QString path = QStringLiteral("/books/%1/table-summary")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(30000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QJsonObject payload{{QStringLiteral("id"), book},
+                              {QStringLiteral("fragment_idx"), position},
+                              {QStringLiteral("position"), position},
+                              {QStringLiteral("page"), page()},
+                              {QStringLiteral("text"), text()},
+                              {QStringLiteral("provider"), m_provider},
+                              {QStringLiteral("model"), m_selectedModel}};
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_tableSummaryReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, revision, book, position] {
+        reply->deleteLater();
+        if (m_tableSummaryReply == reply)
+            m_tableSummaryReply = nullptr;
+        if (revision != m_revision || book != m_bookId || position != m_tableSummaryPosition
+            || m_mode != QStringLiteral("reading"))
+            return;
+        const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
+        const QString summary = QJsonDocument::fromJson(body).object()
+                                    .value(QStringLiteral("summary")).toString().trimmed();
+        if (reply->error() != QNetworkReply::NoError || summary.isEmpty()) {
+            const bool waiting = (m_tableSummaryPhase == TableSummaryPhase::WaitingForSummary);
+            setTableSummaryText({});
+            if (waiting) {
+                resetTableSummaryState();
+                requestSpeakText(text(), m_revision);
+            } else {
+                // Keep Intro phase active so audioFinished() falls back to reading
+                // the raw table fragment after the intro finishes.
+                m_pendingTableSummary.clear();
+                m_tableSummaryReady = false;
+            }
+            return;
+        }
+        m_pendingTableSummary = summary;
+        m_tableSummaryReady = true;
+        setTableSummaryText(summary);
+        if (m_tableSummaryPhase == TableSummaryPhase::WaitingForSummary)
+            speakPendingTableSummary(m_revision);
+    });
+
+    requestSpeakText(tr("El agente le resumirá la tabla."), revision);
+}
+
+void Controller::speakPendingTableSummary(int revision) {
+    if (!m_tableSummaryReady || m_pendingTableSummary.isEmpty())
+        return;
+    const QString summary = m_pendingTableSummary;
+    m_tableSummaryPhase = TableSummaryPhase::SpeakingSummary;
+    requestSpeakText(summary, revision);
+}
+
+void Controller::setTableSummaryText(const QString &text) {
+    if (m_tableSummaryText == text)
+        return;
+    m_tableSummaryText = text;
+    emit tableSummaryTextChanged();
+}
+
+void Controller::resetTableSummaryState() {
+    if (m_tableSummaryReply) {
+        QNetworkReply *stale = m_tableSummaryReply;
+        m_tableSummaryReply = nullptr;
+        stale->abort();
+    }
+    m_tableSummaryPhase = TableSummaryPhase::None;
+    m_tableSummaryReady = false;
+    m_pendingTableSummary.clear();
+    m_tableSummaryPosition = -1;
 }
 
 QNetworkReply *Controller::postNarration(const QString &path, int index, const QString &mode) {
@@ -1324,6 +1482,24 @@ void Controller::audioFinished() {
         return;
     ++m_revision;
     clearAudio();
+    if (m_tableSummaryPhase == TableSummaryPhase::Intro) {
+        if (m_tableSummaryReady && !m_pendingTableSummary.isEmpty()) {
+            speakPendingTableSummary(m_revision);
+            return;
+        }
+        if (m_tableSummaryReply) {
+            m_tableSummaryPhase = TableSummaryPhase::WaitingForSummary;
+            return;
+        }
+        // Summary already failed during intro: fall back to reading the table fragment normally.
+        resetTableSummaryState();
+        setTableSummaryText({});
+        requestSpeakText(text(), m_revision);
+        return;
+    }
+    if (m_tableSummaryPhase == TableSummaryPhase::SpeakingSummary) {
+        resetTableSummaryState();
+    }
     if (m_position + 1 < m_parts.size()) {
         setPosition(m_position + 1);
         requestNarration();
@@ -1344,6 +1520,7 @@ void Controller::audioFailed() {
     if (m_mode != QStringLiteral("reading"))
         return;
     setMode(QStringLiteral("paused"));
+    resetTableSummaryState();
     ++m_revision;
     clearAudio();
     setError(tr("No se pudo reproducir la voz."));
@@ -1875,27 +2052,36 @@ void Controller::setTitle(const QString &title) {
 
 void Controller::setParts(const QVariantList &parts) {
     m_parts = parts;
+    clearPageCaches();
     emit sizeChanged();
     emit textChanged();
     emit pageChanged();
+    rebuildPageTextAndRange();
 }
 
 void Controller::setPosition(int position) {
     if (m_position == position)
         return;
+    const int oldPage = page();
     m_position = position;
+    const int newPage = page();
     emit positionChanged();
     emit textChanged();
     emit pageChanged();
-    setPageImageUrl(pageUrlFor(page()));
-    const int newPage = page();
+    setPageImageUrl(pageUrlFor(newPage));
+    if (newPage != oldPage || m_pageBlocksPage != newPage)
+        refreshPageBlocks(newPage);
+    else
+        rebuildPageTextAndRange();
     if (newPage != m_lastStatsPage) {
         m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
         m_lastStatsPage = newPage;
     }
     scheduleProgressSave();
-    if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
-        requestHighlight(page(), m_position);
+    if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty()) {
+        requestHighlight(newPage, m_position);
+        fetchPageWords(newPage);
+    }
 }
 
 void Controller::setPages(int pages) {
@@ -1940,10 +2126,13 @@ void Controller::setTextView(bool textView) {
     m_textView = textView;
     emit textViewChanged();
     if (m_format == QStringLiteral("pdf") && !m_parts.isEmpty()) {
-        if (textView)
+        if (textView) {
             setHighlight(QStringLiteral("{\"locatable\":false}"));
-        else
+            refreshPageBlocks(page());
+        } else {
             requestHighlight(page(), m_position);
+            fetchPageWords(page());
+        }
     }
 }
 
@@ -2512,8 +2701,16 @@ void Controller::restoreBackup(const QString &srcPath) {
                 loaded.reserve(parts.size());
                 for (const QJsonValue &part : parts) {
                     const QJsonObject object = part.toObject();
-                    loaded.append(QVariantMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
-                                              {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}});
+                    QString bType = object.value(QStringLiteral("block_type")).toString();
+                    if (bType.isEmpty())
+                        bType = object.value(QStringLiteral("blockType")).toString();
+                    if (bType.isEmpty())
+                        bType = object.value(QStringLiteral("type")).toString();
+                    QVariantMap partMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
+                                        {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}};
+                    if (!bType.isEmpty())
+                        partMap.insert(QStringLiteral("block_type"), bType.toLower());
+                    loaded.append(partMap);
                 }
                 setTitle(book.value(QStringLiteral("title")).toString());
                 setPages(qMax(1, book.value(QStringLiteral("pages")).toInt(1)));
@@ -2532,6 +2729,9 @@ void Controller::restoreBackup(const QString &srcPath) {
                 m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
                 m_lastStatsPage = page();
                 setMode(QStringLiteral("paused"));
+                refreshPageBlocks(page());
+                if (m_format == QStringLiteral("pdf") && !m_textView)
+                    fetchPageWords(page());
                 if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
                     m_narrationBook = targetBookId;
                     if (book.value(QStringLiteral("narrationSaved")).toBool())
@@ -2955,6 +3155,45 @@ void Controller::addAnnotationRange(int startIdx, int endIdx, const QString &not
     });
 }
 
+void Controller::addAnnotationQuote(const QString &quote, const QString &note, const QString &color, int targetPage, const QString &rectJson) {
+    QString trimmedQuote = quote.trimmed();
+    if (!m_ready || m_bookId.isEmpty() || trimmedQuote.isEmpty())
+        return;
+    constexpr int maxQuoteChars = 4000;
+    if (trimmedQuote.size() > maxQuoteChars)
+        trimmedQuote.truncate(maxQuoteChars);
+    const QString id = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QString safeColor = color.isEmpty() ? QStringLiteral("yellow") : color;
+    QJsonObject payload{
+        {QStringLiteral("fragment_idx"), m_position},
+        {QStringLiteral("page"), targetPage > 0 ? targetPage : page()},
+        {QStringLiteral("quote"), trimmedQuote},
+        {QStringLiteral("note"), note.trimmed()},
+        {QStringLiteral("color"), safeColor},
+        {QStringLiteral("source"), QStringLiteral("user")}
+    };
+    const QString trimmedRect = rectJson.trimmed();
+    if (!trimmedRect.isEmpty())
+        payload.insert(QStringLiteral("rect_json"), trimmedRect);
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo guardar la nota."));
+            return;
+        }
+        refreshAnnotations();
+    });
+}
+
 void Controller::updateAnnotation(const QString &id, const QString &note, const QString &color) {
     if (!m_ready || m_bookId.isEmpty() || id.isEmpty())
         return;
@@ -3316,5 +3555,371 @@ void Controller::importBook(const QString &path) {
         setError({});
         refreshLibrary();
         openBook(id);
+    });
+}
+
+void Controller::clearPageCaches() {
+    if (m_pageBlocksReply) {
+        QNetworkReply *stale = m_pageBlocksReply;
+        m_pageBlocksReply = nullptr;
+        stale->abort();
+    }
+    m_pageBlocksCache.clear();
+    m_inflightPageBlocks.clear();
+    m_pageBlocks.clear();
+    m_pageBlocksPage = 0;
+    m_pageText.clear();
+    m_blockSpans.clear();
+    m_activeFragmentStart = -1;
+    m_activeFragmentEnd = -1;
+    m_activeFragmentDocPos = 0;
+    m_pageWordsCache.clear();
+    m_inflightPageWords.clear();
+    emit pageBlocksChanged();
+    emit activeFragmentRangeChanged();
+    emit pageWordsChanged();
+}
+
+QVariantList Controller::fallbackBlocksForPage(int pageNum) const {
+    QVariantList blocks;
+    if (m_parts.isEmpty())
+        return blocks;
+    const int targetPage = pageNum > 0 ? pageNum : 1;
+    for (int i = 0; i < m_parts.size(); ++i) {
+        const QVariantMap part = m_parts.at(i).toMap();
+        const int p = part.value(QStringLiteral("page")).toInt();
+        const int partPage = p > 0 ? p : 1;
+        if (partPage != targetPage)
+            continue;
+        const QString partText = part.value(QStringLiteral("text")).toString();
+        if (partText.trimmed().isEmpty())
+            continue;
+        QString bType = part.value(QStringLiteral("block_type")).toString();
+        if (bType.isEmpty())
+            bType = QStringLiteral("p");
+        blocks.append(QVariantMap{
+            {QStringLiteral("type"), bType},
+            {QStringLiteral("text"), partText},
+            {QStringLiteral("fragment_idx"), i}
+        });
+    }
+    if (blocks.isEmpty() && m_position >= 0 && m_position < m_parts.size()) {
+        const QVariantMap part = m_parts.at(m_position).toMap();
+        const QString partText = part.value(QStringLiteral("text")).toString();
+        if (!partText.isEmpty()) {
+            blocks.append(QVariantMap{
+                {QStringLiteral("type"), QStringLiteral("p")},
+                {QStringLiteral("text"), partText},
+                {QStringLiteral("fragment_idx"), m_position}
+            });
+        }
+    }
+    return blocks;
+}
+
+void Controller::refreshPageBlocks(int pageNum) {
+    if (m_parts.isEmpty()) {
+        m_pageBlocks.clear();
+        m_pageBlocksPage = 0;
+        rebuildPageTextAndRange();
+        return;
+    }
+    const int targetPage = pageNum > 0 ? pageNum : 1;
+    if (m_pageBlocksCache.contains(targetPage)) {
+        m_pageBlocks = m_pageBlocksCache.value(targetPage);
+        m_pageBlocksPage = targetPage;
+        rebuildPageTextAndRange();
+        return;
+    }
+
+    // Immediate fallback from loaded parts so the full page renders with zero delay.
+    m_pageBlocks = fallbackBlocksForPage(targetPage);
+    m_pageBlocksPage = targetPage;
+    rebuildPageTextAndRange();
+
+    if (!m_ready || m_bookId.isEmpty() || m_inflightPageBlocks.contains(targetPage))
+        return;
+    const QString book = m_bookId;
+    m_inflightPageBlocks.insert(targetPage);
+    const QString path = QStringLiteral("/books/%1/page/%2/blocks")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)))
+        .arg(targetPage);
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    if (m_pageBlocksReply) {
+        QNetworkReply *stale = m_pageBlocksReply;
+        m_pageBlocksReply = nullptr;
+        stale->abort();
+    }
+    m_pageBlocksReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, targetPage] {
+        reply->deleteLater();
+        if (m_pageBlocksReply == reply)
+            m_pageBlocksReply = nullptr;
+        if (!m_ready || book != m_bookId)
+            return;
+        m_inflightPageBlocks.remove(targetPage);
+        if (reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonArray arr = doc.isArray()
+            ? doc.array()
+            : doc.object().value(QStringLiteral("blocks")).toArray();
+        if (arr.isEmpty())
+            return;
+        QVariantList loaded;
+        loaded.reserve(arr.size());
+        for (const QJsonValue &entry : arr) {
+            if (!entry.isObject())
+                continue;
+            const QJsonObject obj = entry.toObject();
+            const QString bText = obj.value(QStringLiteral("text")).toString();
+            if (bText.trimmed().isEmpty())
+                continue;
+            QString bType = obj.value(QStringLiteral("type")).toString();
+            if (bType.isEmpty())
+                bType = obj.value(QStringLiteral("kind")).toString();
+            if (bType.isEmpty())
+                bType = obj.value(QStringLiteral("block_type")).toString();
+            if (bType.isEmpty())
+                bType = QStringLiteral("p");
+            int fragIdx = -1;
+            if (obj.contains(QStringLiteral("fragment_idx")))
+                fragIdx = obj.value(QStringLiteral("fragment_idx")).toInt(-1);
+            else if (obj.contains(QStringLiteral("idx")))
+                fragIdx = obj.value(QStringLiteral("idx")).toInt(-1);
+            else if (obj.contains(QStringLiteral("position")))
+                fragIdx = obj.value(QStringLiteral("position")).toInt(-1);
+            else if (obj.contains(QStringLiteral("index")))
+                fragIdx = obj.value(QStringLiteral("index")).toInt(-1);
+            const int level = obj.value(QStringLiteral("level")).toInt(
+                obj.value(QStringLiteral("heading_level")).toInt(0));
+            QVariantMap block{
+                {QStringLiteral("type"), bType.toLower()},
+                {QStringLiteral("text"), bText},
+                {QStringLiteral("fragment_idx"), fragIdx}
+            };
+            if (level > 0)
+                block.insert(QStringLiteral("level"), level);
+            loaded.append(block);
+        }
+        if (loaded.isEmpty())
+            return;
+        m_pageBlocksCache.insert(targetPage, loaded);
+        if (page() == targetPage || (page() <= 0 && targetPage == 1)) {
+            m_pageBlocks = loaded;
+            m_pageBlocksPage = targetPage;
+            rebuildPageTextAndRange();
+        }
+    });
+}
+
+void Controller::rebuildPageTextAndRange() {
+    QString assembled;
+    QList<BlockSpan> spans;
+    spans.reserve(m_pageBlocks.size());
+    int docOffset = 0;
+    for (int i = 0; i < m_pageBlocks.size(); ++i) {
+        const QVariantMap block = m_pageBlocks.at(i).toMap();
+        const QString bText = block.value(QStringLiteral("text")).toString();
+        if (!assembled.isEmpty())
+            assembled += QStringLiteral("\n\n");
+        const int start = assembled.size();
+        assembled += bText;
+        const int end = assembled.size();
+        const int docStart = docOffset;
+        const int docEnd = docOffset + bText.size();
+        docOffset = docEnd + 1;
+        bool okIdx = false;
+        const int fragIdx = block.value(QStringLiteral("fragment_idx")).toInt(&okIdx);
+        spans.append(BlockSpan{start, end, docStart, docEnd, okIdx ? fragIdx : -1});
+    }
+
+    int activeStart = -1;
+    int activeEnd = -1;
+    int activeDocPos = 0;
+    const QString frag = text();
+    const QString trimmedFrag = frag.trimmed();
+
+    if (!trimmedFrag.isEmpty() && !assembled.isEmpty()) {
+        // 1. Prefer an explicit block mapped to m_position.
+        for (const BlockSpan &span : spans) {
+            if (span.fragmentIdx == m_position) {
+                const QString slice = assembled.mid(span.start, span.end - span.start);
+                const int local = slice.indexOf(trimmedFrag);
+                if (local >= 0) {
+                    activeStart = span.start + local;
+                    activeEnd = activeStart + trimmedFrag.size();
+                    activeDocPos = span.docStart + local;
+                } else {
+                    activeStart = span.start;
+                    activeEnd = span.end;
+                    activeDocPos = span.docStart;
+                }
+                break;
+            }
+        }
+        // 2. Fallback: sequential match across parts on the same page so duplicate
+        // sentences still highlight the exact occurrence belonging to m_position.
+        if (activeStart < 0) {
+            const int curPage = page() > 0 ? page() : 1;
+            int searchFrom = 0;
+            for (int i = 0; i < m_parts.size(); ++i) {
+                const QVariantMap part = m_parts.at(i).toMap();
+                const int p = part.value(QStringLiteral("page")).toInt();
+                if ((p > 0 ? p : 1) != curPage)
+                    continue;
+                const QString pText = part.value(QStringLiteral("text")).toString().trimmed();
+                if (pText.isEmpty())
+                    continue;
+                const int found = assembled.indexOf(pText, searchFrom);
+                if (found >= 0) {
+                    if (i == m_position) {
+                        activeStart = found;
+                        activeEnd = found + pText.size();
+                        break;
+                    }
+                    searchFrom = found + pText.size();
+                } else if (i == m_position) {
+                    break;
+                }
+            }
+        }
+        // 3. Final fallback: first occurrence (exact, then case-insensitive).
+        if (activeStart < 0) {
+            int found = assembled.indexOf(trimmedFrag);
+            if (found < 0)
+                found = assembled.indexOf(trimmedFrag, 0, Qt::CaseInsensitive);
+            if (found >= 0) {
+                activeStart = found;
+                activeEnd = found + trimmedFrag.size();
+            }
+        }
+        // Compute doc offset from character range if not already set from span.
+        if (activeStart >= 0 && activeDocPos == 0) {
+            for (const BlockSpan &span : spans) {
+                if (activeStart >= span.start && activeStart <= span.end) {
+                    activeDocPos = span.docStart + (activeStart - span.start);
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool textChangedFlag = (m_pageText != assembled);
+    const bool rangeChangedFlag = (m_activeFragmentStart != activeStart
+                                   || m_activeFragmentEnd != activeEnd
+                                   || m_activeFragmentDocPos != activeDocPos);
+    m_blockSpans = std::move(spans);
+    m_pageText = assembled;
+    m_activeFragmentStart = activeStart;
+    m_activeFragmentEnd = activeEnd;
+    m_activeFragmentDocPos = activeDocPos;
+    // Always emit pageBlocksChanged so QML refreshes rich text even if raw text matched.
+    emit pageBlocksChanged();
+    if (textChangedFlag || rangeChangedFlag)
+        emit activeFragmentRangeChanged();
+}
+
+QString Controller::pageRichText(const QString &textColor, const QString &highlightBg, const QString &mutedColor) const {
+    if (m_pageBlocks.isEmpty())
+        return {};
+    const QString safeText = textColor.isEmpty() ? QStringLiteral("#eaeaea") : textColor;
+    const QString safeHighlight = highlightBg.isEmpty() ? QStringLiteral("#3a4a63") : highlightBg;
+    const QString safeMuted = mutedColor.isEmpty() ? safeText : mutedColor;
+
+    QString html;
+    html.reserve(m_pageText.size() + 512);
+    html += QStringLiteral("<div style=\"color:%1;\">").arg(safeText);
+
+    for (int i = 0; i < m_pageBlocks.size(); ++i) {
+        const QVariantMap block = m_pageBlocks.at(i).toMap();
+        const QString bType = block.value(QStringLiteral("type")).toString().toLower();
+        const QString bText = block.value(QStringLiteral("text")).toString();
+        const int level = block.value(QStringLiteral("level")).toInt();
+        const BlockSpan span = (i < m_blockSpans.size()) ? m_blockSpans.at(i) : BlockSpan{};
+
+        QString inner;
+        const bool hasOverlap = (m_activeFragmentStart >= 0 && m_activeFragmentEnd > m_activeFragmentStart
+                                 && m_activeFragmentStart < span.end && m_activeFragmentEnd > span.start);
+        if (hasOverlap) {
+            const int localStart = qMax(0, m_activeFragmentStart - span.start);
+            const int localEnd = qMin(int(bText.size()), m_activeFragmentEnd - span.start);
+            const QString before = bText.left(localStart).toHtmlEscaped();
+            const QString active = bText.mid(localStart, localEnd - localStart).toHtmlEscaped();
+            const QString after = bText.mid(localEnd).toHtmlEscaped();
+            inner = before
+                + QStringLiteral("<span style=\"background-color:%1;\">").arg(safeHighlight)
+                + active
+                + QStringLiteral("</span>")
+                + after;
+        } else {
+            inner = bText.toHtmlEscaped();
+        }
+        inner.replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+
+        if (bType == QStringLiteral("heading") || bType == QStringLiteral("title")
+            || bType == QStringLiteral("h1") || bType == QStringLiteral("h2")
+            || bType == QStringLiteral("h3") || bType == QStringLiteral("h4")) {
+            const int effLevel = level > 0 ? level
+                : (bType == QStringLiteral("h1") || bType == QStringLiteral("title") ? 1
+                   : (bType == QStringLiteral("h3") ? 3 : 2));
+            const QString tag = effLevel <= 1 ? QStringLiteral("h2")
+                : (effLevel == 2 ? QStringLiteral("h3") : QStringLiteral("h4"));
+            html += QStringLiteral("<%1 style=\"margin-top:12px;margin-bottom:8px;font-weight:bold;\">%2</%1>")
+                        .arg(tag, inner);
+        } else if (bType == QStringLiteral("quote") || bType == QStringLiteral("blockquote")) {
+            html += QStringLiteral("<p style=\"margin-left:18px;margin-top:8px;margin-bottom:10px;font-style:italic;color:%1;\">%2</p>")
+                        .arg(safeMuted, inner);
+        } else if (bType == QStringLiteral("table")) {
+            html += QStringLiteral("<p style=\"margin-top:10px;margin-bottom:10px;font-family:monospace;color:%1;\">%2</p>")
+                        .arg(safeMuted, inner);
+        } else if (bType == QStringLiteral("code") || bType == QStringLiteral("pre")) {
+            html += QStringLiteral("<p style=\"margin-top:8px;margin-bottom:10px;font-family:monospace;\">%1</p>")
+                        .arg(inner);
+        } else if (bType == QStringLiteral("list") || bType == QStringLiteral("li")) {
+            html += QStringLiteral("<p style=\"margin-left:14px;margin-top:2px;margin-bottom:6px;\">&bull; %1</p>")
+                        .arg(inner);
+        } else {
+            html += QStringLiteral("<p style=\"margin-top:0px;margin-bottom:14px;\">%1</p>").arg(inner);
+        }
+    }
+    html += QStringLiteral("</div>");
+    return html;
+}
+
+void Controller::fetchPageWords(int pageNum) {
+    if (!m_ready || m_bookId.isEmpty() || m_format != QStringLiteral("pdf"))
+        return;
+    const int targetPage = pageNum > 0 ? pageNum : 1;
+    if (m_pageWordsCache.contains(targetPage)) {
+        emit pageWordsChanged();
+        return;
+    }
+    if (m_inflightPageWords.contains(targetPage))
+        return;
+    const QString book = m_bookId;
+    m_inflightPageWords.insert(targetPage);
+    const QString path = QStringLiteral("/books/%1/page/%2/words")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)))
+        .arg(targetPage);
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, targetPage] {
+        reply->deleteLater();
+        if (!m_ready || book != m_bookId)
+            return;
+        m_inflightPageWords.remove(targetPage);
+        if (reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonArray words = obj.value(QStringLiteral("words")).toArray();
+        if (words.isEmpty())
+            return;
+        QVariantMap layout = obj.toVariantMap();
+        m_pageWordsCache.insert(targetPage, layout);
+        emit pageWordsChanged();
     });
 }

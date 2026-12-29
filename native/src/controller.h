@@ -9,6 +9,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QDesktopServices>
+#include <QHash>
 #include <memory>
 
 #include "pageimageprovider.h"
@@ -111,6 +112,17 @@ class Controller : public QObject {
     Q_PROPERTY(QString syncStatus READ syncStatus NOTIFY syncPanelChanged)
     Q_PROPERTY(bool asking READ asking NOTIFY askingChanged)
 
+    // Full paginated page blocks (EPUB/text view) with exact active-fragment range.
+    Q_PROPERTY(QVariantList pageBlocks READ pageBlocks NOTIFY pageBlocksChanged)
+    Q_PROPERTY(QString pageText READ pageText NOTIFY pageBlocksChanged)
+    Q_PROPERTY(int activeFragmentStart READ activeFragmentStart NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(int activeFragmentEnd READ activeFragmentEnd NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(int activeFragmentDocPos READ activeFragmentDocPos NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(QString blockType READ blockType NOTIFY textChanged)
+    Q_PROPERTY(QString tableSummaryText READ tableSummaryText NOTIFY tableSummaryTextChanged)
+    // PDF word boxes for freehand mouse selection on the rendered page.
+    Q_PROPERTY(QVariantMap pageWords READ pageWords NOTIFY pageWordsChanged)
+
 public:
     explicit Controller(QObject *parent = nullptr);
     ~Controller() override;
@@ -191,6 +203,18 @@ public:
     QVariantMap readingStats() const { return m_readingStats; }
     QString syncStatus() const { return m_syncStatus; }
     bool asking() const { return m_asking; }
+    QVariantList pageBlocks() const { return m_pageBlocks; }
+    QString pageText() const { return m_pageText; }
+    int activeFragmentStart() const { return m_activeFragmentStart; }
+    int activeFragmentEnd() const { return m_activeFragmentEnd; }
+    int activeFragmentDocPos() const { return m_activeFragmentDocPos; }
+    QString blockType() const;
+    QString tableSummaryText() const { return m_tableSummaryText; }
+    QVariantMap pageWords() const;
+    Q_INVOKABLE QVariantMap pageWordsFor(int pageNum) const;
+    Q_INVOKABLE QString pageRichText(const QString &textColor, const QString &highlightBg, const QString &mutedColor = QString()) const;
+    Q_INVOKABLE void clearTableSummary();
+    Q_INVOKABLE void seekBlockFragment(int fragmentIdx);
     PageImageCache *pageImageCache() { return m_pageImageCache.get(); }
     void setImageProviderRegistered(bool registered) { m_imageProviderRegistered = registered; }
 
@@ -222,6 +246,7 @@ public:
     Q_INVOKABLE QString rangeText(int startIdx, int endIdx) const;
     Q_INVOKABLE void addAnnotation(const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
     Q_INVOKABLE void addAnnotationRange(int startIdx, int endIdx, const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void addAnnotationQuote(const QString &quote, const QString &note = QString(), const QString &color = QStringLiteral("yellow"), int targetPage = -1, const QString &rectJson = QString());
     Q_INVOKABLE void updateAnnotation(const QString &id, const QString &note, const QString &color);
     Q_INVOKABLE void deleteAnnotation(const QString &id);
     Q_INVOKABLE void exportAnnotationsMarkdown();
@@ -320,6 +345,10 @@ signals:
     void backupChanged();
     void syncPanelChanged();
     void askingChanged();
+    void pageBlocksChanged();
+    void activeFragmentRangeChanged();
+    void pageWordsChanged();
+    void tableSummaryTextChanged();
 
 private:
     void readReadiness();
@@ -336,6 +365,16 @@ private:
     void executeActions(const QJsonArray &actions);
     void persistPlaybackSpeed(double rate);
     void requestNarration();
+    void requestSpeakText(const QString &spoken, int revision);
+    void startTableSummary(int position);
+    void speakPendingTableSummary(int revision);
+    void setTableSummaryText(const QString &text);
+    void resetTableSummaryState();
+    void refreshPageBlocks(int pageNum);
+    void rebuildPageTextAndRange();
+    void fetchPageWords(int pageNum);
+    void clearPageCaches();
+    QVariantList fallbackBlocksForPage(int pageNum) const;
     void pumpNarration();
     void resetNarration();
     QNetworkReply *postNarration(const QString &path, int index, const QString &mode);
@@ -475,6 +514,33 @@ private:
     QVariantMap m_readingStats;
     QString m_syncStatus;
     bool m_asking = false;
+    QVariantList m_pageBlocks;
+    int m_pageBlocksPage = 0;
+    QString m_pageText;
+    struct BlockSpan {
+        int start = 0;
+        int end = 0;
+        int docStart = 0;
+        int docEnd = 0;
+        int fragmentIdx = -1;
+    };
+    QList<BlockSpan> m_blockSpans;
+    int m_activeFragmentStart = -1;
+    int m_activeFragmentEnd = -1;
+    int m_activeFragmentDocPos = 0;
+    QHash<int, QVariantList> m_pageBlocksCache;
+    QSet<int> m_inflightPageBlocks;
+    QPointer<QNetworkReply> m_pageBlocksReply;
+    QHash<int, QVariantMap> m_pageWordsCache;
+    QSet<int> m_inflightPageWords;
+    enum class TableSummaryPhase { None, Intro, WaitingForSummary, SpeakingSummary };
+    TableSummaryPhase m_tableSummaryPhase = TableSummaryPhase::None;
+    QString m_tableSummaryText;
+    QString m_pendingTableSummary;
+    bool m_tableSummaryReady = false;
+    int m_tableSummaryPosition = -1;
+    int m_lastSummarizedTablePos = -1;
+    QPointer<QNetworkReply> m_tableSummaryReply;
     QVariantList m_annotations;
     QVariantList m_toc;
     QVariantList m_searchResults;

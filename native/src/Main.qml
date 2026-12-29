@@ -33,12 +33,22 @@ ApplicationWindow {
     property string editingNoteText: ""
     property string editingNoteColor: "yellow"
     property var annotationOverlaysModel: []
+    property bool selectionBarOpen: false
+    property bool selectionNoteMode: false
+    property string selectionQuote: ""
+    property int selectionPage: 1
+    property string selectionRectJson: ""
+    property real selectionAnchorX: 0
+    property real selectionAnchorY: 0
+    property var pdfSelectedRects: []
+    property int pdfSelectedPage: 0
     property Item priorFocusItem: null
     property bool commandStealsFocus: false
     property var commandCache: []
     property bool barControlsAvailable: false
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
+                                        || selectionNoteInput.activeFocus
                                         || win.editingNoteId.length > 0
                                         || library.popup.visible || goToPageDialog.opened
                                         || commandPaletteDialog.opened || libraryDialog.opened
@@ -144,6 +154,225 @@ ApplicationWindow {
         case "mono": return "monospace";
         default: return "sans-serif";
         }
+    }
+
+    function readingBgColor() {
+        return backend.readingTheme === "sepia" ? "#f4ecd8"
+             : (backend.readingTheme === "paper" ? "#faf9f5" : String(theme.background));
+    }
+
+    function readingTextColor() {
+        return backend.readingTheme === "sepia" ? "#3b2f1e"
+             : (backend.readingTheme === "paper" ? "#1f1f1d" : String(theme.foreground));
+    }
+
+    function readingMutedColor() {
+        return backend.readingTheme === "sepia" ? "#6b5a42"
+             : (backend.readingTheme === "paper" ? "#5a5a55" : String(theme.colors.muted || theme.foreground));
+    }
+
+    function blendHex(baseColor, overlayColor, alpha) {
+        const b = Qt.colorEqual(baseColor, baseColor) ? Qt.darker(baseColor, 1.0) : Qt.rgba(0.1, 0.1, 0.1, 1.0);
+        const o = Qt.darker(overlayColor, 1.0);
+        const r = Math.max(0, Math.min(255, Math.round((b.r * (1 - alpha) + o.r * alpha) * 255)));
+        const g = Math.max(0, Math.min(255, Math.round((b.g * (1 - alpha) + o.g * alpha) * 255)));
+        const bl = Math.max(0, Math.min(255, Math.round((b.b * (1 - alpha) + o.b * alpha) * 255)));
+        const hex = function(n) { return (n < 16 ? "0" : "") + n.toString(16); };
+        return "#" + hex(r) + hex(g) + hex(bl);
+    }
+
+    function readingHighlightBg() {
+        return win.blendHex(win.readingBgColor(), theme.accent, backend.readingTheme === "dark" ? 0.30 : 0.24);
+    }
+
+    function closeSelectionBar(clearNativeSelection) {
+        win.selectionBarOpen = false;
+        win.selectionNoteMode = false;
+        win.selectionQuote = "";
+        win.selectionRectJson = "";
+        win.pdfSelectedRects = [];
+        win.pdfSelectedPage = 0;
+        selectionNoteInput.text = "";
+        if (clearNativeSelection && fragment.selectedText.length > 0)
+            fragment.deselect();
+    }
+
+    function commitSelectionHighlight(color) {
+        const quote = win.selectionQuote.trim();
+        if (!quote.length) {
+            win.closeSelectionBar(true);
+            return;
+        }
+        const safeColor = color || win.selectedNoteColor || "yellow";
+        win.selectedNoteColor = safeColor;
+        backend.addAnnotationQuote(quote, "", safeColor, win.selectionPage, win.selectionRectJson);
+        win.closeSelectionBar(true);
+    }
+
+    function commitSelectionNote() {
+        const quote = win.selectionQuote.trim();
+        if (!quote.length) {
+            win.closeSelectionBar(true);
+            return;
+        }
+        backend.addAnnotationQuote(quote, selectionNoteInput.text, win.selectedNoteColor || "yellow",
+                                   win.selectionPage, win.selectionRectJson);
+        win.closeSelectionBar(true);
+    }
+
+    function askAboutSelection() {
+        const snippet = win.visualSnippet(win.selectionQuote, false, 180);
+        if (!snippet.length) {
+            win.closeSelectionBar(true);
+            return;
+        }
+        win.closeSelectionBar(true);
+        question.text = qsTr("Sobre este pasaje: «%1»\n").arg(snippet);
+        question.forceActiveFocus();
+        question.cursorPosition = question.text.length;
+    }
+
+    function scrollToActiveFragment() {
+        if (view.showingPdf || backend.activeFragmentStart < 0)
+            return;
+        if (backend.mode !== "reading" && !backend.followReader)
+            return;
+        const docPos = Math.max(0, Math.min(fragment.length, backend.activeFragmentDocPos));
+        const r = fragment.positionToRectangle(docPos);
+        const absY = view.pageMargin + reading.y + fragment.y + r.y;
+        const topSafe = view.contentY + 40;
+        const bottomSafe = view.contentY + view.height - 80;
+        if (absY < topSafe || absY > bottomSafe) {
+            const target = Math.max(0, Math.min(Math.max(0, view.contentHeight - view.height),
+                                                absY - Math.round(view.height * 0.30)));
+            view.smoothScrollTo(target);
+        }
+    }
+
+    function computePdfWordSelection(pageNum, nx0, ny0, nx1, ny1, targetW, targetH) {
+        const layout = backend.pageWordsFor(pageNum);
+        const words = (layout && layout.words) ? layout.words : [];
+        const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
+        const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
+        if (!words.length || targetW <= 0 || targetH <= 0)
+            return { quote: "", rects: [], rectJson: "" };
+
+        const minX = Math.min(nx0, nx1);
+        const maxX = Math.max(nx0, nx1);
+        const minY = Math.min(ny0, ny1);
+        const maxY = Math.max(ny0, ny1);
+
+        function normWord(w) {
+            // Backend /words returns normalized [0..1] { x, y, w, h, line, text }.
+            if (w.w !== undefined && w.h !== undefined) {
+                const x0 = Math.max(0, Math.min(1, Number(w.x || 0)));
+                const y0 = Math.max(0, Math.min(1, Number(w.y || 0)));
+                return {
+                    x0: x0,
+                    y0: y0,
+                    x1: Math.max(x0, Math.min(1, x0 + Number(w.w || 0))),
+                    y1: Math.max(y0, Math.min(1, y0 + Number(w.h || 0))),
+                    text: String(w.text || "")
+                };
+            }
+            // Fallback for raw pdftotext PDF-point boxes { xMin, yMin, xMax, yMax, text }.
+            const divW = lw > 0 ? lw : 1;
+            const divH = lh > 0 ? lh : 1;
+            const x0 = (w.xMin !== undefined ? Number(w.xMin) : Number(w.x || 0)) / divW;
+            const y0 = (w.yMin !== undefined ? Number(w.yMin) : Number(w.y || 0)) / divH;
+            const x1 = (w.xMax !== undefined ? Number(w.xMax) : (Number(w.x || 0) + Number(w.width || 0))) / divW;
+            const y1 = (w.yMax !== undefined ? Number(w.yMax) : (Number(w.y || 0) + Number(w.height || 0))) / divH;
+            return { x0: x0, y0: y0, x1: x1, y1: y1, text: String(w.text || "") };
+        }
+
+        function closestWordIndex(px, py) {
+            let best = -1;
+            let bestDist = 1e9;
+            for (let i = 0; i < words.length; ++i) {
+                const nw = normWord(words[i]);
+                const cx = px < nw.x0 ? nw.x0 - px : (px > nw.x1 ? px - nw.x1 : 0);
+                const cy = py < nw.y0 ? nw.y0 - py : (py > nw.y1 ? py - nw.y1 : 0);
+                const d = cx * cx + cy * cy * 4.0;
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        let selected = [];
+        const startIdx = closestWordIndex(nx0, ny0);
+        const endIdx = closestWordIndex(nx1, ny1);
+        const dragDistY = Math.abs(ny1 - ny0);
+        if (startIdx >= 0 && endIdx >= 0 && dragDistY > 0.025) {
+            const lo = Math.min(startIdx, endIdx);
+            const hi = Math.max(startIdx, endIdx);
+            for (let i = lo; i <= hi; ++i)
+                selected.push(normWord(words[i]));
+        } else {
+            for (let i = 0; i < words.length; ++i) {
+                const nw = normWord(words[i]);
+                if (nw.x1 >= minX && nw.x0 <= maxX && nw.y1 >= minY && nw.y0 <= maxY)
+                    selected.push(nw);
+            }
+        }
+        if (!selected.length)
+            return { quote: "", rects: [], rectJson: "" };
+
+        const tokens = [];
+        const lineRects = [];
+        let unionX0 = 1e9, unionY0 = 1e9, unionX1 = -1e9, unionY1 = -1e9;
+        let curLine = null;
+        for (let i = 0; i < selected.length; ++i) {
+            const w = selected[i];
+            if (w.text.length > 0)
+                tokens.push(w.text);
+            unionX0 = Math.min(unionX0, w.x0);
+            unionY0 = Math.min(unionY0, w.y0);
+            unionX1 = Math.max(unionX1, w.x1);
+            unionY1 = Math.max(unionY1, w.y1);
+            const cy = (w.y0 + w.y1) * 0.5;
+            if (curLine && Math.abs(cy - curLine.cy) < Math.max(0.014, (w.y1 - w.y0) * 0.75)
+                && w.x0 >= curLine.x0 - 0.02) {
+                curLine.x0 = Math.min(curLine.x0, w.x0);
+                curLine.y0 = Math.min(curLine.y0, w.y0);
+                curLine.x1 = Math.max(curLine.x1, w.x1);
+                curLine.y1 = Math.max(curLine.y1, w.y1);
+                curLine.cy = (curLine.y0 + curLine.y1) * 0.5;
+            } else {
+                curLine = { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, cy: cy };
+                lineRects.push(curLine);
+            }
+        }
+        const scaledRects = [];
+        for (let i = 0; i < lineRects.length; ++i) {
+            const lr = lineRects[i];
+            scaledRects.push({
+                x: lr.x0 * targetW,
+                y: lr.y0 * targetH,
+                width: Math.max(2, (lr.x1 - lr.x0) * targetW),
+                height: Math.max(2, (lr.y1 - lr.y0) * targetH)
+            });
+        }
+        const imgW = (layout.imageSize && layout.imageSize.width > 0) ? Number(layout.imageSize.width)
+                   : (pageImage.sourceSize.width > 0 ? Number(pageImage.sourceSize.width) : targetW);
+        const imgH = (layout.imageSize && layout.imageSize.height > 0) ? Number(layout.imageSize.height)
+                   : (pageImage.sourceSize.height > 0 ? Number(pageImage.sourceSize.height) : targetH);
+        const rectObj = {
+            locatable: true,
+            x: unionX0 * imgW,
+            y: unionY0 * imgH,
+            width: Math.max(1, (unionX1 - unionX0) * imgW),
+            height: Math.max(1, (unionY1 - unionY0) * imgH),
+            imageWidth: imgW,
+            imageHeight: imgH
+        };
+        return {
+            quote: tokens.join(" ").replace(/\s+/g, " ").trim(),
+            rects: scaledRects,
+            rectJson: JSON.stringify(rectObj)
+        };
     }
 
     function statusLabel(mode) {
@@ -497,6 +726,10 @@ ApplicationWindow {
             { label: qsTr("Enviar a Tablet"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("tablet"); } },
             { label: qsTr("Enviar a Kindle"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("kindle"); } },
             { label: qsTr("Sincronizar"), hint: "Sync", kind: "action", run: function() { backend.triggerSync(); } },
+            { label: qsTr("Página anterior"), hint: "←", kind: "action", run: function() { backend.previousPage(); } },
+            { label: qsTr("Página siguiente"), hint: "→", kind: "action", run: function() { backend.nextPage(); } },
+            { label: qsTr("Fragmento anterior"), hint: "Shift+←", kind: "action", run: function() { backend.previousPart(); } },
+            { label: qsTr("Fragmento siguiente"), hint: "Shift+→", kind: "action", run: function() { backend.nextPart(); } },
             { label: qsTr("Smart Jump"), hint: "Ctrl+J", kind: "action", run: function() { backend.smartJump(); } },
             { label: qsTr("Volver del salto"), hint: "Alt+←", kind: "action", run: function() { if (backend.canJumpBack) backend.jumpBack(); } },
             { label: qsTr("Avanzar salto"), hint: "Alt+→", kind: "action", run: function() { if (backend.canJumpForward) backend.jumpForward(); } },
@@ -582,10 +815,12 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+,"; onActivated: settingsDialog.opened ? settingsDialog.close() : settingsDialog.open() }
     Shortcut { sequence: "Space"; enabled: win.readerShortcuts; onActivated: backend.toggle() }
-    Shortcut { sequence: "Right"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
-    Shortcut { sequence: "Down"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
-    Shortcut { sequence: "Left"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
-    Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
+    Shortcut { sequence: "Right"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
+    Shortcut { sequence: "Left"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
+    Shortcut { sequence: "Shift+Right"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
+    Shortcut { sequence: "Shift+Left"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
+    Shortcut { sequence: "Down"; enabled: win.readerShortcuts; onActivated: view.smoothScroll(Math.max(120, Math.round(view.height * 0.25))) }
+    Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: view.smoothScroll(-Math.max(120, Math.round(view.height * 0.25))) }
     Shortcut { sequence: "PageDown"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
     Shortcut { sequence: "PageUp"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
     Shortcut { sequence: "Ctrl+PageDown"; enabled: win.readerShortcuts; onActivated: win.jumpChapter(1) }
@@ -649,9 +884,10 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.visualMode || win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
+        enabled: (win.selectionBarOpen || win.visualMode || win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
         onActivated: {
-            if (win.visualMode) win.visualMode = false
+            if (win.selectionBarOpen) win.closeSelectionBar(true)
+            else if (win.visualMode) win.visualMode = false
             else if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
             else if (win.studyOpen) win.studyOpen = false
@@ -885,9 +1121,9 @@ ApplicationWindow {
                 IconButton {
                     objectName: "previous"
                     glyph: "previous"
-                    text: qsTr("Fragmento anterior")
-                    enabled: backend.position > 0
-                    onClicked: backend.previousPart()
+                    text: qsTr("Página anterior")
+                    enabled: backend.page > 1
+                    onClicked: backend.previousPage()
                 }
 
                 Label {
@@ -943,9 +1179,9 @@ ApplicationWindow {
                 IconButton {
                     objectName: "next"
                     glyph: "next"
-                    text: qsTr("Fragmento siguiente")
-                    enabled: backend.position + 1 < backend.size
-                    onClicked: backend.nextPart()
+                    text: qsTr("Página siguiente")
+                    enabled: backend.page < backend.pages
+                    onClicked: backend.nextPage()
                 }
             }
         }
@@ -1106,10 +1342,10 @@ ApplicationWindow {
             spacing: 0
 
         Rectangle {
+            id: readerSurface
             Layout.fillWidth: true
             Layout.fillHeight: true
-            color: backend.readingTheme === "sepia" ? "#f4ecd8"
-                 : (backend.readingTheme === "paper" ? "#faf9f5" : theme.background)
+            color: win.readingBgColor()
 
         Flickable {
             id: view
@@ -1156,8 +1392,31 @@ ApplicationWindow {
             function pan(horizontal, vertical) {
                 const step = 40
                 cancelFlick()
+                smoothScrollAnim.stop()
                 contentX = Math.max(0, Math.min(contentWidth - width, contentX + horizontal * step))
                 contentY = Math.max(0, Math.min(contentHeight - height, contentY + vertical * step))
+            }
+
+            function smoothScrollTo(targetY) {
+                const maxY = Math.max(0, contentHeight - height)
+                const clamped = Math.max(0, Math.min(maxY, targetY))
+                cancelFlick()
+                smoothScrollAnim.stop()
+                smoothScrollAnim.from = contentY
+                smoothScrollAnim.to = clamped
+                smoothScrollAnim.start()
+            }
+
+            function smoothScroll(deltaY) {
+                smoothScrollTo(contentY + deltaY)
+            }
+
+            NumberAnimation {
+                id: smoothScrollAnim
+                target: view
+                property: "contentY"
+                duration: 140
+                easing.type: Easing.OutCubic
             }
 
             clip: true
@@ -1223,19 +1482,50 @@ ApplicationWindow {
                        : Math.min(maxTextWidth, view.width - 2 * y)
                 spacing: 20
 
-                Label {
+                TextEdit {
                     id: fragment
                     objectName: "fragment"
                     Layout.fillWidth: true
                     visible: !view.showingPdf
-                    text: backend.text.length > 0 ? backend.text : qsTr("Preparando el libro de muestra…")
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: backend.readingAlign === "justify" ? Text.AlignJustify : Text.AlignLeft
+                    readOnly: true
+                    selectByMouse: true
+                    persistentSelection: true
+                    wrapMode: TextEdit.Wrap
+                    textFormat: TextEdit.RichText
+                    text: {
+                        const _blocks = backend.pageBlocks;
+                        const _s = backend.activeFragmentStart;
+                        const _e = backend.activeFragmentEnd;
+                        const _th = backend.readingTheme;
+                        if (backend.size <= 0 || backend.pageText.length === 0)
+                            return qsTr("Preparando el libro de muestra…");
+                        return backend.pageRichText(win.readingTextColor(), win.readingHighlightBg(), win.readingMutedColor());
+                    }
+                    horizontalAlignment: backend.readingAlign === "justify" ? TextEdit.AlignJustify : TextEdit.AlignLeft
                     font.family: win.readingFontFamilyName(backend.readingFontFamily)
                     font.pixelSize: Math.round(backend.readingFontSize * view.zoom)
-                    lineHeight: backend.readingLineHeight
-                    color: backend.readingTheme === "sepia" ? "#3b2f1e"
-                         : (backend.readingTheme === "paper" ? "#1f1f1d" : theme.foreground)
+                    color: win.readingTextColor()
+                    selectionColor: theme.colors.selection || Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
+                    selectedTextColor: win.readingTextColor()
+                    onSelectedTextChanged: {
+                        if (view.showingPdf)
+                            return;
+                        const trimmed = selectedText.trim();
+                        if (trimmed.length > 0) {
+                            win.selectionQuote = trimmed;
+                            win.selectionPage = backend.page;
+                            win.selectionRectJson = "";
+                            win.pdfSelectedRects = [];
+                            const r = positionToRectangle(Math.min(selectionStart, selectionEnd));
+                            const pt = mapToItem(readerSurface, r.x, r.y);
+                            win.selectionAnchorX = pt.x;
+                            win.selectionAnchorY = pt.y;
+                            win.selectionBarOpen = true;
+                        } else if (!win.selectionNoteMode && win.pdfSelectedRects.length === 0) {
+                            win.selectionBarOpen = false;
+                            win.selectionQuote = "";
+                        }
+                    }
                 }
 
                 RowLayout {
@@ -1287,6 +1577,88 @@ ApplicationWindow {
                             onWidthChanged: win.refreshHighlightGeometry()
                             fillMode: Image.PreserveAspectFit
                         }
+
+                        // Live PDF drag-selected word boxes (left / single page)
+                        Repeater {
+                            model: win.pdfSelectedPage === ((view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page)
+                                   ? win.pdfSelectedRects : []
+                            delegate: Rectangle {
+                                required property var modelData
+                                objectName: "pdfSelectionRect"
+                                x: modelData.x
+                                y: modelData.y
+                                width: modelData.width
+                                height: modelData.height
+                                radius: 2
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.28)
+                                border.width: 0
+                            }
+                        }
+
+                        MouseArea {
+                            id: pdfDragArea
+                            objectName: "pdfDragArea"
+                            anchors.fill: parent
+                            visible: view.showingPdf
+                            enabled: view.showingPdf && !win.editingText
+                            acceptedButtons: Qt.LeftButton
+                            cursorShape: Qt.IBeamCursor
+                            property bool selecting: false
+                            property real startX: 0
+                            property real startY: 0
+                            property var lastResult: null
+
+                            onPressed: function(mouse) {
+                                selecting = false;
+                                startX = mouse.x;
+                                startY = mouse.y;
+                                lastResult = null;
+                                if (win.selectionBarOpen && !win.selectionNoteMode)
+                                    win.closeSelectionBar(false);
+                                else
+                                    win.pdfSelectedRects = [];
+                            }
+                            onPositionChanged: function(mouse) {
+                                if (!pressed || pageImage.width <= 0 || pageImage.height <= 0)
+                                    return;
+                                const dx = mouse.x - startX;
+                                const dy = mouse.y - startY;
+                                if (!selecting && dx * dx + dy * dy < 25)
+                                    return;
+                                selecting = true;
+                                const nx0 = Math.max(0, Math.min(1, startX / pageImage.width));
+                                const ny0 = Math.max(0, Math.min(1, startY / pageImage.height));
+                                const nx1 = Math.max(0, Math.min(1, mouse.x / pageImage.width));
+                                const ny1 = Math.max(0, Math.min(1, mouse.y / pageImage.height));
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pageImage.width, pageImage.height);
+                                lastResult = res;
+                                win.pdfSelectedPage = pg;
+                                win.pdfSelectedRects = res.rects;
+                            }
+                            onReleased: function(mouse) {
+                                const wasSelecting = selecting;
+                                selecting = false;
+                                if (wasSelecting && lastResult && lastResult.quote.length > 0) {
+                                    const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                    const first = lastResult.rects[0];
+                                    const pt = pageFrame.mapToItem(readerSurface, first ? first.x : mouse.x, first ? first.y : mouse.y);
+                                    win.selectionQuote = lastResult.quote;
+                                    win.selectionPage = pg;
+                                    win.selectionRectJson = lastResult.rectJson;
+                                    win.selectionAnchorX = pt.x;
+                                    win.selectionAnchorY = pt.y;
+                                    win.selectionNoteMode = false;
+                                    win.selectionBarOpen = true;
+                                } else if (!wasSelecting) {
+                                    win.closeSelectionBar(false);
+                                }
+                            }
+                            onCanceled: {
+                                selecting = false;
+                                win.pdfSelectedRects = [];
+                            }
+                        }
                     }
 
                     Rectangle {
@@ -1323,6 +1695,91 @@ ApplicationWindow {
                             }
                             onWidthChanged: win.refreshHighlightGeometry()
                             fillMode: Image.PreserveAspectFit
+                        }
+
+                        // Live PDF drag-selected word boxes (right page of spread)
+                        Repeater {
+                            model: (view.showingSpread && view.spreadRightPage > 0 && win.pdfSelectedPage === view.spreadRightPage)
+                                   ? win.pdfSelectedRects : []
+                            delegate: Rectangle {
+                                required property var modelData
+                                objectName: "pdfSelectionRectRight"
+                                x: modelData.x
+                                y: modelData.y
+                                width: modelData.width
+                                height: modelData.height
+                                radius: 2
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.28)
+                                border.width: 0
+                            }
+                        }
+
+                        MouseArea {
+                            id: pdfDragAreaRight
+                            objectName: "pdfDragAreaRight"
+                            anchors.fill: parent
+                            visible: view.showingSpread && view.spreadRightPage > 0
+                            enabled: visible && !win.editingText
+                            acceptedButtons: Qt.LeftButton
+                            cursorShape: Qt.IBeamCursor
+                            property bool selecting: false
+                            property real startX: 0
+                            property real startY: 0
+                            property var lastResult: null
+
+                            onPressed: function(mouse) {
+                                selecting = false;
+                                startX = mouse.x;
+                                startY = mouse.y;
+                                lastResult = null;
+                                if (win.selectionBarOpen && !win.selectionNoteMode)
+                                    win.closeSelectionBar(false);
+                                else {
+                                    win.pdfSelectedRects = [];
+                                    win.pdfSelectedPage = 0;
+                                }
+                            }
+                            onPositionChanged: function(mouse) {
+                                if (!pressed || pageImageRight.width <= 0 || pageImageRight.height <= 0)
+                                    return;
+                                const dx = mouse.x - startX;
+                                const dy = mouse.y - startY;
+                                if (!selecting && dx * dx + dy * dy < 25)
+                                    return;
+                                selecting = true;
+                                const nx0 = Math.max(0, Math.min(1, startX / pageImageRight.width));
+                                const ny0 = Math.max(0, Math.min(1, startY / pageImageRight.height));
+                                const nx1 = Math.max(0, Math.min(1, mouse.x / pageImageRight.width));
+                                const ny1 = Math.max(0, Math.min(1, mouse.y / pageImageRight.height));
+                                const pg = view.spreadRightPage;
+                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pageImageRight.width, pageImageRight.height);
+                                lastResult = res;
+                                win.pdfSelectedPage = pg;
+                                win.pdfSelectedRects = res.rects;
+                            }
+                            onReleased: function(mouse) {
+                                const wasSelecting = selecting;
+                                selecting = false;
+                                if (wasSelecting && lastResult && lastResult.quote.length > 0) {
+                                    const pg = view.spreadRightPage;
+                                    const first = lastResult.rects[0];
+                                    const pt = pageFrameRight.mapToItem(readerSurface, first ? first.x : mouse.x, first ? first.y : mouse.y);
+                                    win.selectionQuote = lastResult.quote;
+                                    win.selectionPage = pg;
+                                    win.selectionRectJson = lastResult.rectJson;
+                                    win.selectionAnchorX = pt.x;
+                                    win.selectionAnchorY = pt.y;
+                                    win.selectionNoteMode = false;
+                                    win.selectionBarOpen = true;
+                                } else if (!wasSelecting) {
+                                    win.closeSelectionBar(false);
+                                }
+                            }
+                            onCanceled: {
+                                selecting = false;
+                                win.pdfSelectedRects = [];
+                                win.pdfSelectedPage = 0;
+                            }
                         }
                     }
                 }
@@ -1382,6 +1839,260 @@ ApplicationWindow {
                 radius: 3
             }
         }
+
+            // Subtle edge-click zones to turn pages (non-dragging single tap only).
+            Item {
+                id: edgePrevZone
+                objectName: "edgePrevZone"
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                width: Math.min(48, Math.max(28, Math.round(parent.width * 0.06)))
+                z: 5
+                visible: backend.pages > 1 && backend.page > 1 && !win.editingText
+
+                HoverHandler { id: edgePrevHover }
+                TapHandler {
+                    enabled: parent.visible && !win.selectionBarOpen && !pdfDragArea.selecting && !pdfDragAreaRight.selecting
+                    gesturePolicy: TapHandler.ReleaseWithinBounds
+                    grabPermissions: PointerHandler.TakeOverForbidden
+                    onTapped: backend.previousPage()
+                }
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.leftMargin: 6
+                    width: 28
+                    height: 52
+                    radius: 14
+                    color: theme.colors.selection || theme.background
+                    opacity: edgePrevHover.hovered ? 0.55 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: 120 } }
+                    Label {
+                        anchors.centerIn: parent
+                        text: "‹"
+                        font.pixelSize: 22
+                        color: theme.foreground
+                    }
+                }
+            }
+
+            Item {
+                id: edgeNextZone
+                objectName: "edgeNextZone"
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                anchors.rightMargin: 14
+                width: Math.min(48, Math.max(28, Math.round(parent.width * 0.06)))
+                z: 5
+                visible: backend.pages > 1 && backend.page < backend.pages && !win.editingText
+
+                HoverHandler { id: edgeNextHover }
+                TapHandler {
+                    enabled: parent.visible && !win.selectionBarOpen && !pdfDragArea.selecting && !pdfDragAreaRight.selecting
+                    gesturePolicy: TapHandler.ReleaseWithinBounds
+                    grabPermissions: PointerHandler.TakeOverForbidden
+                    onTapped: backend.nextPage()
+                }
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.right: parent.right
+                    anchors.rightMargin: 2
+                    width: 28
+                    height: 52
+                    radius: 14
+                    color: theme.colors.selection || theme.background
+                    opacity: edgeNextHover.hovered ? 0.55 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: 120 } }
+                    Label {
+                        anchors.centerIn: parent
+                        text: "›"
+                        font.pixelSize: 22
+                        color: theme.foreground
+                    }
+                }
+            }
+
+            // Floating non-blocking table summary card.
+            Rectangle {
+                id: tableSummaryCard
+                objectName: "tableSummaryCard"
+                visible: backend.tableSummaryText.length > 0
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: 14
+                z: 18
+                width: Math.min(340, Math.max(220, parent.width - 28))
+                implicitHeight: tableSummaryCol.implicitHeight + 16
+                radius: 8
+                color: theme.colors.lighter_background || theme.background
+                border.color: theme.accent
+                border.width: 1
+
+                ColumnLayout {
+                    id: tableSummaryCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Resumen de tabla")
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: theme.accent
+                        }
+                        ToolButton {
+                            text: "×"
+                            implicitWidth: 24
+                            implicitHeight: 24
+                            Accessible.name: qsTr("Cerrar resumen de tabla")
+                            onClicked: backend.clearTableSummary()
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: backend.tableSummaryText
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 12
+                        color: theme.foreground
+                    }
+                }
+            }
+
+            // Compact floating highlight/note/ask bar for freehand mouse selection.
+            Rectangle {
+                id: selectionActionBar
+                objectName: "selectionActionBar"
+                visible: win.selectionBarOpen && win.selectionQuote.length > 0
+                z: 30
+                radius: 10
+                color: theme.colors.lighter_background || theme.background
+                border.color: theme.accent
+                border.width: 1
+                implicitWidth: Math.min(Math.max(220, parent.width - 24), selectionBarCol.implicitWidth + 16)
+                implicitHeight: selectionBarCol.implicitHeight + 12
+                width: implicitWidth
+                x: Math.max(12, Math.min(parent.width - width - 12, win.selectionAnchorX))
+                y: {
+                    const above = win.selectionAnchorY - height - 10;
+                    if (above >= 12) return above;
+                    return Math.max(12, Math.min(parent.height - height - 12, win.selectionAnchorY + 28));
+                }
+
+                ColumnLayout {
+                    id: selectionBarCol
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    spacing: 6
+
+                    RowLayout {
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("Resaltar")
+                            font.pixelSize: 11
+                            color: theme.colors.muted || theme.foreground
+                        }
+
+                        Repeater {
+                            model: ["yellow", "cyan", "pink", "green", "orange"]
+                            delegate: Rectangle {
+                                required property string modelData
+                                objectName: "selectionColorDot_" + modelData
+                                width: 18
+                                height: 18
+                                radius: 9
+                                color: win.annotationColor(modelData, 0.9)
+                                border.width: win.selectedNoteColor === modelData ? 2 : 1
+                                border.color: win.selectedNoteColor === modelData ? theme.foreground : "transparent"
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Resaltar en %1").arg(modelData)
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.commitSelectionHighlight(modelData)
+                                }
+                            }
+                        }
+
+                        Button {
+                            objectName: "selectionNoteBtn"
+                            text: qsTr("Nota")
+                            implicitHeight: 26
+                            leftPadding: 8
+                            rightPadding: 8
+                            topPadding: 2
+                            bottomPadding: 2
+                            font.pixelSize: 11
+                            onClicked: {
+                                win.selectionNoteMode = !win.selectionNoteMode;
+                                if (win.selectionNoteMode)
+                                    selectionNoteInput.forceActiveFocus();
+                            }
+                        }
+
+                        Button {
+                            objectName: "selectionAskBtn"
+                            text: qsTr("Preguntar")
+                            implicitHeight: 26
+                            leftPadding: 8
+                            rightPadding: 8
+                            topPadding: 2
+                            bottomPadding: 2
+                            font.pixelSize: 11
+                            onClicked: win.askAboutSelection()
+                        }
+
+                        ToolButton {
+                            text: "×"
+                            implicitWidth: 24
+                            implicitHeight: 24
+                            Accessible.name: qsTr("Cerrar barra de selección")
+                            onClicked: win.closeSelectionBar(true)
+                        }
+                    }
+
+                    RowLayout {
+                        visible: win.selectionNoteMode
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        TextField {
+                            id: selectionNoteInput
+                            objectName: "selectionNoteInput"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 140
+                            placeholderText: qsTr("Escribí tu nota…")
+                            topPadding: 6
+                            bottomPadding: 6
+                            font.pixelSize: 12
+                            onAccepted: win.commitSelectionNote()
+                            Keys.onEscapePressed: function(event) {
+                                win.selectionNoteMode = false;
+                                event.accepted = true;
+                            }
+                        }
+
+                        Button {
+                            objectName: "selectionSaveNoteBtn"
+                            text: qsTr("Guardar")
+                            highlighted: true
+                            implicitHeight: 28
+                            leftPadding: 8
+                            rightPadding: 8
+                            topPadding: 2
+                            bottomPadding: 2
+                            font.pixelSize: 11
+                            onClicked: win.commitSelectionNote()
+                        }
+                    }
+                }
+            }
 
             Rectangle {
                 id: visualModeBanner
@@ -2413,9 +3124,15 @@ ApplicationWindow {
                     function onBookIdChanged() {
                         win.editingNoteId = ""
                         win.visualMode = false
+                        win.closeSelectionBar(true)
                     }
                     function onPageChanged() {
+                        win.closeSelectionBar(true)
+                        view.contentY = 0
                         win.refreshAnnotationOverlays()
+                    }
+                    function onActiveFragmentRangeChanged() {
+                        Qt.callLater(win.scrollToActiveFragment)
                     }
                     function onSpreadModeChanged() {
                         win.refreshHighlightGeometry()
@@ -2568,8 +3285,11 @@ ApplicationWindow {
                     model: [
                         { text: qsTr("Modo de prueba"), value: "mock" },
                         { text: qsTr("Ollama (local)"), value: "ollama" },
-                        { text: qsTr("Plan de ChatGPT"), value: "chatgpt" },
-                        { text: qsTr("API de OpenAI"), value: "api" }
+                        { text: qsTr("Gemini (API)"), value: "gemini" },
+                        { text: qsTr("OpenAI-compatible"), value: "openai_compat" },
+                        { text: qsTr("CLI local (opcional)"), value: "local_cli" },
+                        { text: qsTr("OpenAI API"), value: "api" },
+                        { text: qsTr("ChatGPT"), value: "chatgpt" }
                     ]
                     textRole: "text"
                     valueRole: "value"
@@ -3390,7 +4110,9 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
-                        { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
+                        { keys: "← →", action: qsTr("Página anterior o siguiente") },
+                        { keys: "Shift+← →", action: qsTr("Fragmento anterior o siguiente (narración)") },
+                        { keys: "↑ ↓", action: qsTr("Desplazarse dentro de la página") },
                         { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
                         { keys: "Ctrl+K", action: qsTr("Abrir paleta de comandos") },
                         { keys: "Ctrl+PgUp/Dn", action: qsTr("Capítulo anterior o siguiente") },
