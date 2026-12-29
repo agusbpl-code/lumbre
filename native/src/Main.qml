@@ -22,9 +22,24 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     property bool focusMode: false
+    property bool focusTopPeek: false
+    property bool focusBottomPeek: false
+    onFocusModeChanged: {
+        if (!focusMode) {
+            focusTopPeek = false;
+            focusBottomPeek = false;
+            focusTopHideTimer.stop();
+            focusBottomHideTimer.stop();
+        }
+    }
     property bool visualMode: false
     property int visualAnchor: 0
     property int visualEnd: 0
+    property bool vimCommandOpen: false
+    property bool vimGPending: false
+    property int searchHitIndex: -1
+    property int vimWordAnchor: -1
+    property int vimWordCursor: -1
     property bool studyOpen: false
     property int studyTab: 0
     property string notesFilter: "all"
@@ -64,6 +79,8 @@ ApplicationWindow {
         }
     }
     readonly property bool editingText: question.activeFocus
+                                        || win.vimCommandOpen
+                                        || vimCommandInput.activeFocus
                                         || (win.studyOpen && (searchInput.activeFocus
                                                               || noteInput.activeFocus
                                                               || memoryInput.activeFocus
@@ -139,14 +156,315 @@ ApplicationWindow {
         return qsTr("%1 fragmentos · «%2» → «%3»").arg(count).arg(first).arg(last);
     }
 
+    function vimModeLabel() {
+        if (win.vimCommandOpen)
+            return ":COMANDO";
+        if (win.visualMode)
+            return "VISUAL";
+        return "NORMAL";
+    }
+
+    function openVimCommandBar() {
+        win.vimCommandOpen = true;
+        vimCommandInput.text = "";
+        vimCommandInput.forceActiveFocus();
+    }
+
+    function closeVimCommandBar(restoreFocus) {
+        win.vimCommandOpen = false;
+        vimCommandInput.text = "";
+        if (restoreFocus)
+            view.forceActiveFocus();
+    }
+
+    function executeVimCommand(raw) {
+        const cmd = String(raw || "").trim().replace(/^:+/, "");
+        if (!cmd.length) {
+            win.closeVimCommandBar(true);
+            return;
+        }
+        if (cmd === "w") {
+            backend.triggerSync();
+            win.closeVimCommandBar(true);
+            return;
+        }
+        if (cmd === "q") {
+            win.closeVimCommandBar(false);
+            if (win.annotationPopoverOpen) win.closeAnnotationPopover();
+            else if (win.selectionBarOpen) win.closeSelectionBar(true);
+            else if (win.visualMode) win.visualMode = false;
+            else if (help.opened) help.close();
+            else if (settingsDialog.opened) settingsDialog.close();
+            else if (commandPaletteDialog.opened) commandPaletteDialog.close();
+            else if (goToPageDialog.opened) goToPageDialog.close();
+            else if (libraryDialog.opened) libraryDialog.close();
+            else if (win.studyOpen) win.studyOpen = false;
+            else Qt.quit();
+            return;
+        }
+        if (cmd === "wq" || cmd === "x") {
+            backend.triggerSync();
+            win.closeVimCommandBar(false);
+            vimQuitTimer.restart();
+            return;
+        }
+        const pageNum = parseInt(cmd, 10);
+        if (/^\d+$/.test(cmd) && !isNaN(pageNum) && pageNum >= 1) {
+            backend.goToPage(Math.min(Math.max(1, backend.pages), pageNum));
+            win.closeVimCommandBar(true);
+            return;
+        }
+        win.closeVimCommandBar(true);
+    }
+
+    function stepSearchResult(delta) {
+        const results = backend.searchResults || [];
+        if (results.length === 0)
+            return;
+        const count = results.length;
+        let next = win.searchHitIndex;
+        if (next < 0)
+            next = delta > 0 ? 0 : count - 1;
+        else
+            next = (next + delta + count) % count;
+        win.searchHitIndex = next;
+        const hit = results[next];
+        if (!hit)
+            return;
+        const targetBook = hit.book_id || "";
+        const fragIdx = hit.fragment_idx !== undefined ? hit.fragment_idx : -1;
+        const targetPg = hit.page !== undefined ? hit.page : -1;
+        if (backend.searchAllBooks && targetBook.length > 0 && targetBook !== backend.bookId)
+            backend.openBookAt(targetBook, fragIdx, targetPg);
+        else if (fragIdx >= 0)
+            backend.seek(fragIdx);
+        else if (targetPg > 0)
+            backend.goToPage(targetPg);
+    }
+
+    function deoverlapLineStrips(strips, minSize) {
+        if (!strips || strips.length <= 1)
+            return strips || [];
+        const minDim = minSize !== undefined ? minSize : 0.002;
+        const sorted = strips.slice().sort(function(a, b) {
+            return (a.y - b.y) || (a.x - b.x);
+        });
+        for (let i = 0; i < sorted.length - 1; ++i) {
+            const cur = sorted[i];
+            const next = sorted[i + 1];
+            if (!cur || !next)
+                continue;
+            const useHeight = cur.height !== undefined;
+            const curDim = useHeight ? cur.height : cur.h;
+            const nextDim = useHeight ? next.height : next.h;
+            const curEnd = cur.y + curDim;
+            if (next.y < curEnd) {
+                const nextEnd = next.y + nextDim;
+                const mid = (curEnd + next.y) * 0.5;
+                if (useHeight) {
+                    cur.height = Math.max(minDim, mid - cur.y);
+                    next.y = mid;
+                    next.height = Math.max(minDim, nextEnd - mid);
+                } else {
+                    cur.h = Math.max(minDim, mid - cur.y);
+                    next.y = mid;
+                    next.h = Math.max(minDim, nextEnd - mid);
+                }
+            }
+        }
+        return sorted;
+    }
+
+    function currentPdfWordsPage() {
+        return (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+    }
+
+    function normalizedPdfWord(w, lw, lh) {
+        const lineVal = w.line !== undefined ? Number(w.line) : -1;
+        const blockVal = w.block !== undefined ? Number(w.block) : -1;
+        if (w.w !== undefined && w.h !== undefined) {
+            const x0 = Math.max(0, Math.min(1, Number(w.x || 0)));
+            const y0 = Math.max(0, Math.min(1, Number(w.y || 0)));
+            return {
+                x0: x0,
+                y0: y0,
+                x1: Math.max(x0, Math.min(1, x0 + Number(w.w || 0))),
+                y1: Math.max(y0, Math.min(1, y0 + Number(w.h || 0))),
+                line: lineVal,
+                block: blockVal,
+                text: String(w.text || "")
+            };
+        }
+        const divW = lw > 0 ? lw : 1;
+        const divH = lh > 0 ? lh : 1;
+        const x0 = (w.xMin !== undefined ? Number(w.xMin) : Number(w.x || 0)) / divW;
+        const y0 = (w.yMin !== undefined ? Number(w.yMin) : Number(w.y || 0)) / divH;
+        const x1 = (w.xMax !== undefined ? Number(w.xMax) : (Number(w.x || 0) + Number(w.width || 0))) / divW;
+        const y1 = (w.yMax !== undefined ? Number(w.yMax) : (Number(w.y || 0) + Number(w.height || 0))) / divH;
+        return { x0: x0, y0: y0, x1: x1, y1: y1, line: lineVal, block: blockVal, text: String(w.text || "") };
+    }
+
+    function updateVimWordSelection() {
+        if (!view.showingPdf || win.vimWordAnchor < 0 || win.vimWordCursor < 0)
+            return;
+        const pg = win.currentPdfWordsPage();
+        const layout = backend.pageWordsFor(pg);
+        const words = (layout && layout.words) ? layout.words : [];
+        if (!words.length)
+            return;
+        const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
+        const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
+        const lo = Math.max(0, Math.min(words.length - 1, Math.min(win.vimWordAnchor, win.vimWordCursor)));
+        const hi = Math.max(0, Math.min(words.length - 1, Math.max(win.vimWordAnchor, win.vimWordCursor)));
+        const tokens = [];
+        const lineRects = [];
+        let unionX0 = 1e9, unionY0 = 1e9, unionX1 = -1e9, unionY1 = -1e9;
+        let curLine = null;
+        for (let i = lo; i <= hi; ++i) {
+            const w = win.normalizedPdfWord(words[i], lw, lh);
+            if (w.text.length > 0)
+                tokens.push(w.text);
+            unionX0 = Math.min(unionX0, w.x0);
+            unionY0 = Math.min(unionY0, w.y0);
+            unionX1 = Math.max(unionX1, w.x1);
+            unionY1 = Math.max(unionY1, w.y1);
+            const cy = (w.y0 + w.y1) * 0.5;
+            let sameLine = false;
+            if (curLine && w.x0 >= curLine.x0 - 0.02) {
+                if (w.block >= 0 && curLine.block >= 0 && w.block !== curLine.block)
+                    sameLine = false;
+                else if (w.line >= 0 && curLine.line >= 0)
+                    sameLine = (w.line === curLine.line);
+                else
+                    sameLine = Math.abs(cy - curLine.cy) < Math.max(0.014, (w.y1 - w.y0) * 0.75);
+            }
+            if (sameLine) {
+                curLine.x0 = Math.min(curLine.x0, w.x0);
+                curLine.y0 = Math.min(curLine.y0, w.y0);
+                curLine.x1 = Math.max(curLine.x1, w.x1);
+                curLine.y1 = Math.max(curLine.y1, w.y1);
+                curLine.cy = (curLine.y0 + curLine.y1) * 0.5;
+            } else {
+                curLine = { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, cy: cy, line: w.line, block: w.block };
+                lineRects.push(curLine);
+            }
+        }
+        let normRects = [];
+        for (let i = 0; i < lineRects.length; ++i) {
+            const lr = lineRects[i];
+            normRects.push({
+                x: lr.x0,
+                y: lr.y0,
+                w: Math.max(0.002, lr.x1 - lr.x0),
+                h: Math.max(0.002, lr.y1 - lr.y0)
+            });
+        }
+        normRects = win.deoverlapLineStrips(normRects, 0.002);
+        const pw = pageImage.paintedWidth > 0 ? pageImage.paintedWidth : pageImage.width;
+        const ph = pageImage.paintedHeight > 0 ? pageImage.paintedHeight : pageImage.height;
+        const padX = pageImage.x + (pageImage.width - pw) * 0.5;
+        const padY = pageImage.y;
+        const scaledRects = [];
+        for (let i = 0; i < normRects.length; ++i) {
+            const nr = normRects[i];
+            scaledRects.push({
+                x: padX + nr.x * pw,
+                y: padY + nr.y * ph,
+                width: Math.max(2, nr.w * pw),
+                height: Math.max(2, nr.h * ph)
+            });
+        }
+        const imgW = (layout.imageSize && layout.imageSize.width > 0) ? Number(layout.imageSize.width)
+                   : (pageImage.sourceSize.width > 0 ? Number(pageImage.sourceSize.width) : pw);
+        const imgH = (layout.imageSize && layout.imageSize.height > 0) ? Number(layout.imageSize.height)
+                   : (pageImage.sourceSize.height > 0 ? Number(pageImage.sourceSize.height) : ph);
+        const rectObj = {
+            locatable: true,
+            x: unionX0 * imgW,
+            y: unionY0 * imgH,
+            width: Math.max(1, (unionX1 - unionX0) * imgW),
+            height: Math.max(1, (unionY1 - unionY0) * imgH),
+            imageWidth: imgW,
+            imageHeight: imgH,
+            normRects: normRects
+        };
+        win.pdfSelectedPage = pg;
+        win.pdfSelectedRects = scaledRects;
+        win.pdfSelectedNormRects = normRects;
+        win.selectionPage = pg;
+        win.selectionQuote = tokens.join(" ").replace(/\s+/g, " ").trim();
+        win.selectionRectJson = JSON.stringify(rectObj);
+    }
+
+    function moveVimVisualCursor(motion) {
+        if (!win.visualMode || backend.size <= 0)
+            return;
+        if (!view.showingPdf) {
+            if (motion === "h" || motion === "b" || motion === "0")
+                win.extendVisualSelection(-1);
+            else
+                win.extendVisualSelection(1);
+            return;
+        }
+        const pg = win.currentPdfWordsPage();
+        const layout = backend.pageWordsFor(pg);
+        const words = (layout && layout.words) ? layout.words : [];
+        if (!words.length) {
+            if (motion === "h" || motion === "b" || motion === "0")
+                win.extendVisualSelection(-1);
+            else
+                win.extendVisualSelection(1);
+            return;
+        }
+        const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
+        const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
+        if (win.vimWordAnchor < 0) win.vimWordAnchor = 0;
+        if (win.vimWordCursor < 0) win.vimWordCursor = win.vimWordAnchor;
+        let idx = Math.max(0, Math.min(words.length - 1, win.vimWordCursor));
+        if (motion === "h" || motion === "b") {
+            idx = Math.max(0, idx - 1);
+        } else if (motion === "l" || motion === "w" || motion === "e") {
+            idx = Math.min(words.length - 1, idx + 1);
+        } else if (motion === "0" || motion === "$") {
+            const cur = win.normalizedPdfWord(words[idx], lw, lh);
+            const curCy = (cur.y0 + cur.y1) * 0.5;
+            const tol = Math.max(0.014, (cur.y1 - cur.y0) * 0.75);
+            const step = motion === "0" ? -1 : 1;
+            while (idx + step >= 0 && idx + step < words.length) {
+                const cand = win.normalizedPdfWord(words[idx + step], lw, lh);
+                const same = (cur.block >= 0 && cand.block >= 0 && cur.block !== cand.block)
+                    ? false
+                    : ((cur.line >= 0 && cand.line >= 0) ? (cur.line === cand.line)
+                       : (Math.abs(((cand.y0 + cand.y1) * 0.5) - curCy) < tol));
+                if (!same)
+                    break;
+                idx += step;
+            }
+        }
+        win.vimWordCursor = idx;
+        win.updateVimWordSelection();
+    }
+
     function toggleVisualMode() {
         if (backend.size <= 0)
             return;
         if (win.visualMode) {
             win.visualMode = false;
+            win.vimWordAnchor = -1;
+            win.vimWordCursor = -1;
         } else {
             win.visualAnchor = backend.position;
             win.visualEnd = backend.position;
+            const pg = win.currentPdfWordsPage();
+            const layout = view.showingPdf ? backend.pageWordsFor(pg) : null;
+            if (layout && layout.words && layout.words.length > 0) {
+                win.vimWordAnchor = 0;
+                win.vimWordCursor = 0;
+                win.updateVimWordSelection();
+            } else {
+                win.vimWordAnchor = -1;
+                win.vimWordCursor = -1;
+            }
             win.visualMode = true;
         }
         if (commandPaletteDialog.opened)
@@ -159,13 +477,56 @@ ApplicationWindow {
         win.visualEnd = Math.max(0, Math.min(backend.size - 1, win.visualEnd + delta));
     }
 
-    function commitVisualHighlight() {
+    function commitVisualHighlightWithColor(color) {
         if (!win.visualMode || backend.size <= 0)
             return;
-        backend.addAnnotationRange(win.visualRangeStart(), win.visualRangeEnd(), "", win.selectedNoteColor || "yellow");
+        const safeColor = color || win.selectedNoteColor || "yellow";
+        win.selectedNoteColor = safeColor;
+        if (win.pdfSelectedNormRects && win.pdfSelectedNormRects.length > 0 && win.selectionQuote.length > 0) {
+            backend.addAnnotationQuote(win.selectionQuote, "", safeColor, win.selectionPage, win.selectionRectJson);
+            win.pdfSelectedRects = [];
+            win.pdfSelectedNormRects = [];
+            win.pdfSelectedPage = 0;
+            win.selectionQuote = "";
+            win.selectionRectJson = "";
+        } else {
+            backend.addAnnotationRange(win.visualRangeStart(), win.visualRangeEnd(), "", safeColor);
+        }
         win.visualMode = false;
+        win.vimWordAnchor = -1;
+        win.vimWordCursor = -1;
         if (commandPaletteDialog.opened)
             win.rebuildCommandCache();
+    }
+
+    function commitVisualHighlight() {
+        win.commitVisualHighlightWithColor(win.selectedNoteColor || "yellow");
+    }
+
+    function openSelectionBarForVisual(noteMode) {
+        if (!win.visualMode || backend.size <= 0)
+            return;
+        if (!win.selectionQuote || win.selectionQuote.length === 0) {
+            win.selectionQuote = backend.rangeText(win.visualRangeStart(), win.visualRangeEnd());
+            win.selectionPage = backend.page;
+            win.selectionRectJson = "";
+        }
+        if (win.pdfSelectedRects && win.pdfSelectedRects.length > 0) {
+            const first = win.pdfSelectedRects[0];
+            const pt = pageFrame.mapToItem(readerSurface, first.x, first.y);
+            win.selectionAnchorX = pt.x;
+            win.selectionAnchorY = pt.y;
+        } else {
+            win.selectionAnchorX = Math.max(16, (readerSurface.width - 280) * 0.5);
+            win.selectionAnchorY = 80;
+        }
+        win.visualMode = false;
+        win.vimWordAnchor = -1;
+        win.vimWordCursor = -1;
+        win.selectionNoteMode = !!noteMode;
+        win.selectionBarOpen = true;
+        if (noteMode)
+            selectionNoteInput.forceActiveFocus();
     }
 
     function readingFontFamilyName(family) {
@@ -386,52 +747,16 @@ ApplicationWindow {
         let selected = [];
         const startIdx = closestWordIndex(nx0, ny0);
         const endIdx = closestWordIndex(nx1, ny1);
-        const dragDistY = Math.abs(ny1 - ny0);
-        if (startIdx >= 0 && endIdx >= 0 && dragDistY > 0.025) {
+        if (startIdx >= 0 && endIdx >= 0) {
             const lo = Math.min(startIdx, endIdx);
             const hi = Math.max(startIdx, endIdx);
             const startW = normWord(words[startIdx]);
             const endW = normWord(words[endIdx]);
-            const firstW = normWord(words[lo]);
-            const lastW = normWord(words[hi]);
-            const firstCy = (firstW.y0 + firstW.y1) * 0.5;
-            const lastCy = (lastW.y0 + lastW.y1) * 0.5;
-            const firstLineTol = Math.max(0.014, (firstW.y1 - firstW.y0) * 0.75);
-            const lastLineTol = Math.max(0.014, (lastW.y1 - lastW.y0) * 0.75);
-            function onSameLine(a, b, aCy, tol) {
-                if (a.block >= 0 && b.block >= 0 && a.block !== b.block)
-                    return false;
-                if (a.line >= 0 && b.line >= 0)
-                    return a.line === b.line;
-                return Math.abs(((b.y0 + b.y1) * 0.5) - aCy) < tol;
-            }
-            const sameFirstLastLine = onSameLine(firstW, lastW, firstCy, firstLineTol);
-            const firstMinX = (lo === startIdx) ? Math.min(nx0, firstW.x1) : Math.min(nx1, firstW.x1);
-            const lastMaxX = (hi === endIdx) ? Math.max(nx1, lastW.x0) : Math.max(nx0, lastW.x0);
             const hasBlocks = startW.block >= 0 && endW.block >= 0;
-            const colMinX = Math.min(startW.x0, endW.x0) - 0.05;
-            const colMaxX = Math.max(startW.x1, endW.x1) + 0.05;
             for (let i = lo; i <= hi; ++i) {
                 const nw = normWord(words[i]);
-                if (hasBlocks && nw.block >= 0) {
-                    if (startW.block === endW.block) {
-                        if (nw.block !== startW.block)
-                            continue;
-                    } else if (nw.block !== startW.block && nw.block !== endW.block) {
-                        if (nw.x1 < colMinX || nw.x0 > colMaxX)
-                            continue;
-                    }
-                }
-                if (sameFirstLastLine) {
-                    if (nw.x1 < minX || nw.x0 > maxX)
-                        continue;
-                } else if (onSameLine(firstW, nw, firstCy, firstLineTol)) {
-                    if (nw.x1 < firstMinX - 0.002)
-                        continue;
-                } else if (onSameLine(lastW, nw, lastCy, lastLineTol)) {
-                    if (nw.x0 > lastMaxX + 0.002)
-                        continue;
-                }
+                if (hasBlocks && nw.block >= 0 && startW.block === endW.block && nw.block !== startW.block)
+                    continue;
                 selected.push(nw);
             }
         } else {
@@ -478,8 +803,7 @@ ApplicationWindow {
                 lineRects.push(curLine);
             }
         }
-        const scaledRects = [];
-        const normRects = [];
+        let normRects = [];
         for (let i = 0; i < lineRects.length; ++i) {
             const lr = lineRects[i];
             normRects.push({
@@ -488,11 +812,16 @@ ApplicationWindow {
                 w: Math.max(0.002, lr.x1 - lr.x0),
                 h: Math.max(0.002, lr.y1 - lr.y0)
             });
+        }
+        normRects = win.deoverlapLineStrips(normRects, 0.002);
+        const scaledRects = [];
+        for (let i = 0; i < normRects.length; ++i) {
+            const nr = normRects[i];
             scaledRects.push({
-                x: padX + lr.x0 * targetW,
-                y: padY + lr.y0 * targetH,
-                width: Math.max(2, (lr.x1 - lr.x0) * targetW),
-                height: Math.max(2, (lr.y1 - lr.y0) * targetH)
+                x: padX + nr.x * targetW,
+                y: padY + nr.y * targetH,
+                width: Math.max(2, nr.w * targetW),
+                height: Math.max(2, nr.h * targetH)
             });
         }
         const imgW = (layout.imageSize && layout.imageSize.width > 0) ? Number(layout.imageSize.width)
@@ -748,7 +1077,7 @@ ApplicationWindow {
 
             const noteStr = String(ann.note || "");
             const hasNote = noteStr.trim().length > 0;
-            let firstStrip = true;
+            let annStrips = [];
             for (let j = 0; j < rawList.items.length; ++j) {
                 const r = rawList.items[j];
                 if (!r) continue;
@@ -771,7 +1100,7 @@ ApplicationWindow {
                     sh = (Number(r.height || 0) / rh) * ph;
                 }
                 if (sw <= 0 || sh <= 0) continue;
-                result.push({
+                annStrips.push({
                     id: String(ann.id || ""),
                     ann: ann,
                     x: sx,
@@ -781,9 +1110,13 @@ ApplicationWindow {
                     colorName: ann.color || "yellow",
                     hasNote: hasNote,
                     note: noteStr,
-                    isFirstStrip: firstStrip
+                    isFirstStrip: false
                 });
-                firstStrip = false;
+            }
+            annStrips = win.deoverlapLineStrips(annStrips, 2);
+            for (let j = 0; j < annStrips.length; ++j) {
+                annStrips[j].isFirstStrip = (j === 0);
+                result.push(annStrips[j]);
             }
         }
         return result;
@@ -1071,6 +1404,20 @@ ApplicationWindow {
         return out;
     }
 
+    Timer {
+        id: vimGTimer
+        interval: 500
+        repeat: false
+        onTriggered: win.vimGPending = false
+    }
+
+    Timer {
+        id: vimQuitTimer
+        interval: 150
+        repeat: false
+        onTriggered: Qt.quit()
+    }
+
     Shortcut {
         sequence: "Ctrl+M"
         enabled: win.barControlsAvailable && backend.ready && !settingsDialog.opened
@@ -1082,8 +1429,8 @@ ApplicationWindow {
     Shortcut { sequence: "Left"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
     Shortcut { sequence: "Shift+Right"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
     Shortcut { sequence: "Shift+Left"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
-    Shortcut { sequence: "Down"; enabled: win.readerShortcuts; onActivated: view.smoothScroll(Math.max(120, Math.round(view.height * 0.25))) }
-    Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: view.smoothScroll(-Math.max(120, Math.round(view.height * 0.25))) }
+    Shortcut { sequence: "Down"; enabled: win.readerShortcuts; onActivated: view.scrollWithPageTurn(Math.max(120, Math.round(view.height * 0.25))) }
+    Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: view.scrollWithPageTurn(-Math.max(120, Math.round(view.height * 0.25))) }
     Shortcut { sequence: "PageDown"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
     Shortcut { sequence: "PageUp"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
     Shortcut { sequence: "Ctrl+PageDown"; enabled: win.readerShortcuts; onActivated: win.jumpChapter(1) }
@@ -1127,18 +1474,99 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+Left"; enabled: !settingsDialog.opened && backend.canJumpBack; onActivated: backend.jumpBack() }
     Shortcut { sequence: "Alt+Right"; enabled: !settingsDialog.opened && backend.canJumpForward; onActivated: backend.jumpForward() }
 
-    Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(-1, 0) }
-    Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(0, 1) }
-    Shortcut { sequence: "K"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(0, -1) }
-    Shortcut { sequence: "L"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(1, 0) }
+    // Vim NORMAL mode navigation
+    Shortcut {
+        sequence: "H"
+        enabled: win.readerShortcuts && !win.visualMode
+        onActivated: {
+            if (view.contentWidth > view.width + 4)
+                view.pan(-1, 0);
+            else if (backend.pages > 1)
+                backend.previousPage();
+        }
+    }
+    Shortcut {
+        sequence: "L"
+        enabled: win.readerShortcuts && !win.visualMode
+        onActivated: {
+            if (view.contentWidth > view.width + 4)
+                view.pan(1, 0);
+            else if (backend.pages > 1)
+                backend.nextPage();
+        }
+    }
+    Shortcut { sequence: "J"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(Math.max(120, Math.round(view.height * 0.25))) }
+    Shortcut { sequence: "K"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(-Math.max(120, Math.round(view.height * 0.25))) }
+    Shortcut { sequence: "D"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(Math.max(180, Math.round(view.height * 0.5))) }
+    Shortcut { sequence: "Ctrl+D"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(Math.max(180, Math.round(view.height * 0.5))) }
+    Shortcut { sequence: "U"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(-Math.max(180, Math.round(view.height * 0.5))) }
+    Shortcut { sequence: "Ctrl+U"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.scrollWithPageTurn(-Math.max(180, Math.round(view.height * 0.5))) }
+    Shortcut {
+        sequence: "G"
+        enabled: win.readerShortcuts && !win.visualMode
+        autoRepeat: false
+        onActivated: {
+            if (win.vimGPending) {
+                win.vimGPending = false;
+                vimGTimer.stop();
+                backend.goToPage(1);
+                view.contentY = 0;
+            } else {
+                win.vimGPending = true;
+                vimGTimer.restart();
+            }
+        }
+    }
+    Shortcut {
+        sequence: "Shift+G"
+        enabled: win.readerShortcuts && !win.visualMode && backend.pages > 0
+        autoRepeat: false
+        onActivated: {
+            win.vimGPending = false;
+            vimGTimer.stop();
+            backend.goToPage(backend.pages);
+        }
+    }
+    Shortcut {
+        sequence: "/"
+        enabled: win.readerShortcuts && !win.visualMode
+        autoRepeat: false
+        onActivated: {
+            backend.setSearchAllBooks(false);
+            win.studyOpen = true;
+            win.studyTab = 2;
+            searchInput.forceActiveFocus();
+        }
+    }
+    Shortcut { sequence: "N"; enabled: win.readerShortcuts && !win.visualMode; onActivated: win.stepSearchResult(1) }
+    Shortcut { sequence: "Shift+N"; enabled: win.readerShortcuts && !win.visualMode; onActivated: win.stepSearchResult(-1) }
+    Shortcut { sequence: ":"; enabled: win.readerShortcuts && !win.visualMode; autoRepeat: false; onActivated: win.openVimCommandBar() }
+
+    // Vim VISUAL mode
     Shortcut { sequence: "V"; enabled: win.readerShortcuts; autoRepeat: false; onActivated: win.toggleVisualMode() }
     Shortcut { sequence: "J"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.extendVisualSelection(1) }
     Shortcut { sequence: "K"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.extendVisualSelection(-1) }
+    Shortcut { sequence: "H"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("h") }
+    Shortcut { sequence: "L"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("l") }
+    Shortcut { sequence: "W"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("w") }
+    Shortcut { sequence: "B"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("b") }
+    Shortcut { sequence: "E"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("e") }
+    Shortcut { sequence: "0"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("0") }
+    Shortcut { sequence: "$"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.moveVimVisualCursor("$") }
     Shortcut { sequence: "Y"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlight() }
+    Shortcut { sequence: "1"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlightWithColor("yellow") }
+    Shortcut { sequence: "2"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlightWithColor("cyan") }
+    Shortcut { sequence: "3"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlightWithColor("pink") }
+    Shortcut { sequence: "4"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlightWithColor("green") }
+    Shortcut { sequence: "5"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlightWithColor("orange") }
+    Shortcut { sequence: "Return"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.openSelectionBarForVisual(false) }
+    Shortcut { sequence: "Enter"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.openSelectionBarForVisual(false) }
+    Shortcut { sequence: "A"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.openSelectionBarForVisual(true) }
+    Shortcut { sequence: "N"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.openSelectionBarForVisual(true) }
 
     Shortcut { sequence: "+"; enabled: win.readerShortcuts; onActivated: view.changeZoom(1) }
     Shortcut { sequence: "-"; enabled: win.readerShortcuts; onActivated: view.changeZoom(-1) }
-    Shortcut { sequence: "0"; enabled: win.readerShortcuts; onActivated: view.setZoom(0) }
+    Shortcut { sequence: "0"; enabled: win.readerShortcuts && !win.visualMode; onActivated: view.setZoom(0) }
     Shortcut {
         sequence: "Z"
         enabled: win.readerShortcuts
@@ -1147,10 +1575,11 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.selectionBarOpen || win.visualMode || win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
+        enabled: (win.vimCommandOpen || win.selectionBarOpen || win.visualMode || win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
         onActivated: {
-            if (win.selectionBarOpen) win.closeSelectionBar(true)
-            else if (win.visualMode) win.visualMode = false
+            if (win.vimCommandOpen) win.closeVimCommandBar(true)
+            else if (win.selectionBarOpen) win.closeSelectionBar(true)
+            else if (win.visualMode) { win.visualMode = false; win.vimWordAnchor = -1; win.vimWordCursor = -1; }
             else if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
             else if (win.studyOpen) win.studyOpen = false
@@ -1253,11 +1682,26 @@ ApplicationWindow {
         spacing: 0
 
         Rectangle {
+            id: toolbarBar
             Layout.fillWidth: true
             objectName: "toolbar"
-            visible: !win.focusMode
+            visible: !win.focusMode || win.focusTopPeek
             implicitHeight: toolbar.implicitHeight + 16
             color: theme.colors.lighter_background || theme.background
+
+            HoverHandler {
+                id: toolbarHover
+                onHoveredChanged: {
+                    if (!win.focusMode)
+                        return;
+                    if (hovered) {
+                        focusTopHideTimer.stop();
+                        win.focusTopPeek = true;
+                    } else {
+                        focusTopHideTimer.restart();
+                    }
+                }
+            }
 
             RowLayout {
                 id: toolbar
@@ -1404,7 +1848,21 @@ ApplicationWindow {
             objectName: "readingScrubber"
             Layout.fillWidth: true
             Layout.preferredHeight: 10
-            visible: !win.focusMode
+            visible: !win.focusMode || win.focusTopPeek
+
+            HoverHandler {
+                id: scrubberHover
+                onHoveredChanged: {
+                    if (!win.focusMode)
+                        return;
+                    if (hovered) {
+                        focusTopHideTimer.stop();
+                        win.focusTopPeek = true;
+                    } else {
+                        focusTopHideTimer.restart();
+                    }
+                }
+            }
 
             readonly property bool interactive: backend.ready && backend.size > 1
             readonly property real currentRatio: backend.size <= 0 ? 0
@@ -1626,6 +2084,35 @@ ApplicationWindow {
             readonly property int maximumZoom: 6
             property int zoomLevel: 0
             readonly property real zoom: Math.pow(1.25, zoomLevel)
+            property bool pendingScrollToBottom: false
+
+            Timer {
+                id: edgeTurnCooldown
+                interval: 260
+                repeat: false
+            }
+
+            function scrollWithPageTurn(deltaY) {
+                const tol = 4;
+                const maxY = Math.max(0, view.contentHeight - view.height);
+                if (deltaY > 0 && view.contentY >= maxY - tol) {
+                    if (backend.pages > 1 && backend.page < backend.pages && !edgeTurnCooldown.running) {
+                        view.pendingScrollToBottom = false;
+                        edgeTurnCooldown.restart();
+                        backend.nextPage();
+                        return;
+                    }
+                }
+                if (deltaY < 0 && view.contentY <= tol) {
+                    if (backend.pages > 1 && backend.page > 1 && !edgeTurnCooldown.running) {
+                        view.pendingScrollToBottom = true;
+                        edgeTurnCooldown.restart();
+                        backend.previousPage();
+                        return;
+                    }
+                }
+                view.smoothScroll(deltaY);
+            }
 
             function setZoom(level) {
                 const nextLevel = Math.max(minimumZoom, Math.min(maximumZoom, level))
@@ -1774,6 +2261,14 @@ ApplicationWindow {
                     color: win.readingTextColor()
                     selectionColor: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, backend.readingTheme === "dark" ? 0.45 : 0.30)
                     selectedTextColor: win.readingTextColor()
+                    onHeightChanged: {
+                        if (view.pendingScrollToBottom) {
+                            Qt.callLater(function() {
+                                view.contentY = Math.max(0, view.contentHeight - view.height);
+                                view.pendingScrollToBottom = false;
+                            });
+                        }
+                    }
                     onLinkActivated: function(link) {
                         const s = String(link || "");
                         if (s.indexOf("ann:") === 0) {
@@ -1847,9 +2342,16 @@ ApplicationWindow {
                                 return backend.fastPageImageUrl;
                             }
                             onSourceChanged: {
-                                view.contentY = 0
-                                win.refreshHighlightGeometry()
-                                if (backend.followReader) win.centerHighlight()
+                                if (view.pendingScrollToBottom) {
+                                    Qt.callLater(function() {
+                                        view.contentY = Math.max(0, view.contentHeight - view.height);
+                                        view.pendingScrollToBottom = false;
+                                    });
+                                } else {
+                                    view.contentY = 0;
+                                }
+                                win.refreshHighlightGeometry();
+                                if (backend.followReader) win.centerHighlight();
                             }
                             onSourceSizeChanged: {
                                 if (sourceSize.width > 0 && sourceSize.height > 0)
@@ -1858,7 +2360,15 @@ ApplicationWindow {
                             }
                             onWidthChanged: win.refreshHighlightGeometry()
                             onPaintedWidthChanged: win.refreshHighlightGeometry()
-                            onPaintedHeightChanged: win.refreshHighlightGeometry()
+                            onPaintedHeightChanged: {
+                                win.refreshHighlightGeometry();
+                                if (view.pendingScrollToBottom) {
+                                    Qt.callLater(function() {
+                                        view.contentY = Math.max(0, view.contentHeight - view.height);
+                                        view.pendingScrollToBottom = false;
+                                    });
+                                }
+                            }
                             fillMode: Image.PreserveAspectFit
                         }
 
@@ -3661,11 +4171,70 @@ ApplicationWindow {
         }
 
         Rectangle {
+            id: vimCommandBar
+            objectName: "vimCommandBar"
+            Layout.fillWidth: true
+            visible: win.vimCommandOpen
+            implicitHeight: vimCmdRow.implicitHeight + 10
+            color: theme.colors.lighter_background || theme.background
+            border.color: theme.accent
+            border.width: 1
+
+            RowLayout {
+                id: vimCmdRow
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                anchors.topMargin: 4
+                anchors.bottomMargin: 4
+                spacing: 4
+
+                Label {
+                    text: ":"
+                    color: theme.accent
+                    font.family: "monospace"
+                    font.bold: true
+                    font.pixelSize: 13
+                }
+
+                TextField {
+                    id: vimCommandInput
+                    objectName: "vimCommandInput"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    placeholderText: qsTr("w | q | wq | número de página")
+                    font.family: "monospace"
+                    font.pixelSize: 13
+                    onAccepted: win.executeVimCommand(text)
+                    Keys.onEscapePressed: function(event) {
+                        win.closeVimCommandBar(true);
+                        event.accepted = true;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            id: questionPanelBar
             Layout.fillWidth: true
             objectName: "questionPanel"
-            visible: !win.focusMode
+            visible: !win.focusMode || win.focusBottomPeek || question.activeFocus || win.vimCommandOpen
             implicitHeight: questions.implicitHeight + 16
             color: theme.colors.lighter_background || theme.background
+
+            HoverHandler {
+                id: questionPanelHover
+                onHoveredChanged: {
+                    if (!win.focusMode)
+                        return;
+                    if (hovered) {
+                        focusBottomHideTimer.stop();
+                        win.focusBottomPeek = true;
+                    } else {
+                        focusBottomHideTimer.restart();
+                    }
+                }
+            }
 
             ColumnLayout {
                 id: questions
@@ -3676,6 +4245,33 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 4
+
+                    Rectangle {
+                        id: vimModeIndicator
+                        objectName: "vimModeIndicator"
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: vimModeLabelText.implicitWidth + 14
+                        implicitHeight: 24
+                        radius: 6
+                        color: win.vimCommandOpen
+                               ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.28)
+                               : (win.visualMode
+                                  ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22)
+                                  : (theme.colors.selection || theme.background))
+                        border.color: (win.vimCommandOpen || win.visualMode) ? theme.accent : (theme.colors.selection || theme.foreground)
+                        border.width: 1
+
+                        Label {
+                            id: vimModeLabelText
+                            objectName: "vimModeLabelText"
+                            anchors.centerIn: parent
+                            text: win.vimModeLabel()
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            font.bold: true
+                            color: (win.vimCommandOpen || win.visualMode) ? theme.accent : (theme.colors.muted || theme.foreground)
+                        }
+                    }
 
                     TextField {
                         id: question
@@ -3833,6 +4429,12 @@ ApplicationWindow {
                         win.knownAnnotationIds = []
                         win.closeAnnotationPopover()
                         win.visualMode = false
+                        win.vimCommandOpen = false
+                        win.vimGPending = false
+                        win.searchHitIndex = -1
+                        win.vimWordAnchor = -1
+                        win.vimWordCursor = -1
+                        view.pendingScrollToBottom = false
                         win.closeSelectionBar(true)
                         if (!backend.searchAllBooks) {
                             searchInput.text = ""
@@ -3842,7 +4444,14 @@ ApplicationWindow {
                     function onPageChanged() {
                         win.closeSelectionBar(true)
                         win.closeAnnotationPopover()
-                        view.contentY = 0
+                        if (view.pendingScrollToBottom) {
+                            Qt.callLater(function() {
+                                view.contentY = Math.max(0, view.contentHeight - view.height);
+                                view.pendingScrollToBottom = false;
+                            });
+                        } else {
+                            view.contentY = 0;
+                        }
                         win.refreshHighlightGeometry()
                     }
                     function onActiveFragmentRangeChanged() {
@@ -4845,19 +5454,24 @@ ApplicationWindow {
                         { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
                         { keys: "← →", action: qsTr("Página anterior o siguiente") },
                         { keys: "Shift+← →", action: qsTr("Fragmento anterior o siguiente (narración)") },
-                        { keys: "↑ ↓", action: qsTr("Desplazarse dentro de la página") },
+                        { keys: "↑ ↓", action: qsTr("Desplazarse (cambia de página en los bordes)") },
                         { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
                         { keys: "Ctrl+K", action: qsTr("Abrir paleta de comandos") },
                         { keys: "Ctrl+PgUp/Dn", action: qsTr("Capítulo anterior o siguiente") },
                         { keys: "Ctrl+G", action: qsTr("Ir a una página") },
-                        { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
+                        { keys: "h j k l", action: qsTr("Vim NORMAL: navegar / cambiar de página en bordes") },
+                        { keys: "d/u · Ctrl+D/U", action: qsTr("Desplazar media pantalla (con cambio en bordes)") },
+                        { keys: "gg / Shift+G", action: qsTr("Ir a primera o última página") },
+                        { keys: "/ · n / N", action: qsTr("Buscar en el libro y recorrer coincidencias") },
+                        { keys: ":", action: qsTr("Comando Vim (:w, :q, :wq, :<página>)") },
                         { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
-                        { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
+                        { keys: "Z / Esc", action: qsTr("Modo foco (oculta barras; acercá el cursor para mostrarlas)") },
                         { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
                         { keys: "S", action: qsTr("Alternar vista de doble página") },
                         { keys: "M", action: qsTr("Marcar la página actual") },
                         { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
-                        { keys: "V / j k / Y", action: qsTr("Selección visual de fragmentos y guardar resaltado") },
+                        { keys: "V · h/j/k/l/w/b/e/0/$", action: qsTr("Vim VISUAL: extender selección") },
+                        { keys: "Y · 1–5 · Enter · a/n", action: qsTr("Guardar resaltado, color, barra o nota") },
                         { keys: "Ctrl+L", action: qsTr("Abrir biblioteca visual") },
                         { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
                         { keys: "Ctrl+Shift+F", action: qsTr("Buscar en toda la biblioteca") },
@@ -4945,6 +5559,73 @@ ApplicationWindow {
             color: theme.accent
             font.pixelSize: 20
             font.bold: true
+        }
+    }
+
+    Timer {
+        id: focusTopHideTimer
+        interval: 350
+        repeat: false
+        onTriggered: {
+            if (win.focusMode && !focusTopSensorHover.hovered && !toolbarHover.hovered && !scrubberHover.hovered)
+                win.focusTopPeek = false;
+        }
+    }
+
+    Timer {
+        id: focusBottomHideTimer
+        interval: 350
+        repeat: false
+        onTriggered: {
+            if (win.focusMode && !focusBottomSensorHover.hovered && !questionPanelHover.hovered
+                && !question.activeFocus && !win.vimCommandOpen)
+                win.focusBottomPeek = false;
+        }
+    }
+
+    Item {
+        id: focusTopSensor
+        objectName: "focusTopSensor"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: 16
+        z: 45
+        visible: win.focusMode
+
+        HoverHandler {
+            id: focusTopSensorHover
+            onHoveredChanged: {
+                if (hovered) {
+                    focusTopHideTimer.stop();
+                    win.focusTopPeek = true;
+                } else {
+                    focusTopHideTimer.restart();
+                }
+            }
+        }
+    }
+
+    Item {
+        id: focusBottomSensor
+        objectName: "focusBottomSensor"
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: 16
+        z: 45
+        visible: win.focusMode
+
+        HoverHandler {
+            id: focusBottomSensorHover
+            onHoveredChanged: {
+                if (hovered) {
+                    focusBottomHideTimer.stop();
+                    win.focusBottomPeek = true;
+                } else {
+                    focusBottomHideTimer.restart();
+                }
+            }
         }
     }
 }

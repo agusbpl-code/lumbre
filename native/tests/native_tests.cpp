@@ -4008,6 +4008,176 @@ private slots:
         controller.setVoiceMode(QStringLiteral("local"));
         controller.stop();
     }
+
+    void vimModeCommandBarEdgeTurnAndVisualColors() {
+        qmlWarnings.clear();
+        FakeService service;
+        QJsonObject epub{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Vim Reader")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 3},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Primera página de prueba.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Segunda página de prueba.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Tercera página de prueba.")}},
+            }}
+        };
+        service.book = QJsonDocument(epub).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QCOMPARE(controller.page(), 1);
+
+        auto *modeLabel = item(window->contentItem(), QStringLiteral("vimModeLabelText"));
+        QVERIFY(modeLabel);
+        QCOMPARE(modeLabel->property("text").toString(), QStringLiteral("NORMAL"));
+
+        auto *cmdBar = item(window->contentItem(), QStringLiteral("vimCommandBar"));
+        auto *cmdInput = item(window->contentItem(), QStringLiteral("vimCommandInput"));
+        auto *readerView = item(window->contentItem(), QStringLiteral("readerView"));
+        QVERIFY(cmdBar);
+        QVERIFY(cmdInput);
+        QVERIFY(readerView);
+        QCOMPARE(cmdBar->isVisible(), false);
+
+        // ':' opens vimCommandBar and switches indicator to :COMANDO.
+        QTest::keyClick(window, Qt::Key_Colon);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), true);
+        QCOMPARE(cmdBar->isVisible(), true);
+        QCOMPARE(modeLabel->property("text").toString(), QStringLiteral(":COMANDO"));
+
+        // ':2' jumps to page 2 and closes bar.
+        cmdInput->setProperty("text", QStringLiteral("2"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), false);
+        QCOMPARE(cmdBar->isVisible(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.page(), 2, 3000);
+        QCOMPARE(modeLabel->property("text").toString(), QStringLiteral("NORMAL"));
+
+        // ':' + 'w' triggers sync and closes bar.
+        QTest::keyClick(window, Qt::Key_Colon);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), true);
+        cmdInput->setProperty("text", QStringLiteral("w"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), false);
+        QCOMPARE(cmdBar->isVisible(), false);
+
+        // ':' + Escape closes bar and returns focus to readerView.
+        QTest::keyClick(window, Qt::Key_Colon);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), true);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("vimCommandOpen").toBool(), false);
+        QCOMPARE(cmdBar->isVisible(), false);
+        QVERIFY(readerView->property("activeFocus").toBool());
+
+        // Edge auto-page-turn with anti-bounce cooldown.
+        readerView->setProperty("contentY", 0);
+        QMetaObject::invokeMethod(readerView, "scrollWithPageTurn", Q_ARG(QVariant, 500));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.page(), 3, 3000);
+
+        // Immediately calling scrollWithPageTurn again is ignored by cooldown.
+        QMetaObject::invokeMethod(readerView, "scrollWithPageTurn", Q_ARG(QVariant, -500));
+        QCOMPARE(controller.page(), 3);
+
+        // After cooldown expires, scrolling up at top turns back with pendingScrollToBottom.
+        QTest::qWait(320);
+        readerView->setProperty("contentY", 0);
+        QMetaObject::invokeMethod(readerView, "scrollWithPageTurn", Q_ARG(QVariant, -500));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.page(), 2, 3000);
+
+        // Visual mode indicator and color shortcuts (1-5).
+        QTest::keyClick(window, Qt::Key_V);
+        QCOMPARE(window->property("visualMode").toBool(), true);
+        QCOMPARE(modeLabel->property("text").toString(), QStringLiteral("VISUAL"));
+        QTest::keyClick(window, Qt::Key_2);
+        QCOMPARE(window->property("visualMode").toBool(), false);
+        QCOMPARE(modeLabel->property("text").toString(), QStringLiteral("NORMAL"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 1, 3000);
+        QCOMPARE(service.annotationsList.at(0).toObject().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("cyan"));
+
+        QTest::keyClick(window, Qt::Key_V);
+        QTest::keyClick(window, Qt::Key_5);
+        QCOMPARE(window->property("visualMode").toBool(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 2, 3000);
+        QCOMPARE(service.annotationsList.at(1).toObject().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("orange"));
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void focusModeHoverAutoReveal() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(QStringLiteral("/nonexistent-palette"));
+        QQmlApplicationEngine engine;
+        QStringList qmlWarnings;
+        connect(&engine, &QQmlEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &warnings) {
+            for (const auto &warning : warnings)
+                qmlWarnings.append(warning.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &controller);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready() && controller.size() > 0, 3000);
+
+        auto *toolbar = item(window->contentItem(), QStringLiteral("toolbar"));
+        auto *scrubber = item(window->contentItem(), QStringLiteral("readingScrubber"));
+        auto *questionPanel = item(window->contentItem(), QStringLiteral("questionPanel"));
+        QVERIFY(toolbar && scrubber && questionPanel);
+
+        QCOMPARE(toolbar->isVisible(), true);
+        QCOMPARE(scrubber->isVisible(), true);
+        QCOMPARE(questionPanel->isVisible(), true);
+
+        window->setProperty("focusMode", true);
+        QCOMPARE(toolbar->isVisible(), false);
+        QCOMPARE(scrubber->isVisible(), false);
+        QCOMPARE(questionPanel->isVisible(), false);
+
+        window->setProperty("focusTopPeek", true);
+        QCOMPARE(toolbar->isVisible(), true);
+        QCOMPARE(scrubber->isVisible(), true);
+        QCOMPARE(questionPanel->isVisible(), false);
+
+        window->setProperty("focusTopPeek", false);
+        window->setProperty("focusBottomPeek", true);
+        QCOMPARE(toolbar->isVisible(), false);
+        QCOMPARE(questionPanel->isVisible(), true);
+
+        window->setProperty("focusMode", false);
+        QCOMPARE(window->property("focusTopPeek").toBool(), false);
+        QCOMPARE(window->property("focusBottomPeek").toBool(), false);
+        QCOMPARE(toolbar->isVisible(), true);
+        QCOMPARE(questionPanel->isVisible(), true);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
 };
 
 QTEST_MAIN(NativeTests)
