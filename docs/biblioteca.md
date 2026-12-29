@@ -66,3 +66,10 @@ anteriores siguen listándose y su `position` y narración no se tocan.
 python3 -m unittest discover -s tests -p 'test_library.py' -v
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
+
+## Sincronización, Notebooks y Memoria SSOT
+
+Además de los PDF/EPUB de `LECTOR_LIBRARY`, Lumbre mantiene junto a la biblioteca (o en rutas configurables) archivos abiertos legibles en Obsidian o git:
+
+- **`LECTOR_NOTEBOOKS`** (por defecto `<biblioteca>/../notebooks/`): un archivo `<slug>.md` por libro con YAML frontmatter y merge idempotente sincronizado automáticamente con los resaltados SQLite.
+- **`LECTOR_MEMORY`** (por defecto `<biblioteca>/../memoria/`): memoria persistente del agente (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`) indexada en SQLite FTS5 (`<1 ms`) y sincronizada entre dispositivos mediante deltas idempotentes (`/api/sync/memory`).

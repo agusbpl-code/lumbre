@@ -27,10 +27,16 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import android.widget.EditText;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +52,8 @@ public final class ReaderActivity extends Activity {
     private static final int MUTED = 0xffaaaab4;
     private static final int ACCENT = 0xffffd60a;
     private static final int PICK_PDF = 1;
+    private static final String PREF_HUB_URL = "lumbre_hub_url";
+    private static final String DEVICE_ID = "tablet";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences library;
@@ -138,6 +146,7 @@ public final class ReaderActivity extends Activity {
         if (getResources().getConfiguration().screenWidthDp < 720) {
             header.addView(button("Biblioteca", false, this::showLibrary));
         }
+        header.addView(button("Sync", false, this::promptAndSyncHub));
         header.addView(button("Importar PDF", true, this::pickPdf));
         root.addView(header);
         separator(root);
@@ -571,6 +580,100 @@ public final class ReaderActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void promptAndSyncHub() {
+        String saved = library.getString(PREF_HUB_URL, "");
+        EditText input = new EditText(this);
+        input.setHint("http://192.168.0.10:8788");
+        input.setText(saved);
+        new AlertDialog.Builder(this)
+            .setTitle("Sincronizar con Hub Lumbre")
+            .setView(input)
+            .setPositiveButton("Sincronizar", (d, w) -> {
+                String url = input.getText().toString().trim();
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    toast("Ingresá una URL http:// válida.");
+                    return;
+                }
+                while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
+                library.edit().putString(PREF_HUB_URL, url).apply();
+                final String hub = url;
+                if (current != null && page != null) {
+                    syncStateToHub(hub, current.id(), pageIndex + 1, page.count());
+                }
+                pullHubQueue(hub);
+            })
+            .setNegativeButton("Cancelar", null)
+            .show();
+    }
+
+    private void syncStateToHub(String hubUrl, String bookId, int pageNum, int totalPages) {
+        worker.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                double pct = totalPages > 0 ? Math.min(100.0, (pageNum * 100.0) / totalPages) : 0.0;
+                String json = "{\"book_id\":\"" + escapeJson(bookId)
+                    + "\",\"device_id\":\"" + DEVICE_ID
+                    + "\",\"position\":" + passageIndex
+                    + ",\"page\":" + pageNum
+                    + ",\"percent\":" + String.format(Locale.US, "%.1f", pct) + "}";
+                conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/state").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(8000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    runOnUiThread(() -> toast("Progreso sincronizado con el hub."));
+                } else {
+                    runOnUiThread(() -> toast("Hub respondió HTTP " + code));
+                }
+            } catch (IOException ex) {
+                runOnUiThread(() -> toast("Sin conexión con el hub (modo offline)."));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void pullHubQueue(String hubUrl) {
+        worker.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue?status=pending").openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(8000);
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] buf = new byte[2048];
+                        int n;
+                        while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    String text = out.toString(StandardCharsets.UTF_8);
+                    boolean hasPending = text.contains("\"pending\"");
+                    runOnUiThread(() -> toast(hasPending
+                        ? "Hay libros pendientes en la cola del hub."
+                        : "Cola al día: sin libros pendientes."));
+                }
+            } catch (IOException ex) {
+                // Offline-first: ignore silently when hub is unreachable
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private static String escapeJson(String raw) {
+        return raw == null ? "" : raw.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private void toast(String text) {

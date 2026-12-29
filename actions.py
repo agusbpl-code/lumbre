@@ -170,17 +170,27 @@ def _parse_color_and_clean(text):
 
 def _resolve_ordinal_fragment(book, page, ordinal_word, fallback_pos):
     parts = book.get('parts', []) if book else []
-    page_indices = [i for i, p in enumerate(parts) if int(p.get('page', 0) or 0) == page]
-    if not page_indices:
+    if not parts:
         return fallback_pos
-    idx = ORDINALS.get((ordinal_word or '').lower())
-    if idx is None:
-        return page_indices[0]
-    if idx < 0:
-        return page_indices[-1]
-    if idx < len(page_indices):
-        return page_indices[idx]
-    return page_indices[-1]
+    target_idx = ORDINALS.get((ordinal_word or '').lower(), 0)
+    if target_idx >= 0:
+        seen = 0
+        last_hit = None
+        for i, p in enumerate(parts):
+            pg = p.get('page')
+            if pg == page:
+                if seen == target_idx:
+                    return i
+                seen += 1
+                last_hit = i
+            elif last_hit is not None and isinstance(pg, int) and pg > page:
+                return last_hit
+        return last_hit if last_hit is not None else fallback_pos
+    last_hit = None
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].get('page') == page:
+            return i
+    return fallback_pos
 
 
 def _normalize_device_target(raw_target):

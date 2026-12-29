@@ -75,6 +75,22 @@ export function filterAnnotationsForPage(annotations, page) {
   return annotations.filter(item => item && Number(item.page) === target);
 }
 
+export function buildPageImageUrl(bookId, page, { eink = false, crop = false } = {}) {
+  const safeId = encodeURIComponent(String(bookId || ''));
+  const p = Math.max(1, Number.parseInt(page, 10) || 1);
+  const params = [];
+  if (eink) params.push('format=eink');
+  if (crop) params.push('crop=1');
+  const qs = params.length > 0 ? `?${params.join('&')}` : '';
+  return `/books/${safeId}/page/${p}${qs}`;
+}
+
+export function isEditableTarget(target) {
+  if (!target || typeof target !== 'object') return false;
+  const tag = String(target.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable);
+}
+
 function toNormalizedRect(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const imgW = Number(raw.imageWidth ?? raw.image_width ?? 0);

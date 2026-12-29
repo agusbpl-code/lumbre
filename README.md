@@ -129,3 +129,36 @@ PYTHON=.venv/bin/python LECTOR_TEST_MIC=/tmp/lector-pregunta.wav node tests/brow
 
 En una sesión Wayland, `node tests/desktop.cjs` comprueba que el lanzador abre una ventana de Chromium, carga la muestra e inicia la narración. Usa un perfil y una biblioteca temporales. Con `LECTOR_TEST_RELAY=1`, también verifica que el servidor sigue activo si Chromium delega la apertura en una instancia ya iniciada con ese perfil temporal.
 Con Daniela disponible, `LECTOR_TEST_PIPER=1 node tests/desktop.cjs` también compara el audio reproducido con la salida de eSpeak NG para el mismo texto.
+
+---
+
+## Arquitectura unificada multi-dispositivo (v2)
+
+Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin daemons separados ni plugins de KOReader. Ver el diseño completo en [docs/arquitectura-unificada.md](docs/arquitectura-unificada.md) y el prototipo de Kindle 4 en [docs/port-kindle4.md](docs/port-kindle4.md).
+
+### Modos de ejecución
+
+| Modo | Comando | Uso |
+| --- | --- | --- |
+| `hub-gui` | `./lector` o `./native/build/lector_native` | App de escritorio Qt6/Omarchy + hub local |
+| `headless` | `./lector --hub --host 0.0.0.0 --port 8788` | Servidor puro sin GUI (`systemd --user`, VPS, Raspberry Pi) |
+| `device` | `LUMBRE_HUB_URL=http://<hub>:8788 ./lector` | Cliente offline-first con sincronización de deltas |
+| `mcp` | `./lector --mcp` | Servidor MCP built-in (JSON-RPC 2.0 sobre `stdio`, stdlib pura) |
+
+### Capacidades built-in
+- **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), indexados en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
+- **Notebooks Markdown (`notebooks.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS`, sincronizados automáticamente con las anotaciones SQLite.
+- **Sync nativo + OPDS 1.2 (`stats.py`, `opds.py`)**: `/api/status`, `/api/sync/state`, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats`, `/api/devices`, `/api/devices/<id>/queue`, `/opds`, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>`, `/cover/<rel>`.
+- **Agente omnipotente (`actions.py`, `providers.py`)**: comandos compuestos en español rioplatense con ordinales (*"andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave"*), `send_to_device`, `sync_devices`, `undo_last_action` y proveedor local `OllamaProvider`.
+- **Renderizado C++ (`native/src/pdf_worker.cpp`)**: worker persistente sobre `poppler-cpp` + `libpng` con caché LRU de documentos abiertos, autocrop de márgenes y salida E-Ink 4-bit / 8-bit (`?format=eink&crop=1`).
+
+### Benchmarks medidos (`python3 tests/bench_perf.py`)
+
+| Operación | p50 | p95 | p99 | Notas |
+| --- | --- | --- | --- | --- |
+| FTS5 (2000 frags, 200 queries) | `0.496 ms` | `0.764 ms` | `0.945 ms` | índice `5.9 ms` |
+| `shelf.sync` warm (sin cambios) | `0.186 ms` | `0.312 ms` | `0.387 ms` | stat-cache |
+| PDF render cold (`cpp-worker`) | `24.062 ms` | `37.851 ms` | `37.851 ms` | `poppler-cpp` |
+| PDF render warm (LRU hit) | `0.001 ms` | `0.001 ms` | `0.002 ms` | presupuesto en MB |
+| Ahorro E-Ink 4-bit + autocrop | — | — | — | `39,797 B → 13,487 B` (**66.1% menos peso**) |
+| Estrés HTTP 16 clientes (256 reqs) | `41.877 ms` | `45.966 ms` | `56.566 ms` | `0` errores, `peak_py=4.5 MB`, `RSS=40.3 MB` |

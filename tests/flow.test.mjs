@@ -8,6 +8,8 @@ import {
   getPrefetchPages,
   findPageStartPosition,
   filterAnnotationsForPage,
+  buildPageImageUrl,
+  isEditableTarget,
   normalizeAnnotationRects,
   normalizeAction,
   planAgentActions,
@@ -132,4 +134,14 @@ test('planAgentActions normalizes all 8 action types and drops invalid entries',
   assert.deepEqual(planned[7], { type: 'playback', command: 'pause' });
   assert.equal(normalizeAction({ type: 'playback', command: 'invalid' }), null);
   assert.equal(describeAction(planned[6]), 'Velocidad 2×');
+});
+
+test('buildPageImageUrl and isEditableTarget support E-Ink, autocrop and safe shortcuts', () => {
+  assert.equal(buildPageImageUrl('abc', 3), '/books/abc/page/3');
+  assert.equal(buildPageImageUrl('abc', 3, { eink: true }), '/books/abc/page/3?format=eink');
+  assert.equal(buildPageImageUrl('abc', 3, { eink: true, crop: true }), '/books/abc/page/3?format=eink&crop=1');
+  assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'textarea' }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
 });

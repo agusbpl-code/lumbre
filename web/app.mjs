@@ -1,4 +1,6 @@
 import {
+  buildPageImageUrl,
+  isEditableTarget,
   initial,
   transition,
   clampSpeed,
@@ -17,7 +19,7 @@ const labels = {
   listening: 'Escuchando', transcribing: 'Transcribiendo', thinking: 'Preparando respuesta',
   answering: 'Respondiendo', finished: 'Lectura finalizada',
 };
-const providers = { mock: 'Modo de prueba', chatgpt: 'ChatGPT', api: 'API de OpenAI' };
+const providers = { mock: 'Modo de prueba', ollama: 'Ollama (local)', chatgpt: 'ChatGPT', api: 'API de OpenAI' };
 const conversationModes = ['question', 'listening', 'transcribing', 'thinking', 'answering'];
 
 let state = initial;
@@ -38,6 +40,8 @@ let saveTimer;
 let loadVersion = 0;
 let provider = localStorage.getItem('provider') || 'mock';
 if (!Object.hasOwn(providers, provider)) provider = 'mock';
+let einkMode = localStorage.getItem('einkMode') === '1';
+let autocrop = localStorage.getItem('autocrop') === '1';
 
 let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
@@ -175,7 +179,7 @@ function prefetchAdjacentPages(part) {
     prefetchedPages.add(cacheKey);
     const img = new Image();
     img.decoding = 'async';
-    img.src = `/books/${book.id}/page/${target}`;
+    img.src = buildPageImageUrl(book.id, target, { eink: einkMode, crop: autocrop });
   }
 }
 
@@ -250,7 +254,7 @@ function drawDocument(part) {
       const stage = document.createElement('div');
       stage.className = 'pdf-stage';
       const image = document.createElement('img');
-      image.src = `/books/${book.id}/page/${part.page}`;
+      image.src = buildPageImageUrl(book.id, part.page, { eink: einkMode, crop: autocrop });
       image.alt = `Página ${part.page} del PDF`;
       image.onerror = () => { if (pageKey === key) message('No se pudo mostrar la página.'); };
       const overlays = document.createElement('div');

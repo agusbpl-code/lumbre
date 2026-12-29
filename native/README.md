@@ -79,3 +79,10 @@ the same start. One run is one measurement, not a speed comparison.
 
 `OMARCHY_LOOK_SCREENSHOT` and `OMARCHY_LOOK_KEYS` are honoured for
 `omarchy agent look app` screenshots.
+
+## Rendimiento y funciones unificadas (Rondas 3–4)
+
+- **`lumbre_pdf_worker`** (`src/pdf_worker.cpp`): worker persistente opcional sobre `poppler-cpp` + `libpng` (compilado automáticamente por CMake cuando ambos están presentes). Soporta autocrop de márgenes y cuantización E-Ink 4-bit/8-bit.
+- **`PageImageCache` + `PageImageProvider`** (`src/pageimageprovider.h/.cpp`): caché LRU thread-safe de `QImage` acotada estrictamente por bytes (rechaza imágenes > 50% del budget) y prefetch asíncrono de `page±2`.
+- **Smart Jump**: `Ctrl+J` salta a referencias explícitas (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`); `Alt+Left` vuelve por el stack de saltos.
+- **Pestaña `Sync` en el panel lateral**: toggles `E-Ink` y `Recorte`, envío directo `→ Tablet` / `→ Kindle`, sincronización con hub, resumen de estadísticas (racha/hoy/libros) y buscador de memoria SSOT.
