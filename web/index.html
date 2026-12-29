@@ -11,8 +11,9 @@
 <header class="top">
   <div class="brand"><span aria-hidden="true">◒</span> Lumbre</div>
   <div class="top-actions">
+    <button type="button" id="open-library" class="secondary" title="Abrir biblioteca visual (Ctrl+L)">Biblioteca</button>
     <select id="library" aria-label="Biblioteca"></select>
-    <button id="toggle-study" class="secondary" aria-expanded="false" aria-controls="study-sidebar" title="Mostrar u ocultar panel de estudio (notas, índice, búsqueda y sync). Ctrl+F busca en el libro.">Estudio</button>
+    <button id="toggle-study" class="secondary" aria-expanded="false" aria-controls="study-sidebar" title="Mostrar u ocultar panel de estudio (notas, índice, búsqueda y sync). Ctrl+F busca en el libro, Ctrl+Shift+F en toda la biblioteca.">Estudio</button>
     <label class="button secondary import">Importar archivo <input id="file" type="file" accept=".pdf,.epub"></label>
     <button id="settings" class="secondary">Ajustes</button>
   </div>
@@ -49,7 +50,11 @@
 
     <section id="pane-search" class="study-pane" role="tabpanel" aria-labelledby="tab-search" hidden>
       <form id="search-form" class="search-form">
-        <label for="search-input">Buscar en el libro</label>
+        <div class="search-scope" role="group" aria-label="Alcance de búsqueda">
+          <button type="button" id="search-scope-book" class="scope-btn" data-scope="book" aria-pressed="true">Este libro</button>
+          <button type="button" id="search-scope-library" class="scope-btn" data-scope="library" aria-pressed="false" title="Buscar en toda la biblioteca (Ctrl+Shift+F)">Toda la biblioteca</button>
+        </div>
+        <label id="search-label" for="search-input">Buscar en el libro</label>
         <div class="search-row">
           <input id="search-input" type="search" placeholder="Palabras o frase…" autocomplete="off">
           <button type="submit" id="search-submit" class="primary">Ir</button>
@@ -97,7 +102,15 @@
     <section class="player">
       <div class="playhead"><h2>Narración</h2><span class="state" id="status" role="status"></span></div>
       <p id="fragment" class="fragment"></p>
-      <progress id="progress" aria-label="Progreso de lectura" max="1" value="0"></progress>
+      <div id="scrubber" class="scrubber" role="slider" tabindex="0" aria-label="Progreso de lectura" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%">
+        <div class="scrubber-track">
+          <div id="scrubber-fill" class="scrubber-fill"></div>
+          <div id="scrubber-ticks" class="scrubber-ticks" aria-hidden="true"></div>
+          <div id="scrubber-thumb" class="scrubber-thumb" aria-hidden="true"></div>
+        </div>
+        <div id="scrubber-tooltip" class="scrubber-tooltip" role="tooltip" hidden></div>
+        <progress id="progress" class="sr-only" aria-hidden="true" max="1" value="0"></progress>
+      </div>
       <div class="controls">
         <button class="primary" id="play">Reproducir</button>
         <button id="question">Preguntar <kbd>Q</kbd></button>
@@ -162,7 +175,20 @@
     <option value="1.85" selected>1.85</option>
     <option value="2.05">2.05</option>
   </select>
-  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cierra el panel de estudio.</p>
+  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>Ctrl+L</kbd> abre la biblioteca, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>Ctrl+Shift+F</kbd> busca en toda la biblioteca, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cierra el panel o diálogo abierto.</p>
+</dialog>
+<dialog id="library-modal" class="library-modal" aria-label="Biblioteca">
+  <div class="playhead library-modal-head">
+    <div class="library-modal-title">
+      <h2>Biblioteca</h2>
+      <span id="library-count" class="empty"></span>
+    </div>
+    <button type="button" id="close-library" aria-label="Cerrar">✕</button>
+  </div>
+  <div class="library-filter-row">
+    <input id="library-filter" type="search" placeholder="Filtrar por título…" autocomplete="off" aria-label="Filtrar por título">
+  </div>
+  <div id="library-grid" class="library-grid" role="list"></div>
 </dialog>
 </body>
 </html>

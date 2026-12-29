@@ -87,6 +87,7 @@ class Controller : public QObject {
     Q_PROPERTY(QVariantList toc READ toc NOTIFY tocChanged)
     Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged)
+    Q_PROPERTY(bool searchAllBooks READ searchAllBooks WRITE setSearchAllBooks NOTIFY searchAllBooksChanged)
     Q_PROPERTY(double playbackSpeed READ playbackSpeed NOTIFY playbackSpeedChanged)
     Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
     Q_PROPERTY(bool einkMode READ einkMode NOTIFY renderOptionsChanged)
@@ -157,6 +158,7 @@ public:
     QVariantList toc() const { return m_toc; }
     QVariantList searchResults() const { return m_searchResults; }
     QString searchQuery() const { return m_searchQuery; }
+    bool searchAllBooks() const { return m_searchAllBooks; }
     double playbackSpeed() const { return m_playbackSpeed; }
     QString exportedMarkdown() const { return m_exportedMarkdown; }
     bool einkMode() const { return m_einkMode; }
@@ -198,6 +200,7 @@ public:
     Q_INVOKABLE void exportAnnotationsMarkdown();
     Q_INVOKABLE void refreshToc();
     Q_INVOKABLE void searchBook(const QString &query);
+    Q_INVOKABLE void setSearchAllBooks(bool allBooks);
     Q_INVOKABLE void goToPage(int targetPage);
     Q_INVOKABLE void setPlaybackSpeed(double rate);
     Q_INVOKABLE void cyclePlaybackSpeed();
@@ -215,6 +218,7 @@ public:
     Q_INVOKABLE void audioFailed();
     Q_INVOKABLE void refreshLibrary();
     Q_INVOKABLE void openBook(const QString &id);
+    Q_INVOKABLE void openBookAt(const QString &bookId, int fragmentIdx = -1, int targetPage = -1);
     Q_INVOKABLE void ask(const QString &question);
     Q_INVOKABLE void importBook();
     Q_INVOKABLE void importBookPath(const QString &pathOrUrl);
@@ -278,6 +282,7 @@ signals:
     void tocChanged();
     void searchResultsChanged();
     void searchQueryChanged();
+    void searchAllBooksChanged();
     void playbackSpeedChanged();
     void exportedMarkdownChanged();
     void searchRequested(const QString &query);
@@ -435,6 +440,10 @@ private:
     QVariantList m_toc;
     QVariantList m_searchResults;
     QString m_searchQuery;
+    bool m_searchAllBooks = false;
+    QString m_pendingJumpBook;
+    int m_pendingJumpFragment = -1;
+    int m_pendingJumpPage = -1;
     double m_playbackSpeed = 1.0;
     QString m_exportedMarkdown;
     QPointer<QNetworkReply> m_searchReply;

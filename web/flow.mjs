@@ -220,6 +220,115 @@ export function planAgentActions(actions, context = {}) {
   return planned;
 }
 
+export function clamp01(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+export function scrubberRatioToPosition(ratio, totalFragments) {
+  const size = Number(totalFragments);
+  if (!Number.isFinite(size) || size <= 1) return 0;
+  const maxIndex = Math.floor(size) - 1;
+  return Math.round(clamp01(ratio) * maxIndex);
+}
+
+export function positionToScrubberRatio(position, totalFragments, finished = false) {
+  if (finished) return 1;
+  const size = Number(totalFragments);
+  if (!Number.isFinite(size) || size <= 1) return 0;
+  const maxIndex = Math.floor(size) - 1;
+  const pos = Number(position);
+  if (!Number.isFinite(pos)) return 0;
+  return clamp01(pos / maxIndex);
+}
+
+export function computeChapterTicks(tocItems, totalFragments, totalPages, parts = null) {
+  if (!Array.isArray(tocItems) || !tocItems.length) return [];
+  const size = Number(totalFragments) || (Array.isArray(parts) ? parts.length : 0);
+  const pages = Number(totalPages) || 0;
+  if (size <= 0 && pages <= 0) return [];
+
+  const ticks = [];
+  for (const item of tocItems) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title || '').trim();
+    if (!title) continue;
+    const rawPage = item.page != null ? Number(item.page) : NaN;
+    const rawFrag = item.fragment_idx != null ? Number(item.fragment_idx) : NaN;
+    let ratio = null;
+    let resolvedFrag = Number.isInteger(rawFrag) && rawFrag >= 0 ? rawFrag : null;
+
+    if (resolvedFrag === null && Number.isFinite(rawPage) && Array.isArray(parts) && parts.length > 0) {
+      const idx = findPageStartPosition(parts, rawPage);
+      if (idx !== null) resolvedFrag = idx;
+    }
+
+    if (resolvedFrag !== null && size > 1) {
+      ratio = clamp01(resolvedFrag / (size - 1));
+    } else if (Number.isFinite(rawPage) && pages > 1) {
+      ratio = clamp01((rawPage - 1) / (pages - 1));
+    } else if (Number.isFinite(rawPage) && pages === 1) {
+      ratio = 0;
+    } else if (resolvedFrag !== null && size === 1) {
+      ratio = 0;
+    }
+
+    if (ratio === null) continue;
+    const level = Math.max(0, Math.min(3, Number(item.level) || 0));
+    ticks.push({
+      title,
+      page: Number.isFinite(rawPage) ? rawPage : null,
+      fragment_idx: resolvedFrag,
+      level,
+      ratio,
+    });
+  }
+
+  ticks.sort((a, b) => a.ratio - b.ratio || a.level - b.level);
+  const deduped = [];
+  for (const tick of ticks) {
+    const prev = deduped.at(-1);
+    if (prev && Math.abs(prev.ratio - tick.ratio) < 0.0005 && prev.title === tick.title) {
+      continue;
+    }
+    deduped.push(tick);
+  }
+  return deduped;
+}
+
+export function findChapterAtPosition(tocItems, position, page, totalFragments = 0, totalPages = 0) {
+  if (!Array.isArray(tocItems) || !tocItems.length) return null;
+  const posNum = position != null ? Number(position) : NaN;
+  let targetPage = page != null ? Number(page) : NaN;
+  if (!Number.isFinite(targetPage) && Number.isFinite(posNum) && Number(totalFragments) > 1 && Number(totalPages) > 0) {
+    const ratio = clamp01(posNum / (Number(totalFragments) - 1));
+    targetPage = 1 + Math.round(ratio * Math.max(0, Number(totalPages) - 1));
+  }
+
+  let bestByPage = null;
+  let bestPage = -Infinity;
+  let bestByFrag = null;
+  let bestFrag = -Infinity;
+
+  for (const item of tocItems) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title || '').trim();
+    if (!title) continue;
+    const itemPage = item.page != null ? Number(item.page) : NaN;
+    const itemFrag = item.fragment_idx != null ? Number(item.fragment_idx) : NaN;
+    if (Number.isFinite(targetPage) && Number.isFinite(itemPage) && itemPage <= targetPage && itemPage >= bestPage) {
+      bestPage = itemPage;
+      bestByPage = { ...item, title };
+    }
+    if (Number.isFinite(posNum) && Number.isFinite(itemFrag) && itemFrag <= posNum && itemFrag >= bestFrag) {
+      bestFrag = itemFrag;
+      bestByFrag = { ...item, title };
+    }
+  }
+  return bestByFrag || bestByPage || null;
+}
+
 export function describeAction(action) {
   switch (action?.type) {
     case 'go_to_page': return `Ir a pág. ${action.page}`;

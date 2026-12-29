@@ -12,6 +12,8 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -49,6 +51,17 @@ DEVICE_ID = stats_mod.sanitize_device_name(os.environ.get('LUMBRE_DEVICE_ID') or
 NARRATION = NarrationCache(DATA / 'narration')
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.mjs': 'app.mjs', '/flow.mjs': 'flow.mjs'}
 BOOK_ID_RE = r'demo|[a-f0-9]{64}'
+_RE_BOOK_ID = re.compile(BOOK_ID_RE)
+_RE_BOOK = re.compile(rf'/books/({BOOK_ID_RE})(?:/page/(\d{{1,6}}))?')
+_RE_BOOK_COVER = re.compile(rf'/books/({BOOK_ID_RE})/cover')
+_RE_TOC = re.compile(rf'/books/({BOOK_ID_RE})/toc')
+_RE_ANN = re.compile(rf'/books/({BOOK_ID_RE})/annotations')
+_RE_ANN_ITEM = re.compile(rf'/books/({BOOK_ID_RE})/annotations/([a-f0-9]{{32}})')
+_RE_ANN_EXPORT = re.compile(rf'/books/({BOOK_ID_RE})/annotations/export\.md')
+_RE_LOCATE = re.compile(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/locate')
+_RE_COVER = re.compile(r'/cover/(.*)')
+_RE_DEVICE_QUEUE = re.compile(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue')
+_RE_DEVICE_QUEUE_ITEM = re.compile(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue/([a-f0-9]{32})')
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -83,6 +96,26 @@ def _index_if_needed(conn, identifier, book):
         db_mod.index_book_fragments(conn, identifier, book.get('parts', []))
 
 
+def _index_missing_books(conn):
+    indexed = db_mod.list_indexed_book_ids(conn)
+    all_ids = [row[0] for row in conn.execute('SELECT id FROM books').fetchall()]
+    missing = [bid for bid in all_ids if bid not in indexed]
+    if not missing:
+        return 0
+    count = 0
+    for bid in missing:
+        row = conn.execute('SELECT book FROM books WHERE id=?', (bid,)).fetchone()
+        if not row or not row[0]:
+            continue
+        try:
+            book_data = json.loads(row[0])
+        except (TypeError, ValueError):
+            continue
+        db_mod.index_book_fragments(conn, bid, book_data.get('parts', []))
+        count += 1
+    return count
+
+
 def _store_toc_safe(conn, identifier, name, data):
     extractor = getattr(books_mod, 'extract_toc', None)
     if extractor is None or not data:
@@ -110,12 +143,42 @@ def _shutdown_executors():
 atexit.register(_shutdown_executors)
 _STATIC_CACHE = {}
 _CATALOG_CACHE = {}
+_CATALOG_CACHE_LOCK = threading.Lock()
 _STATUS_DISK_CACHE = {}
 _STATUS_DISK_TTL = 5.0
 
 
+def _reading_percent(position, parts_count):
+    try:
+        total = int(parts_count or 0)
+        pos = int(position or 0)
+    except (TypeError, ValueError):
+        return 0
+    if total <= 0 or pos <= 0:
+        return 0
+    clamped = min(pos, total - 1)
+    if total == 1:
+        return 100
+    return max(0, min(100, round(((clamped + 1) / total) * 100)))
+
+
 def _invalidate_catalog_cache():
-    _CATALOG_CACHE.pop(str(DB_PATH), None)
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.pop(str(DB_PATH), None)
+
+
+def _update_catalog_progress(identifier, position):
+    key = str(DB_PATH)
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(key)
+        if cached is None:
+            return
+        pos = max(0, int(position))
+        for item in cached:
+            if item['id'] == identifier:
+                item['position'] = pos
+                item['percent'] = _reading_percent(pos, item.get('parts_count', 0))
+                break
 
 
 def _invalidate_status_disk_cache():
@@ -195,15 +258,33 @@ def refresh_library():
 
 def _list_catalog():
     key = str(DB_PATH)
-    cached = _CATALOG_CACHE.get(key)
-    if cached is not None:
-        return list(cached)
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(key)
+        if cached is not None:
+            return [dict(item) for item in cached]
     with database() as conn:
-        rows = conn.execute('SELECT book FROM books ORDER BY rowid DESC').fetchall()
-    items = [{k: book[k] for k in ('id', 'title', 'kind')} for (value,) in rows
-             for book in [json.loads(value)]]
-    _CATALOG_CACHE[key] = items
-    return list(items)
+        rows = conn.execute('SELECT id, book, position FROM books ORDER BY rowid DESC').fetchall()
+    items = []
+    for row_id, value, pos in rows:
+        book = json.loads(value)
+        book_id = book.get('id', row_id)
+        kind = book.get('kind', '')
+        parts = book.get('parts')
+        parts_count = len(parts) if isinstance(parts, list) else int(book.get('parts_count') or 0)
+        position = max(0, int(pos or 0))
+        items.append({
+            'id': book_id,
+            'title': book.get('title', book_id),
+            'kind': kind,
+            'pages': int(book.get('pages') or 0),
+            'position': position,
+            'parts_count': parts_count,
+            'percent': _reading_percent(position, parts_count),
+            'cover_url': f'/books/{book_id}/cover' if kind in ('pdf', 'epub') else None,
+        })
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE[key] = items
+        return [dict(item) for item in items]
 
 
 @lru_cache(maxsize=16)
@@ -402,8 +483,86 @@ def _sync_with_hub(hub_url):
     return {'ok': True, 'hub': base, 'pushed_deltas': pushed_deltas, 'pulled_deltas': pulled_deltas}
 
 
+def _write_cover_atomic(path: Path, payload: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.cover-', suffix='.tmp')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _book_cover(identifier):
+    """Return `(bytes, mime)` cover for a catalog book, or None if unavailable."""
+    if identifier == 'demo':
+        return None
+    with database() as conn:
+        row = conn.execute('SELECT book, pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
+    if not row:
+        return None
+    try:
+        book = json.loads(row[0]) if row[0] else {}
+    except (TypeError, ValueError):
+        return None
+    kind = book.get('kind', '')
+    if kind not in ('pdf', 'epub'):
+        return None
+    blob, source = row[1], row[2]
+    src_path = None
+    if source:
+        candidate = Path(source)
+        if not candidate.is_absolute():
+            candidate = LIBRARY / candidate
+        if shelf.stored(LIBRARY, str(candidate)):
+            src_path = candidate
+    covers_dir = DATA / 'covers'
+    if src_path is not None:
+        return opds_mod.cached_cover(
+            covers_dir,
+            src_path,
+            render_pdf_page1=lambda p: books_mod.render_pdf_page(p, 1, scale_to=480),
+        )
+    if blob and kind == 'pdf':
+        cache_path = covers_dir / f'blob-{identifier}.cover'
+        try:
+            raw = cache_path.read_bytes()
+            sep = raw.find(b'\n')
+            if sep > 0 and raw[sep + 1:]:
+                mime = raw[:sep].decode('ascii', errors='ignore').strip() or 'image/png'
+                return raw[sep + 1:], mime
+        except OSError:
+            pass
+        try:
+            png = books_mod.render_pdf_page(blob, 1, scale_to=480)
+        except Exception:
+            return None
+        if not png:
+            return None
+        try:
+            _write_cover_atomic(cache_path, b'image/png\n' + png)
+        except OSError:
+            pass
+        return png, 'image/png'
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+
+    def _send_cover(self, cover):
+        if not cover:
+            return self.output({'error': 'Sin portada.'}, status=404)
+        data, mime = cover
+        etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+        cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
+        if self.headers.get('If-None-Match') == etag:
+            return self.output(b'', mime, status=304, headers=cache_headers)
+        return self.output(data, mime, headers=cache_headers)
 
     def log_message(self, *_):
         pass
@@ -554,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- DELETE routes ----
         if method == 'DELETE':
-            del_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations/([a-f0-9]{{32}})', path)
+            del_match = _RE_ANN_ITEM.fullmatch(path)
             if del_match:
                 identifier, aid = del_match.groups()
                 with database() as conn:
@@ -567,7 +726,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not deleted:
                     return self.output({'error': 'No se encontró la anotación.'}, status=404)
                 return self.output({'ok': True, 'id': aid})
-            q_del = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue/([a-f0-9]{32})', path)
+            q_del = _RE_DEVICE_QUEUE_ITEM.fullmatch(path)
             if q_del:
                 dev_id, item_id = q_del.groups()
                 with database() as conn:
@@ -661,7 +820,7 @@ class Handler(BaseHTTPRequestHandler):
                     for d in devices:
                         d['pending_queue'] = int(counts.get(d['device_id'], 0))
                 return self.output({'devices': devices})
-            q_get = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue', path)
+            q_get = _RE_DEVICE_QUEUE.fullmatch(path)
             if q_get:
                 dev_id = q_get.group(1)
                 status_filter = (query.get('status', [''])[0] or '').strip() or None
@@ -685,8 +844,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.output({'error': 'Archivo no encontrado.'}, status=404)
                 mime = opds_mod.MIME_MAP.get(target.suffix.lower(), 'application/octet-stream')
                 return self.stream_file(target, mime, headers={'Content-Disposition': f'attachment; filename="{target.name}"'})
-            if path.startswith('/cover/'):
-                rel = path.removeprefix('/cover/')
+            cover_match = _RE_COVER.fullmatch(path)
+            if cover_match:
+                rel = cover_match.group(1)
                 try:
                     target = opds_mod.resolve_library_file(LIBRARY, rel)
                 except FileNotFoundError:
@@ -696,14 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                     target,
                     render_pdf_page1=lambda p: books_mod.render_pdf_page(p, 1, scale_to=480),
                 )
-                if not cover:
-                    return self.output({'error': 'Sin portada.'}, status=404)
-                data, mime = cover
-                etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-                cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
-                if self.headers.get('If-None-Match') == etag:
-                    return self.output(b'', mime, status=304, headers=cache_headers)
-                return self.output(data, mime, headers=cache_headers)
+                return self._send_cover(cover)
             if path == '/models/api':
                 return self.output(list(OpenAIProvider.models))
             if path == '/models/ollama':
@@ -720,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/search':
                 q = (query.get('q', [''])[0] or '').strip()
                 book_id = (query.get('book_id', [''])[0] or '').strip() or None
-                if book_id is not None and not re.fullmatch(BOOK_ID_RE, book_id):
+                if book_id is not None and not _RE_BOOK_ID.fullmatch(book_id):
                     raise ValueError('Identificador de libro inválido.')
                 try:
                     limit = max(1, min(100, int(query.get('limit', ['25'])[0])))
@@ -731,16 +884,33 @@ class Handler(BaseHTTPRequestHandler):
                 with database() as conn:
                     if book_id:
                         _index_if_needed(conn, book_id, read_book(book_id))
+                    else:
+                        _index_missing_books(conn)
                     results = db_mod.search_fts(conn, q, book_id=book_id, limit=limit)
+                catalog_by_id = {b['id']: b for b in _list_catalog()}
+                if any(hit['book_id'] not in catalog_by_id for hit in results):
+                    _invalidate_catalog_cache()
+                    catalog_by_id = {b['id']: b for b in _list_catalog()}
+                for hit in results:
+                    meta = catalog_by_id.get(hit['book_id']) or {}
+                    title = meta.get('title', '')
+                    hit['book_title'] = title
+                    hit['title'] = title
+                    hit['book_kind'] = meta.get('kind', '')
                 return self.output({'query': q, 'results': results})
 
-            toc_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/toc', path)
+            book_cover_match = _RE_BOOK_COVER.fullmatch(path)
+            if book_cover_match:
+                identifier = book_cover_match.group(1)
+                return self._send_cover(_book_cover(identifier))
+
+            toc_match = _RE_TOC.fullmatch(path)
             if toc_match:
                 identifier = toc_match.group(1)
                 book = read_book(identifier)
                 return self.output({'id': identifier, 'toc': _get_book_toc(identifier, book)})
 
-            ann_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations', path)
+            ann_match = _RE_ANN.fullmatch(path)
             if ann_match:
                 identifier = ann_match.group(1)
                 read_book(identifier)
@@ -748,7 +918,7 @@ class Handler(BaseHTTPRequestHandler):
                     items = annotation_store.list_annotations(conn, identifier)
                 return self.output({'id': identifier, 'annotations': items})
 
-            export_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations/export\.md', path)
+            export_match = _RE_ANN_EXPORT.fullmatch(path)
             if export_match:
                 identifier = export_match.group(1)
                 book = read_book(identifier)
@@ -762,7 +932,7 @@ class Handler(BaseHTTPRequestHandler):
                     headers={'Content-Disposition': f'attachment; filename="{filename}"'},
                 )
 
-            match = re.fullmatch(rf'/books/({BOOK_ID_RE})(?:/page/(\d{{1,6}}))?', path)
+            match = _RE_BOOK.fullmatch(path)
             if match:
                 identifier, page = match.groups()
                 book = read_book(identifier)
@@ -792,7 +962,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(dict(book, position=position, narrationSaved=NARRATION.saved(identifier),
                                         cloudNarrationSaved=NARRATION.saved(identifier, 'cloud')))
 
-            locate_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/locate', path)
+            locate_match = _RE_LOCATE.fullmatch(path)
             if locate_match:
                 identifier, page = locate_match.groups()
                 try:
@@ -912,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             return self.output(dev)
 
-        q_post = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue', path)
+        q_post = _RE_DEVICE_QUEUE.fullmatch(path)
         if q_post:
             dev_id = q_post.group(1)
             book_id = str(data.get('book_id') or '').strip()
@@ -932,7 +1102,7 @@ class Handler(BaseHTTPRequestHandler):
                     _set_playback_speed(conn, data['playback_speed'])
             return self.output(self._config_payload())
 
-        ann_post = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations', path)
+        ann_post = _RE_ANN.fullmatch(path)
         if ann_post:
             identifier = ann_post.group(1)
             book = read_book(identifier)
@@ -973,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Modo de voz inválido.')
         if path == '/narration' or (path == '/speak' and 'id' in data):
             identifier, index = data.get('id'), data.get('position')
-            if not isinstance(identifier, str) or not re.fullmatch(BOOK_ID_RE, identifier):
+            if not isinstance(identifier, str) or not _RE_BOOK_ID.fullmatch(identifier):
                 raise ValueError('Identificador de libro inválido.')
             parts = read_book(identifier)['parts']
             if type(index) is not int or not 0 <= index < len(parts):
@@ -998,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.output(cloud_speech(word) if voice_mode == 'cloud' else speak(word), 'audio/wav')
         if path in ('/progress', '/ask'):
             identifier = data.get('id')
-            if not isinstance(identifier, str) or not re.fullmatch(BOOK_ID_RE, identifier):
+            if not isinstance(identifier, str) or not _RE_BOOK_ID.fullmatch(identifier):
                 raise ValueError('Identificador de libro inválido.')
             book = read_book(identifier)
             index = data.get('position')
@@ -1007,6 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/progress':
                 with database() as conn:
                     conn.execute('UPDATE books SET position=? WHERE id=?', (index, identifier))
+                _update_catalog_progress(identifier, index)
                 return self.output({'ok': True})
             question = data.get('question')
             if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:

@@ -15,6 +15,10 @@ import {
   normalizeAction,
   planAgentActions,
   describeAction,
+  scrubberRatioToPosition,
+  positionToScrubberRatio,
+  computeChapterTicks,
+  findChapterAtPosition,
 } from '../web/flow.mjs';
 
 test('interrupts reading, answers follow-ups, and resumes the same sentence', () => {
@@ -157,4 +161,83 @@ test('buildPageImageUrl and isEditableTarget support E-Ink, autocrop and safe sh
   assert.equal(isEditableTarget({ tagName: 'textarea' }), true);
   assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
   assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
+});
+
+test('scrubberRatioToPosition and positionToScrubberRatio clamp ratios cleanly', () => {
+  assert.equal(scrubberRatioToPosition(0, 10), 0);
+  assert.equal(scrubberRatioToPosition(1, 10), 9);
+  assert.equal(scrubberRatioToPosition(0.5, 11), 5);
+  assert.equal(scrubberRatioToPosition(-0.4, 10), 0);
+  assert.equal(scrubberRatioToPosition(1.8, 10), 9);
+  assert.equal(scrubberRatioToPosition(0.7, 1), 0);
+  assert.equal(scrubberRatioToPosition(0.5, 0), 0);
+  assert.equal(scrubberRatioToPosition(NaN, 10), 0);
+
+  assert.equal(positionToScrubberRatio(0, 11), 0);
+  assert.equal(positionToScrubberRatio(5, 11), 0.5);
+  assert.equal(positionToScrubberRatio(10, 11), 1);
+  assert.equal(positionToScrubberRatio(0, 1), 0);
+  assert.equal(positionToScrubberRatio(0, 1, true), 1);
+  assert.equal(positionToScrubberRatio(3, 11, true), 1);
+});
+
+test('computeChapterTicks maps tocItems using parts, fragment_idx, or pages and degrades gracefully', () => {
+  assert.deepEqual(computeChapterTicks([], 10, 5), []);
+  assert.deepEqual(computeChapterTicks(null, 10, 5), []);
+  assert.deepEqual(computeChapterTicks([{ title: 'Intro', page: 1 }], 0, 0), []);
+
+  const parts = [
+    { page: 1 }, { page: 1 },
+    { page: 2 }, { page: 2 },
+    { page: 3 },
+  ];
+  const toc = [
+    { title: 'Capítulo 1', page: 1, level: 0 },
+    { title: 'Capítulo 2', page: 2, level: 1 },
+    { title: 'Epílogo', page: 3, level: 0 },
+    { title: '   ', page: 2, level: 0 },
+  ];
+  const byParts = computeChapterTicks(toc, 5, 3, parts);
+  assert.equal(byParts.length, 3);
+  assert.deepEqual(byParts.map(t => ({ title: t.title, ratio: t.ratio, level: t.level })), [
+    { title: 'Capítulo 1', ratio: 0, level: 0 },
+    { title: 'Capítulo 2', ratio: 0.5, level: 1 },
+    { title: 'Epílogo', ratio: 1, level: 0 },
+  ]);
+
+  const byPages = computeChapterTicks(
+    [{ title: 'Inicio', page: 1, level: 0 }, { title: 'Mitad', page: 6, level: 0 }, { title: 'Fin', page: 11, level: 0 }],
+    0,
+    11,
+  );
+  assert.deepEqual(byPages.map(t => t.ratio), [0, 0.5, 1]);
+
+  const byFrag = computeChapterTicks(
+    [{ title: 'Parte A', fragment_idx: 2, level: 0 }, { title: 'Parte B', fragment_idx: 4, level: 1 }],
+    5,
+    0,
+  );
+  assert.deepEqual(byFrag.map(t => t.ratio), [0.5, 1]);
+});
+
+test('findChapterAtPosition resolves active chapter by page, fragment, or interpolated ratio', () => {
+  const toc = [
+    { title: 'Prólogo', page: 1, level: 0 },
+    { title: 'Capítulo 1', page: 3, level: 0 },
+    { title: 'Sección 1.1', page: 5, level: 1 },
+    { title: 'Capítulo 2', page: 8, level: 0 },
+  ];
+  assert.equal(findChapterAtPosition([], 0, 1), null);
+  assert.equal(findChapterAtPosition(toc, 0, 1)?.title, 'Prólogo');
+  assert.equal(findChapterAtPosition(toc, 4, 4)?.title, 'Capítulo 1');
+  assert.equal(findChapterAtPosition(toc, 10, 6)?.title, 'Sección 1.1');
+  assert.equal(findChapterAtPosition(toc, 18, 9)?.title, 'Capítulo 2');
+  assert.equal(findChapterAtPosition(toc, 9, null, 10, 10)?.title, 'Capítulo 2');
+
+  const fragToc = [
+    { title: 'A', fragment_idx: 0 },
+    { title: 'B', fragment_idx: 5 },
+  ];
+  assert.equal(findChapterAtPosition(fragToc, 3, null)?.title, 'A');
+  assert.equal(findChapterAtPosition(fragToc, 6, null)?.title, 'B');
 });

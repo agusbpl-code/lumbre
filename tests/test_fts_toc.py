@@ -477,6 +477,118 @@ class ConcurrentServerTests(unittest.TestCase):
                 self._get(f'/books/{book_id}/page/1', headers={'If-None-Match': etag})
             self.assertEqual(ctx.exception.code, 304)
 
+    def test_tcp_nodelay_global_search_rich_catalog_and_cover(self):
+        # TCP_NODELAY enabled on Handler
+        self.assertTrue(app_mod.Handler.disable_nagle_algorithm)
+
+        # Rich catalog metadata on GET /books
+        st, _, raw = self._get('/books')
+        self.assertEqual(st, 200)
+        catalog = json.loads(raw)
+        demo_entry = next(b for b in catalog if b['id'] == 'demo')
+        pdf_entry = next(b for b in catalog if b['kind'] == 'pdf')
+        book_id = pdf_entry['id']
+
+        for entry in (demo_entry, pdf_entry):
+            for key in ('id', 'title', 'kind', 'pages', 'position', 'parts_count', 'percent', 'cover_url'):
+                self.assertIn(key, entry)
+        self.assertIsNone(demo_entry['cover_url'])
+        self.assertEqual(pdf_entry['cover_url'], f'/books/{book_id}/cover')
+        self.assertEqual(pdf_entry['pages'], 2)
+        self.assertGreaterEqual(pdf_entry['parts_count'], 2)
+        self.assertEqual(pdf_entry['position'], 0)
+        self.assertEqual(pdf_entry['percent'], 0)
+
+        # POST /progress updates cached catalog position & percent without invalidating cache
+        last_idx = demo_entry['parts_count'] - 1
+        st, resp = self._post_json('/progress', {'id': 'demo', 'position': last_idx})
+        self.assertEqual(st, 200)
+        self.assertTrue(resp['ok'])
+
+        st, _, raw_after = self._get('/books')
+        self.assertEqual(st, 200)
+        demo_after = next(b for b in json.loads(raw_after) if b['id'] == 'demo')
+        self.assertEqual(demo_after['position'], last_idx)
+        self.assertEqual(demo_after['percent'], 100)
+
+        # Insert an unindexed book directly into SQLite to verify lazy indexing on global /search
+        extra_id = 'c' * 64
+        extra_book = {
+            'id': extra_id,
+            'title': 'Ensayo de Prueba',
+            'kind': 'epub',
+            'pages': 1,
+            'parts': [{'page': 1, 'text': 'El término exclusivo cuanticos aparece aquí.'}],
+        }
+        with app_mod.database() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO books (id, book, pdf, source, position) VALUES (?, ?, NULL, NULL, 0)',
+                (extra_id, json.dumps(extra_book)),
+            )
+
+        # Cross-book global search (no book_id) lazily indexes and enriches results
+        st, _, search_raw = self._get('/search?q=cuanticos')
+        self.assertEqual(st, 200)
+        hits = json.loads(search_raw)['results']
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['book_id'], extra_id)
+        self.assertEqual(hits[0]['book_title'], 'Ensayo de Prueba')
+        self.assertEqual(hits[0]['title'], 'Ensayo de Prueba')
+        self.assertEqual(hits[0]['book_kind'], 'epub')
+
+        # Scoped/global search for PDF also carries book_title, title, book_kind
+        st, _, pdf_search_raw = self._get('/search?q=sesgo')
+        self.assertEqual(st, 200)
+        pdf_hits = json.loads(pdf_search_raw)['results']
+        self.assertGreaterEqual(len(pdf_hits), 1)
+        pdf_hit = next(h for h in pdf_hits if h['book_id'] == book_id)
+        self.assertEqual(pdf_hit['book_title'], pdf_entry['title'])
+        self.assertEqual(pdf_hit['title'], pdf_entry['title'])
+        self.assertEqual(pdf_hit['book_kind'], 'pdf')
+
+        # /books/<id>/cover: 404 for demo and missing book
+        with self.assertRaises(HTTPError) as ctx_demo:
+            self._get('/books/demo/cover')
+        self.assertEqual(ctx_demo.exception.code, 404)
+
+        with self.assertRaises(HTTPError) as ctx_missing:
+            self._get(f'/books/{"d" * 64}/cover')
+        self.assertEqual(ctx_missing.exception.code, 404)
+
+        # /books/<id>/cover: 200 + ETag + 304 for source PDF and BLOB PDF fallback
+        if shutil.which('pdftoppm'):
+            st, headers, cover_png = self._get(f'/books/{book_id}/cover')
+            self.assertEqual(st, 200)
+            self.assertTrue(cover_png.startswith(b'\x89PNG'))
+            etag = headers.get('ETag')
+            self.assertTrue(etag)
+            self.assertEqual(headers.get('Cache-Control'), 'private, max-age=3600')
+            with self.assertRaises(HTTPError) as ctx_304:
+                self._get(f'/books/{book_id}/cover', headers={'If-None-Match': etag})
+            self.assertEqual(ctx_304.exception.code, 304)
+
+            # BLOB-only PDF cover fallback
+            blob_id = 'e' * 64
+            blob_book = {
+                'id': blob_id,
+                'title': 'PDF Blob',
+                'kind': 'pdf',
+                'pages': 1,
+                'parts': [{'page': 1, 'text': 'Contenido blob.'}],
+            }
+            with app_mod.database() as conn:
+                conn.execute(
+                    'INSERT OR REPLACE INTO books (id, book, pdf, source, position) VALUES (?, ?, ?, NULL, 0)',
+                    (blob_id, json.dumps(blob_book), self.pdf_bytes),
+                )
+            st_blob, blob_headers, blob_png = self._get(f'/books/{blob_id}/cover')
+            self.assertEqual(st_blob, 200)
+            self.assertTrue(blob_png.startswith(b'\x89PNG'))
+            self.assertTrue(blob_headers.get('ETag'))
+            with self.assertRaises(HTTPError) as ctx_blob_304:
+                self._get(f'/books/{blob_id}/cover', headers={'If-None-Match': blob_headers['ETag']})
+            self.assertEqual(ctx_blob_304.exception.code, 304)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -256,6 +256,13 @@ private:
             payload = QJsonDocument(QJsonObject{
                 {QStringLiteral("results"), searchHits}
             }).toJson(QJsonDocument::Compact);
+        } else if (path.startsWith("/books/") && path.endsWith("/cover")) {
+            QImage image(1, 1, QImage::Format_ARGB32);
+            image.fill(QColor(QStringLiteral("#336699")));
+            QBuffer buffer(&payload);
+            buffer.open(QIODevice::WriteOnly);
+            image.save(&buffer, "PNG");
+            type = "image/png";
         } else if (path.startsWith("/books/") && !path.contains("/page/")) {
             const QString id = QString::fromUtf8(path.mid(int(qstrlen("/books/"))));
             if (id == QStringLiteral("demo")) {
@@ -2488,6 +2495,208 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(memoryList->property("count").toInt(), 0, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(memoryEmptyLabel->isVisible(), 3000);
         QVERIFY(memoryEmptyLabel->property("text").toString().contains(QStringLiteral("inexistente")));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void globalSearchOmitsBookIdAndRendersCrossBookResult() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.addBook(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("quantum")},
+            {QStringLiteral("title"), QStringLiteral("Mecánica Cuántica")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 3},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Intro cuántica.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Principio de incertidumbre.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Conclusión cuántica.")}},
+            }}
+        });
+        service.searchHits = QJsonArray{
+            QJsonObject{{QStringLiteral("book_id"), QStringLiteral("quantum")},
+                        {QStringLiteral("book_title"), QStringLiteral("Mecánica Cuántica")},
+                        {QStringLiteral("fragment_idx"), 1},
+                        {QStringLiteral("page"), 2},
+                        {QStringLiteral("snippet"), QStringLiteral("Principio de <mark>incertidumbre</mark>.")}}
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QVERIFY(!controller.searchAllBooks());
+
+        // Ctrl+Shift+F opens Study Drawer on Search tab with searchAllBooks enabled.
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier | Qt::ShiftModifier);
+        auto *drawer = item(window->contentItem(), QStringLiteral("studyDrawer"));
+        QVERIFY(drawer);
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->isVisible(), 3000);
+        QCOMPARE(window->property("studyTab").toInt(), 2);
+        QVERIFY(controller.searchAllBooks());
+
+        auto *searchInput = item(drawer, QStringLiteral("searchInput"));
+        auto *searchList = item(drawer, QStringLiteral("searchList"));
+        QVERIFY(searchInput);
+        QVERIFY(searchList);
+        searchInput->setProperty("text", QStringLiteral("incertidumbre"));
+        searchInput->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!service.lastSearchQuery.isEmpty(), 3000);
+        QVERIFY2(!service.lastSearchQuery.contains(QStringLiteral("book_id=")),
+                 qPrintable(QStringLiteral("Expected no book_id in query, got: %1").arg(service.lastSearchQuery)));
+        QTRY_COMPARE_WITH_TIMEOUT(searchList->property("count").toInt(), 1, 3000);
+
+        QQuickItem *delegate = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(QMetaObject::invokeMethod(
+            searchList, "itemAtIndex", Qt::DirectConnection,
+            Q_RETURN_ARG(QQuickItem *, delegate), Q_ARG(int, 0)) && delegate != nullptr, 3000);
+        auto *badge = item(delegate, QStringLiteral("searchResultBookBadge"));
+        QVERIFY(badge);
+        QCOMPARE(badge->property("text").toString(), QStringLiteral("Mecánica Cuántica"));
+
+        // Clicking cross-book result calls openBookAt() and lands on the target fragment.
+        const QPointF clickPt = delegate->mapToScene(QPointF(delegate->width() * 0.5, delegate->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clickPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("quantum"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 1, 3000);
+        QCOMPARE(controller.page(), 2);
+
+        // Switching back to book-scoped search includes book_id again.
+        service.lastSearchQuery.clear();
+        controller.setSearchAllBooks(false);
+        QTRY_VERIFY_WITH_TIMEOUT(service.lastSearchQuery.contains(QStringLiteral("book_id=quantum")), 3000);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void openBookAtJumpsAfterLoadAndWhenAlreadyOpen() {
+        FakeService service;
+        service.addBook(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("history")},
+            {QStringLiteral("title"), QStringLiteral("Historia Antigua")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 3},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Capítulo 1.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Capítulo 2.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Capítulo 3.")}},
+            }}
+        });
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        // Cross-book jump stores pending fragment until loadBook finishes.
+        controller.openBookAt(QStringLiteral("history"), 2, 3);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("history"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.mode(), QStringLiteral("paused"), 3000);
+        QCOMPARE(controller.position(), 2);
+        QCOMPARE(controller.page(), 3);
+
+        // Same-book openBookAt jumps immediately.
+        controller.openBookAt(QStringLiteral("history"), 1, 2);
+        QCOMPARE(controller.position(), 1);
+        QCOMPARE(controller.page(), 2);
+        controller.stop();
+    }
+
+    void catalogMetadataParsesAndLibraryDialogOpensWithCtrlLAndClosesWithEscape() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.catalog = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("demo")},
+                        {QStringLiteral("title"), QStringLiteral("Muestra sintética")},
+                        {QStringLiteral("kind"), QStringLiteral("pdf")},
+                        {QStringLiteral("pages"), 120},
+                        {QStringLiteral("position"), 30},
+                        {QStringLiteral("percent"), 25.0},
+                        {QStringLiteral("cover_url"), QStringLiteral("/books/demo/cover")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("nocover")},
+                        {QStringLiteral("title"), QStringLiteral("Libro sin portada")},
+                        {QStringLiteral("kind"), QStringLiteral("epub")}}
+        };
+        service.extraBooks.insert(QStringLiteral("nocover"), QJsonDocument(
+            syntheticBook(QStringLiteral("nocover"), QStringLiteral("Libro sin portada"), QStringLiteral("epub")))
+            .toJson(QJsonDocument::Compact));
+        service.tocList = QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Cap 1")}, {QStringLiteral("page"), 1}},
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Cap 2")}, {QStringLiteral("page"), 2}}
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 2, 3000);
+
+        const QVariantMap first = controller.library().at(0).toMap();
+        QCOMPARE(first.value(QStringLiteral("pages")).toInt(), 120);
+        QCOMPARE(first.value(QStringLiteral("position")).toInt(), 30);
+        QCOMPARE(first.value(QStringLiteral("percent")).toDouble(), 25.0);
+        QCOMPARE(first.value(QStringLiteral("cover_url")).toString(),
+                 service.url() + QStringLiteral("/books/demo/cover"));
+
+        const QVariantMap second = controller.library().at(1).toMap();
+        QCOMPARE(second.value(QStringLiteral("title")).toString(), QStringLiteral("Libro sin portada"));
+        QVERIFY(!second.contains(QStringLiteral("cover_url")));
+
+        // Verify scrubber click-to-seek and chapter ticks
+        auto *scrubber = item(window->contentItem(), QStringLiteral("readingScrubber"));
+        QVERIFY(scrubber);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.toc().size(), 2, 3000);
+        const QPointF scrubEnd = scrubber->mapToScene(QPointF(scrubber->width() * 0.99, scrubber->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scrubEnd.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 2, 3000);
+
+        // Library dialog opens with Ctrl+L, filters, and closes with Escape restoring prior focus.
+        auto *question = item(window->contentItem(), QStringLiteral("question"));
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("libraryDialog"));
+        QVERIFY(question);
+        QVERIFY(dialog);
+        question->forceActiveFocus();
+        QTRY_VERIFY(question->hasActiveFocus());
+
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+
+        auto *filterInput = dialog->findChild<QQuickItem *>(QStringLiteral("libraryFilterInput"));
+        auto *grid = dialog->findChild<QQuickItem *>(QStringLiteral("libraryGrid"));
+        QVERIFY(filterInput);
+        QVERIFY(grid);
+        QTRY_COMPARE_WITH_TIMEOUT(grid->property("count").toInt(), 2, 3000);
+        filterInput->setProperty("text", QStringLiteral("portada"));
+        QTRY_COMPARE_WITH_TIMEOUT(grid->property("count").toInt(), 1, 3000);
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(question->hasActiveFocus(), 3000);
+
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
     }

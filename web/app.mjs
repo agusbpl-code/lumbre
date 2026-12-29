@@ -12,6 +12,10 @@ import {
   normalizeAnnotationRects,
   planAgentActions,
   describeAction,
+  scrubberRatioToPosition,
+  positionToScrubberRatio,
+  computeChapterTicks,
+  findChapterAtPosition,
 } from './flow.mjs';
 
 const $ = id => document.getElementById(id);
@@ -57,6 +61,8 @@ let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
 let tocItems = [];
 let searchResults = [];
+let searchScope = 'book';
+let catalogBooks = [];
 let selectedColor = normalizeColor(localStorage.getItem('highlightColor') || 'yellow');
 let activeTab = 'notes';
 let studyOpen = localStorage.getItem('studyOpen') === '1';
@@ -66,6 +72,10 @@ let searchVersion = 0;
 let memoryController;
 let memoryVersion = 0;
 let lastFocusBeforeStudy = null;
+let lastFocusBeforeLibrary = null;
+let scrubberDragging = false;
+let scrubberDragPos = null;
+let scrubberTicks = [];
 const prefetchedPages = new Set();
 const followCache = new Map();
 let followVersion = 0;
@@ -312,19 +322,76 @@ function drawEta(part) {
   if (!etaEl || !book || !part) return;
   const remaining = state.mode === 'finished' ? 0 : Math.max(0, state.size - state.position);
   const mins = estimateReadingMinutes(remaining, playbackSpeed);
-  let activeChapter = '';
-  let bestPage = -Infinity;
-  for (const item of tocItems) {
-    const itemPage = Number(item?.page);
-    if (item?.page != null && Number.isFinite(itemPage) && itemPage <= part.page && itemPage >= bestPage && item.title) {
-      bestPage = itemPage;
-      activeChapter = String(item.title).trim();
-    }
-  }
+  const activeChapter = findChapterAtPosition(tocItems, state.position, part.page, state.size, book.pages);
   const parts = [];
   if (mins > 0) parts.push(`~${mins} min`);
-  if (activeChapter) parts.push(activeChapter);
+  if (activeChapter?.title) parts.push(activeChapter.title);
   etaEl.textContent = parts.join(' · ');
+}
+
+function updateScrubberVisual(ratio, valueText = null) {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(Number(ratio)) ? Number(ratio) : 0));
+  const pct = (clamped * 100).toFixed(3);
+  const fill = $('scrubber-fill');
+  const thumb = $('scrubber-thumb');
+  const scrubber = $('scrubber');
+  if (fill) fill.style.width = `${pct}%`;
+  if (thumb) thumb.style.left = `${pct}%`;
+  if ($('progress')) $('progress').value = clamped;
+  if (scrubber) {
+    const rounded = Math.round(clamped * 100);
+    scrubber.setAttribute('aria-valuenow', String(rounded));
+    scrubber.setAttribute('aria-valuetext', valueText ?? `${rounded}%`);
+  }
+}
+
+function drawScrubberTicks() {
+  const container = $('scrubber-ticks');
+  if (!container) return;
+  container.replaceChildren();
+  scrubberTicks = book ? computeChapterTicks(tocItems, state.size || book.parts.length, book.pages, book.parts) : [];
+  for (const tick of scrubberTicks) {
+    const el = document.createElement('span');
+    el.className = 'scrubber-tick';
+    el.dataset.level = String(tick.level);
+    el.style.left = `${(tick.ratio * 100).toFixed(3)}%`;
+    el.title = tick.page != null ? `Pág. ${tick.page} · ${tick.title}` : tick.title;
+    container.append(el);
+  }
+}
+
+function describeScrubberRatio(ratio) {
+  if (!book || !book.parts.length) return { pos: 0, page: 1, text: '' };
+  const pos = scrubberRatioToPosition(ratio, state.size || book.parts.length);
+  const part = book.parts[pos] || book.parts[0];
+  const page = part?.page ?? 1;
+  const totalPages = book.pages || 1;
+  const chapter = findChapterAtPosition(tocItems, pos, page, state.size || book.parts.length, totalPages);
+  const text = chapter?.title ? `Pág. ${page} / ${totalPages} · ${chapter.title}` : `Pág. ${page} / ${totalPages}`;
+  return { pos, page, text };
+}
+
+function scrubberRatioFromClientX(clientX) {
+  const scrubber = $('scrubber');
+  if (!scrubber) return 0;
+  const rect = scrubber.getBoundingClientRect();
+  if (rect.width <= 0) return 0;
+  return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+}
+
+function showScrubberTooltip(ratio) {
+  const tip = $('scrubber-tooltip');
+  if (!tip || !book || !book.parts.length) return;
+  const { text } = describeScrubberRatio(ratio);
+  tip.textContent = text;
+  const pct = Math.max(6, Math.min(94, ratio * 100));
+  tip.style.left = `${pct.toFixed(2)}%`;
+  tip.hidden = false;
+}
+
+function hideScrubberTooltip() {
+  const tip = $('scrubber-tooltip');
+  if (tip) tip.hidden = true;
 }
 
 function draw() {
@@ -340,7 +407,11 @@ function draw() {
   $('next').disabled = part.page === book.parts.at(-1).page;
   $('fragment').textContent = part.text;
   $('status').textContent = labels[state.mode];
-  $('progress').value = state.mode === 'finished' ? 1 : state.position / state.size;
+  if (!scrubberDragging) {
+    const ratio = positionToScrubberRatio(state.position, state.size, state.mode === 'finished');
+    const info = describeScrubberRatio(ratio);
+    updateScrubberVisual(ratio, info.text || `${Math.round(ratio * 100)}%`);
+  }
   $('play').textContent = state.mode === 'reading' ? 'Pausar' : 'Reproducir';
   $('form').hidden = !conversationModes.includes(state.mode);
   $('send').disabled = state.mode !== 'question';
@@ -643,6 +714,28 @@ function drawToc() {
   }
 }
 
+function getCatalogTitle(bookId) {
+  if (!bookId) return '';
+  if (book?.id === bookId && book.title) return book.title;
+  const match = catalogBooks.find(item => item.id === bookId);
+  return match?.title || '';
+}
+
+function setSearchScope(scope, { rerun = true } = {}) {
+  searchScope = scope === 'library' ? 'library' : 'book';
+  const bookBtn = $('search-scope-book');
+  const libBtn = $('search-scope-library');
+  const label = $('search-label');
+  if (bookBtn) bookBtn.setAttribute('aria-pressed', String(searchScope === 'book'));
+  if (libBtn) libBtn.setAttribute('aria-pressed', String(searchScope === 'library'));
+  if (label) {
+    label.textContent = searchScope === 'library' ? 'Buscar en toda la biblioteca' : 'Buscar en el libro';
+  }
+  const q = $('search-input')?.value?.trim() || '';
+  if (rerun && q) runSearch(q);
+  else drawSearchResults();
+}
+
 function drawSearchResults() {
   const list = $('search-results');
   list.replaceChildren();
@@ -650,7 +743,9 @@ function drawSearchResults() {
   if (!q) {
     const empty = document.createElement('p');
     empty.className = 'empty';
-    empty.textContent = 'Escribí para buscar con Ctrl+F.';
+    empty.textContent = searchScope === 'library'
+      ? 'Escribí para buscar en toda la biblioteca (Ctrl+Shift+F).'
+      : 'Escribí para buscar con Ctrl+F.';
     list.append(empty);
     return;
   }
@@ -666,10 +761,18 @@ function drawSearchResults() {
     btn.type = 'button';
     btn.className = 'search-hit';
     const meta = document.createElement('small');
+    meta.className = 'search-hit-meta';
     const sameBook = !hit.book_id || hit.book_id === book?.id;
-    meta.textContent = sameBook
-      ? `Pág. ${hit.page ?? '—'} · Frag. ${(hit.fragment_idx ?? 0) + 1}`
-      : `${hit.title || hit.book_id} · Pág. ${hit.page ?? '—'}`;
+    if (!sameBook || searchScope === 'library') {
+      const badge = document.createElement('span');
+      badge.className = 'search-book-badge';
+      badge.textContent = hit.book_title || hit.title || getCatalogTitle(hit.book_id) || hit.book_id || 'Libro';
+      const pageLabel = document.createElement('span');
+      pageLabel.textContent = `Pág. ${hit.page ?? '—'}`;
+      meta.append(badge, pageLabel);
+    } else {
+      meta.textContent = `Pág. ${hit.page ?? '—'} · Frag. ${(hit.fragment_idx ?? 0) + 1}`;
+    }
     const snippet = document.createElement('span');
     const rawSnippet = String(hit.snippet || hit.text || '');
     for (const part of rawSnippet.split(/(<mark>[\s\S]*?<\/mark>)/gi)) {
@@ -685,11 +788,17 @@ function drawSearchResults() {
     }
     btn.append(meta, snippet);
     btn.onclick = async () => {
-      if (hit.book_id && hit.book_id !== book?.id) {
-        await load(hit.book_id);
+      try {
+        if (hit.book_id && hit.book_id !== book?.id) {
+          await load(hit.book_id);
+        }
+        const fragIdx = hit.fragment_idx != null ? Number(hit.fragment_idx) : NaN;
+        const pageNum = hit.page != null ? Number(hit.page) : NaN;
+        if (Number.isInteger(fragIdx) && fragIdx >= 0) dispatch({ type: 'seek', position: fragIdx });
+        else if (Number.isInteger(pageNum) && pageNum > 0) jumpToPage(pageNum);
+      } catch (error) {
+        message(error.message);
       }
-      if (Number.isInteger(hit.fragment_idx)) dispatch({ type: 'seek', position: hit.fragment_idx });
-      else if (Number.isInteger(hit.page)) jumpToPage(hit.page);
     };
     list.append(btn);
   }
@@ -718,7 +827,10 @@ async function refreshToc(bookId = book?.id) {
     tocItems = [];
   }
   drawToc();
-  if (book?.id === bookId) drawEta(book.parts[state.position]);
+  if (book?.id === bookId) {
+    drawScrubberTicks();
+    drawEta(book.parts[state.position]);
+  }
 }
 
 async function createAnnotation({ fragment_idx, page, quote, note, color } = {}) {
@@ -792,7 +904,7 @@ async function runSearch(query) {
   searchController = activeController;
   try {
     const params = new URLSearchParams({ q });
-    if (book?.id) params.set('book_id', book.id);
+    if (searchScope !== 'library' && book?.id) params.set('book_id', book.id);
     const res = await get(`/search?${params.toString()}`, { signal: activeController.signal });
     if (token !== searchVersion) return;
     searchResults = Array.isArray(res) ? res : (res.results || []);
@@ -947,19 +1059,195 @@ async function load(id) {
   $('library').value = id;
   $('input').value = '';
   turns = [];
+  scrubberTicks = [];
   drawTurns();
   drawNotes();
   drawToc();
+  drawScrubberTicks();
   drawSearchResults();
   dispatch({ type: 'load', position: result.position, size: result.parts.length });
   localStorage.setItem('book', id);
   Promise.all([refreshAnnotations(id), refreshToc(id)]).catch(() => {});
 }
 
+function normalizeFilterText(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function coverHue(key) {
+  const s = String(key || 'lumbre');
+  let hash = 0;
+  for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) >>> 0;
+  return hash % 360;
+}
+
+function getBookPercent(item) {
+  if (!item) return null;
+  if (book && item.id === book.id && state.size > 0) {
+    return Math.round(positionToScrubberRatio(state.position, state.size, state.mode === 'finished') * 100);
+  }
+  const explicit = item.percent ?? item.percent_finished ?? item.progress_percent;
+  if (explicit != null && explicit !== '' && Number.isFinite(Number(explicit))) {
+    return Math.max(0, Math.min(100, Math.round(Number(explicit))));
+  }
+  if (item.position != null && Number(item.total_fragments) > 1) {
+    return Math.round(positionToScrubberRatio(item.position, item.total_fragments) * 100);
+  }
+  if (item.page != null && Number(item.pages) > 0) {
+    return Math.max(0, Math.min(100, Math.round((Number(item.page) / Number(item.pages)) * 100)));
+  }
+  return null;
+}
+
+function formatKindBadge(kind) {
+  return { pdf: 'PDF', epub: 'EPUB', demo: 'DEMO' }[String(kind || '').toLowerCase()] || 'LIBRO';
+}
+
+function drawLibraryGrid() {
+  const grid = $('library-grid');
+  const countEl = $('library-count');
+  if (!grid) return;
+  const query = normalizeFilterText($('library-filter')?.value || '').trim();
+  const filtered = query
+    ? catalogBooks.filter(item => normalizeFilterText(item.title || item.id).includes(query))
+    : catalogBooks;
+
+  if (countEl) {
+    countEl.textContent = query
+      ? `${filtered.length} / ${catalogBooks.length} libros`
+      : `${catalogBooks.length} ${catalogBooks.length === 1 ? 'libro' : 'libros'}`;
+  }
+
+  grid.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = query ? `Sin libros que coincidan con «${$('library-filter').value.trim()}».` : 'La biblioteca está vacía.';
+    grid.append(empty);
+    return;
+  }
+
+  for (const item of filtered) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'library-card';
+    card.setAttribute('role', 'listitem');
+    if (book?.id && item.id === book.id) {
+      card.classList.add('is-active');
+      card.setAttribute('aria-current', 'true');
+    }
+
+    const cover = document.createElement('div');
+    cover.className = 'book-cover';
+    const kindLabel = formatKindBadge(item.kind);
+
+    const fallback = document.createElement('div');
+    fallback.className = 'cover-fallback';
+    fallback.style.setProperty('--cover-hue', String(coverHue(item.id || item.title)));
+    const eyebrow = document.createElement('span');
+    eyebrow.className = 'cover-fallback-eyebrow';
+    eyebrow.textContent = kindLabel;
+    const fallbackTitle = document.createElement('span');
+    fallbackTitle.className = 'cover-fallback-title';
+    fallbackTitle.textContent = item.title || item.id;
+    fallback.append(eyebrow, fallbackTitle);
+    cover.append(fallback);
+
+    const shouldTryImg = item.kind !== 'demo'
+      && item.cover_url !== null
+      && item.cover_url !== false
+      && item.cover_url !== '';
+    if (shouldTryImg) {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.alt = '';
+      img.src = typeof item.cover_url === 'string'
+        ? item.cover_url
+        : `/books/${encodeURIComponent(item.id)}/cover`;
+      img.onerror = () => { img.remove(); };
+      cover.append(img);
+    }
+
+    const badge = document.createElement('span');
+    badge.className = 'book-format-badge';
+    badge.textContent = kindLabel;
+    cover.append(badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'book-card-meta';
+    const title = document.createElement('span');
+    title.className = 'book-card-title';
+    title.textContent = item.title || item.id;
+    meta.append(title);
+
+    const pct = getBookPercent(item);
+    const prog = document.createElement('div');
+    prog.className = 'book-card-progress';
+    const bar = document.createElement('div');
+    bar.className = 'book-card-bar';
+    const fill = document.createElement('span');
+    fill.style.width = `${pct ?? 0}%`;
+    bar.append(fill);
+    const pctLabel = document.createElement('span');
+    pctLabel.className = 'book-card-pct';
+    pctLabel.textContent = pct != null ? `${pct}%` : '—';
+    prog.append(bar, pctLabel);
+    meta.append(prog);
+
+    card.append(cover, meta);
+    card.onclick = () => {
+      closeLibraryModal();
+      load(item.id).catch(error => message(error.message));
+    };
+    grid.append(card);
+  }
+}
+
+async function refreshCatalogOnly() {
+  try {
+    const books = await get('/books');
+    if (!Array.isArray(books)) return;
+    catalogBooks = books;
+    const currentVal = $('library').value;
+    $('library').replaceChildren(...books.map(item => new Option(item.title, item.id)));
+    if (book?.id && books.some(item => item.id === book.id)) $('library').value = book.id;
+    else if (currentVal && books.some(item => item.id === currentVal)) $('library').value = currentVal;
+    if ($('library-modal')?.open) drawLibraryGrid();
+  } catch { /* keep cached catalog */ }
+}
+
+function openLibraryModal() {
+  const modal = $('library-modal');
+  if (!modal) return;
+  if (!modal.open) {
+    const active = document.activeElement;
+    lastFocusBeforeLibrary = isFocusableVisible(active) && !modal.contains(active) ? active : $('open-library');
+    drawLibraryGrid();
+    modal.showModal();
+    refreshCatalogOnly();
+  }
+  const filter = $('library-filter');
+  if (filter) {
+    filter.focus();
+    filter.select();
+  }
+}
+
+function closeLibraryModal() {
+  const modal = $('library-modal');
+  if (modal?.open) modal.close();
+}
+
 async function listBooks(id) {
   const books = await get('/books');
-  $('library').replaceChildren(...books.map(item => new Option(item.title, item.id)));
-  await load(books.some(item => item.id === id) ? id : 'demo');
+  catalogBooks = Array.isArray(books) ? books : [];
+  $('library').replaceChildren(...catalogBooks.map(item => new Option(item.title, item.id)));
+  if ($('library-modal')?.open) drawLibraryGrid();
+  await load(catalogBooks.some(item => item.id === id) ? id : 'demo');
 }
 
 function toggle() {
@@ -1184,6 +1472,81 @@ $('search-input').oninput = () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => runSearch($('search-input').value), 160);
 };
+$('search-scope-book').onclick = () => setSearchScope('book');
+$('search-scope-library').onclick = () => setSearchScope('library');
+$('open-library').onclick = openLibraryModal;
+$('close-library').onclick = closeLibraryModal;
+$('library-filter').oninput = drawLibraryGrid;
+$('library-modal').addEventListener('close', () => {
+  const candidates = [lastFocusBeforeLibrary, $('open-library'), $('play'), $('document')];
+  for (const el of candidates) {
+    if (el && !$('library-modal').contains(el) && isFocusableVisible(el)) {
+      el.focus();
+      break;
+    }
+  }
+});
+$('library-modal').addEventListener('click', event => {
+  if (event.target === $('library-modal')) closeLibraryModal();
+});
+const scrubberEl = $('scrubber');
+if (scrubberEl) {
+  scrubberEl.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !book || !book.parts.length) return;
+    scrubberDragging = true;
+    scrubberEl.classList.add('is-scrubbing');
+    try { scrubberEl.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    const ratio = scrubberRatioFromClientX(event.clientX);
+    const info = describeScrubberRatio(ratio);
+    scrubberDragPos = info.pos;
+    updateScrubberVisual(ratio, info.text);
+    showScrubberTooltip(ratio);
+  });
+  scrubberEl.addEventListener('pointermove', event => {
+    if (!book || !book.parts.length) return;
+    const ratio = scrubberRatioFromClientX(event.clientX);
+    if (scrubberDragging) {
+      const info = describeScrubberRatio(ratio);
+      scrubberDragPos = info.pos;
+      updateScrubberVisual(ratio, info.text);
+    }
+    showScrubberTooltip(ratio);
+  });
+  const finishScrub = (event, commit) => {
+    if (!scrubberDragging) return;
+    scrubberDragging = false;
+    scrubberEl.classList.remove('is-scrubbing');
+    try { scrubberEl.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    const targetPos = scrubberDragPos;
+    scrubberDragPos = null;
+    if (commit && Number.isInteger(targetPos)) {
+      dispatch({ type: 'seek', position: targetPos });
+    } else if (book) {
+      const ratio = positionToScrubberRatio(state.position, state.size, state.mode === 'finished');
+      const info = describeScrubberRatio(ratio);
+      updateScrubberVisual(ratio, info.text);
+    }
+  };
+  scrubberEl.addEventListener('pointerup', event => finishScrub(event, true));
+  scrubberEl.addEventListener('pointercancel', event => finishScrub(event, false));
+  scrubberEl.addEventListener('pointerleave', () => {
+    if (!scrubberDragging) hideScrubberTooltip();
+  });
+  scrubberEl.addEventListener('keydown', event => {
+    if (!book || !book.parts.length) return;
+    let target = null;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') target = state.position - 1;
+    else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') target = state.position + 1;
+    else if (event.key === 'Home') target = 0;
+    else if (event.key === 'End') target = state.size - 1;
+    else if (event.key === 'PageDown') { event.preventDefault(); move(1); return; }
+    else if (event.key === 'PageUp') { event.preventDefault(); move(-1); return; }
+    if (target !== null) {
+      event.preventDefault();
+      dispatch({ type: 'seek', position: target });
+    }
+  });
+}
 $('library').onchange = event => load(event.target.value).catch(error => message(error.message));
 $('file').onchange = async event => {
   const file = event.target.files[0];
@@ -1239,20 +1602,43 @@ document.addEventListener('visibilitychange', () => {
 });
 
 document.addEventListener('keydown', event => {
-  if ((event.ctrlKey || event.metaKey) && ['f', 'k'].includes(event.key.toLowerCase())) {
+  const key = event.key.toLowerCase();
+  const mod = event.ctrlKey || event.metaKey;
+  if (mod && event.shiftKey && key === 'f') {
+    if (isEditableTarget(event.target) || $('preferences').open || $('library-modal').open) return;
     event.preventDefault();
     setStudyOpen(true);
     setStudyTab('search');
+    setSearchScope('library', { rerun: true });
     $('search-input').focus();
     $('search-input').select();
     return;
   }
-  if (event.key === 'Escape' && studyOpen && !$('preferences').open) {
-    setStudyOpen(false, { restoreFocus: true });
+  if (mod && !event.shiftKey && !event.altKey && key === 'l') {
+    if (isEditableTarget(event.target) || $('preferences').open) return;
+    event.preventDefault();
+    openLibraryModal();
     return;
   }
+  if (mod && !event.shiftKey && ['f', 'k'].includes(key)) {
+    if ($('library-modal').open) return;
+    event.preventDefault();
+    setStudyOpen(true);
+    setStudyTab('search');
+    if (searchScope !== 'book') setSearchScope('book', { rerun: true });
+    $('search-input').focus();
+    $('search-input').select();
+    return;
+  }
+  if (event.key === 'Escape') {
+    if ($('library-modal').open) return;
+    if (studyOpen && !$('preferences').open) {
+      setStudyOpen(false, { restoreFocus: true });
+      return;
+    }
+  }
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || $('preferences').open ||
-      isEditableTarget(event.target)) return;
+      $('library-modal').open || isEditableTarget(event.target)) return;
   if (event.code === 'Space' && !event.target.closest('button, a')) { event.preventDefault(); toggle(); }
   if (event.code === 'KeyQ') { event.preventDefault(); interrupt(); }
   if (event.key === '/') {

@@ -373,6 +373,12 @@ def is_book_indexed(conn, book_id):
     return row is not None
 
 
+def list_indexed_book_ids(conn):
+    """Return the set of `book_id` values currently present in `fragments_fts`."""
+    rows = conn.execute('SELECT DISTINCT book_id FROM fragments_fts').fetchall()
+    return {row[0] for row in rows}
+
+
 def search_fts(conn, query, book_id=None, limit=25):
     """Search indexed book fragments with BM25 ranking and highlighted snippets.
 

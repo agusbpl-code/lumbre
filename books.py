@@ -139,20 +139,106 @@ def png_size(data):
     return struct.unpack('>II', data[16:24])
 
 
+_BYTES_ID_CACHE = OrderedDict()
+_BYTES_ID_CACHE_MAX = 64
+_BYTES_ID_CACHE_LOCK = threading.Lock()
+_FAST_HASH_LIMIT = 262_144  # 256 KiB
+
+
+def _bytes_fingerprint(view):
+    """Fast length + multi-slice blake2b fingerprint (holds no reference to `view`)."""
+    n = len(view)
+    h = hashlib.blake2b(digest_size=16)
+    h.update(struct.pack('<Q', n))
+    chunk = 4096
+    if n <= chunk * 8:
+        h.update(view)
+    else:
+        step = (n - chunk) / 7.0
+        for i in range(8):
+            offset = int(round(i * step))
+            h.update(view[offset:offset + chunk])
+    return (n, h.digest())
+
+
+def _source_cache_id(data, book_id=None):
+    """Return a stable cache key without reading disk files or re-hashing large buffers."""
+    if book_id is not None:
+        return str(book_id)
+    if isinstance(data, (str, Path)):
+        src = Path(data)
+        try:
+            st = src.stat()
+            tag = f'path:{src.resolve()}:{st.st_size}:{st.st_mtime_ns}'
+        except OSError:
+            tag = f'path:{src}'
+        return hashlib.sha256(tag.encode('utf-8', errors='replace')).hexdigest()
+    view = memoryview(data)
+    if len(view) <= _FAST_HASH_LIMIT:
+        return hashlib.sha256(view).hexdigest()
+    fp = _bytes_fingerprint(view)
+    with _BYTES_ID_CACHE_LOCK:
+        digest = _BYTES_ID_CACHE.get(fp)
+        if digest is not None:
+            _BYTES_ID_CACHE.move_to_end(fp)
+            return digest
+    digest = hashlib.sha256(view).hexdigest()
+    with _BYTES_ID_CACHE_LOCK:
+        _BYTES_ID_CACHE[fp] = digest
+        _BYTES_ID_CACHE.move_to_end(fp)
+        while len(_BYTES_ID_CACHE) > _BYTES_ID_CACHE_MAX:
+            _BYTES_ID_CACHE.popitem(last=False)
+    return digest
+
+
+def _cached_image_size(layout_dict):
+    if not layout_dict:
+        return None
+    img_sz = layout_dict.get('imageSize')
+    if img_sz and img_sz.get('width') and img_sz.get('height'):
+        return (int(img_sz['width']), int(img_sz['height']))
+    return None
+
+
 def render_size(data, page, book_id=None):
     """Tamaño en píxeles de la página renderizada por pdftoppm a escala fija."""
-    cache_id = book_id if book_id is not None else hashlib.sha256(data).hexdigest()
+    cache_id = _source_cache_id(data, book_id)
+    cached_layout = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
+    img_sz = _cached_image_size(cached_layout)
+    if img_sz is not None:
+        return img_sz
     cached = DEFAULT_PAGE_CACHE.get_png(cache_id, page, dpi=1500)
     if cached is not None:
         return png_size(cached)
-    png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
-                   '-singlefile', '-png', '-'], data)
+    if isinstance(data, (str, Path)):
+        png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
+                       '-singlefile', '-png', str(data)])
+    else:
+        png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
+                       '-singlefile', '-png', '-'], data)
+    DEFAULT_PAGE_CACHE.put_png(cache_id, page, png, dpi=1500)
     return png_size(png)
 
 
-def page_words(data, page):
+def page_words(data, page, book_id=None):
     """Palabras de la página con su rect en puntos PDF (origen arriba-izquierda)."""
-    html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), '-', '-'], data).decode('utf-8')
+    cache_id = _source_cache_id(data, book_id)
+    cached = DEFAULT_PAGE_CACHE.get_words(cache_id, page, dpi=1500)
+    if cached is not None:
+        return cached
+    cached_layout = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
+    if cached_layout is not None and cached_layout.get('words') is not None:
+        result = dict(
+            width=cached_layout.get('width'),
+            height=cached_layout.get('height'),
+            words=cached_layout['words'],
+        )
+        DEFAULT_PAGE_CACHE.put_words(cache_id, page, result, dpi=1500)
+        return result
+    if isinstance(data, (str, Path)):
+        html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), str(data), '-']).decode('utf-8')
+    else:
+        html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), '-', '-'], data).decode('utf-8')
     page_match = re.search(r'<page width="([\d.]+)" height="([\d.]+)"', html)
     width = float(page_match.group(1)) if page_match else None
     height = float(page_match.group(2)) if page_match else None
@@ -162,7 +248,8 @@ def page_words(data, page):
         words.append(dict(xMin=float(match.group(1)), yMin=float(match.group(2)),
                           xMax=float(match.group(3)), yMax=float(match.group(4)),
                           text=match.group(5)))
-    return dict(width=width, height=height, words=words)
+    result = dict(width=width, height=height, words=words)
+    return DEFAULT_PAGE_CACHE.put_words(cache_id, page, result, dpi=1500)
 
 
 def _norm_word(word):
@@ -170,7 +257,7 @@ def _norm_word(word):
                    if not unicodedata.combining(c)).strip('.,;:¡¿!?()[]"\'…')
 
 
-def locate_fragment(data, page, fragment, *, layout=None):
+def locate_fragment(data, page, fragment, *, layout=None, book_id=None):
     """Rect del pasaje en puntos PDF, o None si no se localiza con certeza.
 
     Busca las palabras del pasaje como subsecuencia ordenada de las palabras de
@@ -179,7 +266,7 @@ def locate_fragment(data, page, fragment, *, layout=None):
     encuentra, devuelve None.
     """
     if layout is None:
-        layout = page_words(data, page)
+        layout = page_words(data, page, book_id=book_id)
     if layout['width'] is None or not layout['words']:
         return None
     target = [norm for w in fragment.split() if (norm := _norm_word(w))]
@@ -202,17 +289,21 @@ def locate_fragment(data, page, fragment, *, layout=None):
                 yMax=max(words[p]['yMax'] for p in span))
 
 
-def page_layout(data, page):
+def page_layout(data, page, book_id=None):
     """Coordenadas de palabras y tamaño de imagen de una página.
 
     Devuelve dict con width/height del PDF en puntos, la lista de palabras con
     sus rectos, y imageSize (ancho, alto en píxeles) de la imagen renderizada
     por pdftoppm a escala fija. Nunca se inventan coordenadas.
     """
-    layout = page_words(data, page)
-    image_size = render_size(data, page)
-    layout['imageSize'] = dict(width=image_size[0], height=image_size[1])
-    return layout
+    cache_id = _source_cache_id(data, book_id)
+    cached = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
+    if cached is not None and cached.get('words') is not None and _cached_image_size(cached) is not None:
+        return cached
+    layout = page_words(data, page, book_id=cache_id)
+    image_size = render_size(data, page, book_id=cache_id)
+    full_layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
+    return DEFAULT_PAGE_CACHE.put_layout(cache_id, page, full_layout, dpi=1500)
 
 
 def scale_rect(rect, layout):
@@ -229,20 +320,27 @@ def scale_rect(rect, layout):
                 imageHeight=layout['imageSize']['height'])
 
 
-def fragment_location(data, page, fragment):
+def fragment_location(data, page, fragment, book_id=None):
     """Rect del pasaje en píxeles de la imagen renderizada, o None.
 
     Devuelve dict con x, y, width, height en píxeles de la imagen de pdftoppm,
     más imageWidth/imageHeight. Devuelve None si el pasaje no es localizable,
     sin inventar coordenadas.
     """
-    layout = page_words(data, page)
-    rect = locate_fragment(data, page, fragment, layout=layout)
+    cache_id = _source_cache_id(data, book_id)
+    layout = page_words(data, page, book_id=cache_id)
+    rect = locate_fragment(data, page, fragment, layout=layout, book_id=cache_id)
     if rect is None:
         return None
-    image_size = render_size(data, page)
-    layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
-    return scale_rect(rect, layout)
+    cached_layout = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
+    image_size = _cached_image_size(cached_layout)
+    if image_size is None:
+        image_size = render_size(data, page, book_id=cache_id)
+        full_layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
+        DEFAULT_PAGE_CACHE.put_layout(cache_id, page, full_layout, dpi=1500)
+    else:
+        full_layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
+    return scale_rect(rect, full_layout)
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +791,11 @@ def render_pdf_page(source, page, scale_to=1500, fmt='rgb', crop=False):
             rendered = PDF_WORKER.render(src_path, page_num, scale_to=scale, fmt=norm_fmt, crop=bool(crop))
             if rendered is not None:
                 return rendered
-        pdf_bytes = src_path.read_bytes()
+        png = command(
+            ['pdftoppm', '-f', str(page_num), '-l', str(page_num),
+             '-scale-to', str(scale), '-singlefile', '-png', str(src_path)],
+        )
+        return postprocess_png(png, fmt=norm_fmt, crop=bool(crop))
     else:
         pdf_bytes = source
         if PDF_WORKER.available():

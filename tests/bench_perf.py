@@ -214,6 +214,37 @@ def bench_pdf_render(tmp_dir):
     print(f'{"E-Ink4+crop savings":<34} rgb={len(rgb):7d} B  eink4={len(eink4):7d} B  saved={savings:5.1f}%  ({worker_label})')
 
 
+def bench_fragment_location(tmp_dir):
+    if not shutil.which('pdftotext') or not shutil.which('pdftoppm'):
+        print(f'{"/locate (fragment_location)":<34} SKIPPED (poppler tools not found)')
+        return
+    pdf_bytes = _make_multipage_pdf(4)
+    pdf_path = tmp_dir / 'bench-locate.pdf'
+    pdf_path.write_bytes(pdf_bytes)
+    book_id = 'bench-locate-book'
+    fragment = 'sesgo cognitivo y regresion logistica'
+
+    books.DEFAULT_PAGE_CACHE.clear()
+    cold_samples = []
+    for page in (1, 2):
+        t0 = time.perf_counter()
+        loc = books.fragment_location(pdf_path, page, fragment, book_id=book_id)
+        cold_samples.append((time.perf_counter() - t0) * 1000.0)
+        assert loc is not None
+
+    warm_samples = []
+    for i in range(100):
+        page = 1 if i % 2 == 0 else 2
+        t0 = time.perf_counter()
+        loc = books.fragment_location(pdf_path, page, fragment, book_id=book_id)
+        warm_samples.append((time.perf_counter() - t0) * 1000.0)
+        assert loc is not None
+
+    _fmt_row('/locate cold (path, worker/bbox)', cold_samples)
+    _fmt_row('/locate warm (cached words+size)', warm_samples)
+    books.DEFAULT_PAGE_CACHE.clear()
+
+
 def bench_http_concurrent_16(tmp_dir):
     import http.client
     import json
@@ -354,6 +385,7 @@ def main():
         bench_fts5(tmp_dir)
         bench_shelf_sync(tmp_dir)
         bench_pdf_render(tmp_dir)
+        bench_fragment_location(tmp_dir)
         bench_narration_prefetch(tmp_dir)
         bench_http_concurrent_16(tmp_dir)
 

@@ -113,6 +113,61 @@ class LocateTests(unittest.TestCase):
         self.assertEqual(loc['imageWidth'], 1160)
         self.assertEqual(loc['imageHeight'], 1500)
 
+    def test_locate_caches_words_and_layout_and_supports_path_source(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tf:
+            tf.write(self.pdf)
+            pdf_path = Path(tf.name)
+        try:
+            book_id = 'test-locate-cache-book'
+            # Cold call with Path source: populates words, layout (with imageSize), and PNG
+            with mock.patch.object(books, 'command', wraps=books.command) as cmd_spy:
+                loc1 = fragment_location(pdf_path, 1, 'La primera frase.', book_id=book_id)
+            self.assertIsNotNone(loc1)
+            self.assertEqual(loc1['imageWidth'], 1160)
+            self.assertEqual(loc1['imageHeight'], 1500)
+            # Zero-copy: pdftotext receives the disk Path instead of '-' with stdin bytes
+            bbox_calls = [c for c in cmd_spy.call_args_list if c.args and c.args[0][0] == 'pdftotext']
+            self.assertEqual(len(bbox_calls), 1)
+            self.assertIn(str(pdf_path), bbox_calls[0].args[0])
+            self.assertIsNone(bbox_calls[0].kwargs.get('data'))
+
+            self.assertIsNotNone(books.DEFAULT_PAGE_CACHE.get_words(book_id, 1, dpi=1500))
+            cached_layout = books.DEFAULT_PAGE_CACHE.get_layout(book_id, 1, dpi=1500)
+            self.assertIsNotNone(cached_layout)
+            self.assertEqual(cached_layout['imageSize'], {'width': 1160, 'height': 1500})
+
+            # Warm call: zero subprocesses and zero PDF worker calls
+            with mock.patch.object(books, 'command', side_effect=AssertionError('should not invoke command')), \
+                 mock.patch.object(books.PDF_WORKER, 'render', side_effect=AssertionError('should not invoke worker')):
+                loc2 = fragment_location(pdf_path, 1, 'La segunda frase.', book_id=book_id)
+                sz = books.render_size(pdf_path, 1, book_id=book_id)
+                words = books.page_words(pdf_path, 1, book_id=book_id)
+            self.assertIsNotNone(loc2)
+            self.assertNotAlmostEqual(loc1['x'], loc2['x'])
+            self.assertEqual(sz, (1160, 1500))
+            self.assertTrue(words['words'])
+        finally:
+            pdf_path.unlink(missing_ok=True)
+            books.DEFAULT_PAGE_CACHE.clear()
+
+    def test_large_bytes_cache_id_avoids_rehashing(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        # Pad PDF above _FAST_HASH_LIMIT (256 KiB) with a valid PDF comment
+        large_pdf = self.pdf + b'\n% ' + b'x' * (300 * 1024) + b'\n'
+        with mock.patch.object(books.hashlib, 'sha256', wraps=books.hashlib.sha256) as sha_spy:
+            id1 = books._source_cache_id(large_pdf)
+            id2 = books._source_cache_id(large_pdf)
+        self.assertEqual(id1, id2)
+        self.assertEqual(sha_spy.call_count, 1)
+        # Ensure cache holds no strong reference to the buffer itself
+        with books._BYTES_ID_CACHE_LOCK:
+            for k, v in books._BYTES_ID_CACHE.items():
+                self.assertIsInstance(k[0], int)
+                self.assertIsInstance(k[1], bytes)
+                self.assertEqual(len(k[1]), 16)
+                self.assertIsInstance(v, str)
+
     def test_endpoint_locate_returns_coords_and_degrades(self):
         directory = tempfile.mkdtemp(prefix='lector-locate-')
         try:

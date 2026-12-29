@@ -33,7 +33,7 @@ ApplicationWindow {
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
                                         || library.popup.visible || goToPageDialog.opened
-                                        || commandPaletteDialog.opened
+                                        || commandPaletteDialog.opened || libraryDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
                                             && !settingsDialog.opened && !help.opened
 
@@ -79,6 +79,80 @@ ApplicationWindow {
             if (backend.library[i] && backend.library[i].id === id)
                 return i;
         return 0;
+    }
+
+    function bookTitleById(id) {
+        if (!id) return "";
+        const books = backend.library || [];
+        for (let i = 0; i < books.length; ++i) {
+            if (books[i] && books[i].id === id)
+                return books[i].title || id;
+        }
+        return id;
+    }
+
+    function filteredLibrary(query) {
+        const books = backend.library || [];
+        const q = String(query || "").trim().toLowerCase();
+        if (q.length === 0)
+            return books;
+        const out = [];
+        for (let i = 0; i < books.length; ++i) {
+            const b = books[i];
+            if (!b) continue;
+            const hay = ((b.title || "") + " " + (b.kind || "")).toLowerCase();
+            if (hay.indexOf(q) !== -1)
+                out.push(b);
+        }
+        return out;
+    }
+
+    function openLibraryDialog() {
+        win.priorFocusItem = win.activeFocusItem;
+        libraryFilterInput.text = "";
+        backend.refreshLibrary();
+        libraryDialog.open();
+        libraryFilterInput.forceActiveFocus();
+    }
+
+    function chapterTitleForPage(pageNum) {
+        const toc = backend.toc || [];
+        let title = "";
+        for (let i = 0; i < toc.length; ++i) {
+            const entry = toc[i];
+            if (entry && (entry.page || 1) <= pageNum && entry.title)
+                title = String(entry.title);
+        }
+        return title;
+    }
+
+    function pageForFragment(fragIdx) {
+        const size = backend.size || 0;
+        const pages = Math.max(1, backend.pages || 1);
+        if (size <= 1) return 1;
+        return Math.max(1, Math.min(pages, Math.round(1 + (fragIdx / (size - 1)) * (pages - 1))));
+    }
+
+    function scrubberTicks() {
+        const toc = backend.toc || [];
+        const pages = Math.max(1, backend.pages || 1);
+        if (toc.length === 0 || pages <= 1)
+            return [];
+        const seen = {};
+        const out = [];
+        for (let i = 0; i < toc.length; ++i) {
+            const ch = toc[i];
+            if (!ch) continue;
+            const p = Math.max(1, Math.min(pages, ch.page || 1));
+            if (seen[p]) continue;
+            seen[p] = true;
+            out.push({
+                ratio: (p - 1) / (pages - 1),
+                page: p,
+                title: ch.title || ""
+            });
+        }
+        return out;
     }
 
     function parsedHighlight() {
@@ -263,6 +337,13 @@ ApplicationWindow {
             { label: qsTr("Resaltar fragmento"), hint: "Shift+H", kind: "action", run: function() {
                 if (backend.size > 0) backend.addAnnotation("", win.selectedNoteColor || "yellow");
             } },
+            { label: qsTr("Biblioteca visual"), hint: "Ctrl+L", kind: "action", stealsFocus: true, run: function() { win.openLibraryDialog(); } },
+            { label: qsTr("Buscar en biblioteca"), hint: "Ctrl+Shift+F", kind: "action", stealsFocus: true, run: function() {
+                backend.setSearchAllBooks(true);
+                win.studyOpen = true;
+                win.studyTab = 2;
+                searchInput.forceActiveFocus();
+            } },
             { label: qsTr("Ir a página"), hint: "Ctrl+G", kind: "action", stealsFocus: backend.pages > 1, run: function() {
                 if (backend.pages > 1) {
                     goToPageInput.text = String(backend.page);
@@ -391,7 +472,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened
+        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
         onActivated: {
             if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
@@ -420,9 +501,30 @@ ApplicationWindow {
         sequence: "Ctrl+F"
         enabled: backend.ready && !settingsDialog.opened
         onActivated: {
+            backend.setSearchAllBooks(false);
             win.studyOpen = true;
             win.studyTab = 2;
             searchInput.forceActiveFocus();
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+F"
+        enabled: backend.ready && !settingsDialog.opened
+        onActivated: {
+            backend.setSearchAllBooks(true);
+            win.studyOpen = true;
+            win.studyTab = 2;
+            searchInput.forceActiveFocus();
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+L"
+        enabled: backend.ready && !settingsDialog.opened
+        onActivated: {
+            if (libraryDialog.opened)
+                libraryDialog.close();
+            else
+                win.openLibraryDialog();
         }
     }
     Shortcut {
@@ -493,6 +595,14 @@ ApplicationWindow {
                     ToolTip.delay: 400
                     ToolTip.text: currentText
                     onActivated: backend.openBook(model[currentIndex].id)
+                }
+
+                IconButton {
+                    objectName: "openLibrary"
+                    glyph: "page"
+                    text: qsTr("Biblioteca visual (Ctrl+L)")
+                    enabled: backend.ready
+                    onClicked: win.openLibraryDialog()
                 }
 
                 IconButton {
@@ -620,16 +730,122 @@ ApplicationWindow {
             }
         }
 
-        Rectangle {
+        Item {
+            id: scrubber
+            objectName: "readingScrubber"
             Layout.fillWidth: true
+            Layout.preferredHeight: 10
             visible: !win.focusMode
-            Layout.preferredHeight: 2
-            color: theme.colors.selection
+
+            readonly property bool interactive: backend.ready && backend.size > 1
+            readonly property real currentRatio: backend.size <= 0 ? 0
+                : (backend.mode === "finished" ? 1.0
+                   : (backend.size === 1 ? 0 : Math.max(0, Math.min(1, backend.position / (backend.size - 1)))))
+            property bool scrubbing: false
+            property real hoverRatio: 0
+            readonly property int previewIdx: backend.size <= 1 ? 0
+                : Math.round(Math.max(0, Math.min(1, hoverRatio)) * (backend.size - 1))
+            readonly property int previewPage: win.pageForFragment(previewIdx)
+            readonly property string previewChapter: win.chapterTitleForPage(previewPage)
+            readonly property string previewText: {
+                const base = qsTr("Pág. %1 / %2").arg(previewPage).arg(Math.max(1, backend.pages));
+                return previewChapter.length > 0 ? (base + " · " + previewChapter) : base;
+            }
+
+            function ratioFromX(px) {
+                return Math.max(0, Math.min(1, px / Math.max(1, width)));
+            }
+
+            function seekAtRatio(ratio) {
+                if (backend.size <= 0)
+                    return;
+                const idx = backend.size <= 1 ? 0 : Math.round(ratio * (backend.size - 1));
+                backend.seek(idx);
+            }
 
             Rectangle {
-                height: parent.height
-                width: backend.size > 0 ? parent.width * (backend.mode === "finished" ? 1 : backend.position / backend.size) : 0
+                id: scrubberTrack
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: (scrubberMouse.containsMouse || scrubber.scrubbing) ? 4 : 3
+                radius: height / 2
+                color: theme.colors.selection
+
+                Behavior on height { NumberAnimation { duration: 100 } }
+
+                Rectangle {
+                    id: scrubberFill
+                    height: parent.height
+                    radius: parent.radius
+                    width: parent.width * (scrubber.scrubbing ? scrubber.hoverRatio : scrubber.currentRatio)
+                    color: theme.accent
+                }
+
+                Repeater {
+                    model: win.scrubberTicks()
+                    delegate: Rectangle {
+                        required property var modelData
+                        objectName: "scrubberTick"
+                        x: Math.max(0, Math.min(scrubberTrack.width - width, modelData.ratio * scrubberTrack.width - width / 2))
+                        y: -1
+                        width: 2
+                        height: scrubberTrack.height + 2
+                        radius: 1
+                        color: theme.foreground
+                        opacity: 0.45
+                    }
+                }
+            }
+
+            Rectangle {
+                id: scrubberThumb
+                visible: scrubber.interactive && (scrubberMouse.containsMouse || scrubber.scrubbing)
+                width: 10
+                height: 10
+                radius: 5
+                y: (parent.height - height) / 2
+                x: Math.max(0, Math.min(parent.width - width,
+                    (scrubber.scrubbing ? scrubber.hoverRatio : scrubber.currentRatio) * parent.width - width / 2))
                 color: theme.accent
+                border.color: theme.background
+                border.width: 1
+            }
+
+            ToolTip {
+                id: scrubberTooltip
+                objectName: "scrubberTooltip"
+                visible: scrubber.interactive && (scrubberMouse.containsMouse || scrubber.scrubbing)
+                delay: 0
+                x: Math.max(4, Math.min(scrubber.width - width - 4,
+                    scrubber.hoverRatio * scrubber.width - width / 2))
+                y: scrubber.height + 4
+                text: scrubber.previewText
+            }
+
+            MouseArea {
+                id: scrubberMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: scrubber.interactive
+                cursorShape: scrubber.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
+
+                onPressed: function(mouse) {
+                    scrubber.scrubbing = true;
+                    scrubber.hoverRatio = scrubber.ratioFromX(mouse.x);
+                }
+                onPositionChanged: function(mouse) {
+                    scrubber.hoverRatio = scrubber.ratioFromX(mouse.x);
+                }
+                onReleased: function(mouse) {
+                    const r = scrubber.ratioFromX(mouse.x);
+                    scrubber.hoverRatio = r;
+                    scrubber.scrubbing = false;
+                    scrubber.seekAtRatio(r);
+                }
+                onCanceled: {
+                    scrubber.scrubbing = false;
+                }
             }
         }
 
@@ -1127,6 +1343,43 @@ ApplicationWindow {
                                 onTriggered: backend.searchBook(searchInput.text)
                             }
 
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Button {
+                                    id: searchScopeBookBtn
+                                    objectName: "searchScopeBook"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 30
+                                    topPadding: 2
+                                    bottomPadding: 2
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    font.pixelSize: 12
+                                    text: qsTr("Libro")
+                                    highlighted: !backend.searchAllBooks
+                                    onClicked: backend.setSearchAllBooks(false)
+                                }
+
+                                Button {
+                                    id: searchScopeAllBtn
+                                    objectName: "searchScopeAll"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 30
+                                    topPadding: 2
+                                    bottomPadding: 2
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    font.pixelSize: 12
+                                    text: qsTr("Biblioteca")
+                                    highlighted: backend.searchAllBooks
+                                    onClicked: backend.setSearchAllBooks(true)
+                                }
+                            }
+
                             TextField {
                                 id: searchInput
                                 objectName: "searchInput"
@@ -1136,7 +1389,9 @@ ApplicationWindow {
                                 bottomInset: 4
                                 topPadding: 10
                                 bottomPadding: 10
-                                placeholderText: qsTr("Buscar en el libro…")
+                                placeholderText: backend.searchAllBooks
+                                    ? qsTr("Buscar en toda la biblioteca…")
+                                    : qsTr("Buscar en el libro…")
                                 onAccepted: {
                                     searchDebounce.stop()
                                     backend.searchBook(text)
@@ -1164,7 +1419,9 @@ ApplicationWindow {
                                     width: parent.width - 16
                                     visible: parent.count === 0
                                     text: searchInput.text.trim().length === 0
-                                          ? qsTr("Escribí una palabra para buscar al instante en el libro.")
+                                          ? (backend.searchAllBooks
+                                             ? qsTr("Escribí una palabra para buscar en toda la biblioteca.")
+                                             : qsTr("Escribí una palabra para buscar al instante en el libro."))
                                           : qsTr("Sin coincidencias para «%1».").arg(searchInput.text.trim())
                                     wrapMode: Text.Wrap
                                     horizontalAlignment: Text.AlignHCenter
@@ -1186,10 +1443,16 @@ ApplicationWindow {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
-                                            if (modelData.fragment_idx !== undefined)
-                                                backend.seek(modelData.fragment_idx)
-                                            else if (modelData.page !== undefined)
-                                                backend.goToPage(modelData.page)
+                                            const targetBook = modelData.book_id || "";
+                                            const fragIdx = modelData.fragment_idx !== undefined ? modelData.fragment_idx : -1;
+                                            const targetPg = modelData.page !== undefined ? modelData.page : -1;
+                                            if (backend.searchAllBooks && targetBook.length > 0 && targetBook !== backend.bookId) {
+                                                backend.openBookAt(targetBook, fragIdx, targetPg);
+                                            } else if (fragIdx >= 0) {
+                                                backend.seek(fragIdx);
+                                            } else if (targetPg > 0) {
+                                                backend.goToPage(targetPg);
+                                            }
                                         }
                                     }
 
@@ -1198,10 +1461,39 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         anchors.margins: 6
                                         spacing: 2
-                                        Label {
-                                            text: qsTr("Página %1").arg(modelData.page || 1)
-                                            font.pixelSize: 11
-                                            color: theme.accent
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            Label {
+                                                text: qsTr("Página %1").arg(modelData.page || 1)
+                                                font.pixelSize: 11
+                                                color: theme.accent
+                                            }
+                                            Item {
+                                                visible: backend.searchAllBooks && ((modelData.book_title || modelData.title || modelData.book_id || "").length > 0)
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                implicitHeight: bookBadgeLabel.implicitHeight + 4
+                                                Rectangle {
+                                                    height: parent.height
+                                                    width: Math.min(parent.width, bookBadgeLabel.implicitWidth + 10)
+                                                    radius: 3
+                                                    color: theme.colors.selection || "#33ffffff"
+                                                    Label {
+                                                        id: bookBadgeLabel
+                                                        objectName: "searchResultBookBadge"
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        anchors.left: parent.left
+                                                        anchors.right: parent.right
+                                                        anchors.leftMargin: 5
+                                                        anchors.rightMargin: 5
+                                                        text: modelData.book_title || modelData.title || win.bookTitleById(modelData.book_id)
+                                                        font.pixelSize: 10
+                                                        color: theme.foreground
+                                                        elide: Text.ElideRight
+                                                    }
+                                                }
+                                            }
                                         }
                                         Label {
                                             Layout.fillWidth: true
@@ -2060,6 +2352,247 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: libraryDialog
+        objectName: "libraryDialog"
+        title: qsTr("Biblioteca")
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(780, win.width - 32)
+        height: Math.min(560, win.height - 48)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        topPadding: 14
+        bottomPadding: 12
+        leftPadding: 18
+        rightPadding: 18
+        Material.elevation: 8
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            border.width: 1
+            radius: theme.radius
+        }
+        Overlay.modal: Rectangle { color: "#80000000" }
+        onClosed: {
+            if (win.commandStealsFocus) {
+                win.commandStealsFocus = false;
+                return;
+            }
+            const target = win.priorFocusItem;
+            win.priorFocusItem = null;
+            if (target && target.visible)
+                target.forceActiveFocus();
+            else
+                view.forceActiveFocus();
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                TextField {
+                    id: libraryFilterInput
+                    objectName: "libraryFilterInput"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    placeholderText: qsTr("Filtrar por título o formato…")
+                    Keys.onEscapePressed: function(event) {
+                        libraryDialog.close();
+                        event.accepted = true;
+                    }
+                }
+
+                Button {
+                    objectName: "libraryImportBtn"
+                    text: qsTr("Importar")
+                    enabled: backend.ready
+                    onClicked: {
+                        libraryDialog.close();
+                        backend.importBook();
+                    }
+                }
+            }
+
+            GridView {
+                id: libraryGrid
+                objectName: "libraryGrid"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                readonly property int columnsCount: Math.max(2, Math.floor(width / 156))
+                cellWidth: Math.floor(width / columnsCount)
+                cellHeight: 236
+                model: libraryDialog.opened ? win.filteredLibrary(libraryFilterInput.text) : []
+
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    visible: parent.count === 0
+                    text: libraryFilterInput.text.trim().length === 0
+                          ? qsTr("La biblioteca está vacía. Importá un PDF o EPUB para empezar.")
+                          : qsTr("Sin libros que coincidan con «%1».").arg(libraryFilterInput.text.trim())
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    opacity: 0.65
+                }
+
+                delegate: Item {
+                    id: cardItem
+                    required property var modelData
+                    width: libraryGrid.cellWidth
+                    height: libraryGrid.cellHeight
+
+                    readonly property bool isCurrent: modelData.id === backend.bookId
+                    readonly property real progressRatio: {
+                        if (modelData.percent !== undefined && !isNaN(modelData.percent))
+                            return Math.max(0, Math.min(1, Number(modelData.percent) / 100.0));
+                        return 0;
+                    }
+                    readonly property string formatLabel: String(modelData.kind || "BOOK").toUpperCase()
+                    readonly property string coverUrl: modelData.cover_url ? String(modelData.cover_url) : ""
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        radius: theme.radius
+                        color: theme.colors.lighter_background || theme.background
+                        border.width: cardMouse.containsMouse || cardItem.isCurrent ? 2 : 1
+                        border.color: (cardMouse.containsMouse || cardItem.isCurrent) ? theme.accent : theme.colors.selection
+                        clip: true
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            spacing: 0
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    visible: coverImg.status !== Image.Ready
+                                    color: theme.colors.selection || "#2a2e38"
+
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        spacing: 6
+
+                                        Item { Layout.fillHeight: true }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: cardItem.modelData.title || cardItem.modelData.id || ""
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 4
+                                            elide: Text.ElideRight
+                                            horizontalAlignment: Text.AlignHCenter
+                                            font.pixelSize: 13
+                                            font.bold: true
+                                            color: theme.foreground
+                                        }
+                                        Item { Layout.fillHeight: true }
+                                    }
+                                }
+
+                                Image {
+                                    id: coverImg
+                                    anchors.fill: parent
+                                    asynchronous: true
+                                    cache: true
+                                    fillMode: Image.PreserveAspectCrop
+                                    source: cardItem.coverUrl
+                                    visible: status === Image.Ready
+                                }
+
+                                Rectangle {
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.margins: 6
+                                    radius: 3
+                                    implicitWidth: formatBadgeText.implicitWidth + 8
+                                    implicitHeight: formatBadgeText.implicitHeight + 2
+                                    color: Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.85)
+                                    border.color: theme.colors.selection
+                                    border.width: 1
+
+                                    Label {
+                                        id: formatBadgeText
+                                        anchors.centerIn: parent
+                                        text: cardItem.formatLabel
+                                        font.pixelSize: 9
+                                        font.bold: true
+                                        color: theme.accent
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 3
+                                color: theme.colors.selection
+                                Rectangle {
+                                    height: parent.height
+                                    width: parent.width * cardItem.progressRatio
+                                    color: theme.accent
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.margins: 8
+                                spacing: 2
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: cardItem.modelData.title || cardItem.modelData.id || ""
+                                    font.pixelSize: 12
+                                    font.bold: cardItem.isCurrent
+                                    color: theme.foreground
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    font.pixelSize: 10
+                                    color: theme.colors.muted || theme.foreground
+                                    opacity: 0.78
+                                    elide: Text.ElideRight
+                                    text: {
+                                        const parts = [];
+                                        if (cardItem.modelData.pages && cardItem.modelData.pages > 0)
+                                            parts.push(qsTr("%1 pág.").arg(cardItem.modelData.pages));
+                                        const pct = Math.round(cardItem.progressRatio * 100);
+                                        if (pct > 0)
+                                            parts.push(pct + "%");
+                                        return parts.length > 0 ? parts.join(" · ") : qsTr("Sin iniciar");
+                                    }
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: cardMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                const bookId = cardItem.modelData.id;
+                                libraryDialog.close();
+                                if (bookId)
+                                    backend.openBook(bookId);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -2100,7 +2633,9 @@ ApplicationWindow {
                         { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
                         { keys: "M", action: qsTr("Marcar la página actual") },
                         { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
+                        { keys: "Ctrl+L", action: qsTr("Abrir biblioteca visual") },
                         { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
+                        { keys: "Ctrl+Shift+F", action: qsTr("Buscar en toda la biblioteca") },
                         { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
                         { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
                         { keys: "Alt+←", action: qsTr("Volver del último salto") },

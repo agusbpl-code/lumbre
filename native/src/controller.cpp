@@ -541,9 +541,19 @@ void Controller::refreshLibrary() {
         QVariantList loaded;
         for (const QJsonValue &value : books) {
             const QJsonObject book = value.toObject();
-            loaded.append(QVariantMap{{QStringLiteral("id"), book.value(QStringLiteral("id")).toString()},
-                                      {QStringLiteral("title"), book.value(QStringLiteral("title")).toString()},
-                                      {QStringLiteral("kind"), book.value(QStringLiteral("kind")).toString()}});
+            QVariantMap entry{{QStringLiteral("id"), book.value(QStringLiteral("id")).toString()},
+                              {QStringLiteral("title"), book.value(QStringLiteral("title")).toString()},
+                              {QStringLiteral("kind"), book.value(QStringLiteral("kind")).toString()}};
+            if (book.contains(QStringLiteral("pages")))
+                entry.insert(QStringLiteral("pages"), book.value(QStringLiteral("pages")).toInt(0));
+            if (book.contains(QStringLiteral("position")))
+                entry.insert(QStringLiteral("position"), book.value(QStringLiteral("position")).toInt(0));
+            if (book.contains(QStringLiteral("percent")))
+                entry.insert(QStringLiteral("percent"), book.value(QStringLiteral("percent")).toDouble(0.0));
+            const QString rawCover = book.value(QStringLiteral("cover_url")).toString().trimmed();
+            if (!rawCover.isEmpty())
+                entry.insert(QStringLiteral("cover_url"), m_base.resolved(QUrl(rawCover)).toString());
+            loaded.append(entry);
         }
         // Replacing the model only when it changed keeps the current combo
         // selection, the open book and every reader control untouched.
@@ -558,6 +568,11 @@ void Controller::openBook(const QString &id) {
     if (id.isEmpty())
         return;
     setCommandFeedback({});
+    if (id != m_pendingJumpBook) {
+        m_pendingJumpBook.clear();
+        m_pendingJumpFragment = -1;
+        m_pendingJumpPage = -1;
+    }
     if (id == m_bookId)
         return;
     if (m_progressDirty)
@@ -581,7 +596,7 @@ void Controller::openBook(const QString &id) {
         m_toc.clear();
         emit tocChanged();
     }
-    if (!m_searchResults.isEmpty()) {
+    if (!m_searchAllBooks && !m_searchResults.isEmpty()) {
         m_searchResults.clear();
         emit searchResultsChanged();
     }
@@ -590,6 +605,26 @@ void Controller::openBook(const QString &id) {
     setHighlight(QStringLiteral("{\"locatable\":false}"));
     setBookId(id);
     loadBook(id);
+}
+
+void Controller::openBookAt(const QString &bookId, int fragmentIdx, int targetPage) {
+    if (bookId.isEmpty())
+        return;
+    if (bookId == m_bookId && !m_parts.isEmpty() && m_mode != QStringLiteral("loading")) {
+        m_pendingJumpBook.clear();
+        m_pendingJumpFragment = -1;
+        m_pendingJumpPage = -1;
+        if (fragmentIdx >= 0)
+            seek(fragmentIdx);
+        else if (targetPage > 0)
+            goToPage(targetPage);
+        return;
+    }
+    m_pendingJumpBook = bookId;
+    m_pendingJumpFragment = fragmentIdx;
+    m_pendingJumpPage = targetPage;
+    if (bookId != m_bookId)
+        openBook(bookId);
 }
 
 void Controller::loadBook(const QString &id) {
@@ -602,12 +637,22 @@ void Controller::loadBook(const QString &id) {
         if (!m_ready || id != m_bookId)
             return;
         if (reply->error() != QNetworkReply::NoError) {
+            if (m_pendingJumpBook == id) {
+                m_pendingJumpBook.clear();
+                m_pendingJumpFragment = -1;
+                m_pendingJumpPage = -1;
+            }
             fail(tr("No se pudo abrir el libro."));
             return;
         }
         const QJsonObject book = QJsonDocument::fromJson(reply->readAll()).object();
         const QJsonArray parts = book.value(QStringLiteral("parts")).toArray();
         if (parts.isEmpty()) {
+            if (m_pendingJumpBook == id) {
+                m_pendingJumpBook.clear();
+                m_pendingJumpFragment = -1;
+                m_pendingJumpPage = -1;
+            }
             fail(tr("El libro de muestra no tiene texto."));
             return;
         }
@@ -621,7 +666,31 @@ void Controller::loadBook(const QString &id) {
         setTitle(book.value(QStringLiteral("title")).toString());
         setPages(qMax(1, book.value(QStringLiteral("pages")).toInt(1)));
         setParts(loaded);
-        setPosition(qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1));
+        int initialPos = qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1);
+        if (m_pendingJumpBook == id) {
+            const int pendingFragment = m_pendingJumpFragment;
+            const int pendingPage = m_pendingJumpPage;
+            m_pendingJumpBook.clear();
+            m_pendingJumpFragment = -1;
+            m_pendingJumpPage = -1;
+            if (pendingFragment >= 0) {
+                initialPos = qBound(0, pendingFragment, loaded.size() - 1);
+            } else if (pendingPage > 0) {
+                int best = -1;
+                for (int i = 0; i < loaded.size(); ++i) {
+                    const int p = loaded.at(i).toMap().value(QStringLiteral("page")).toInt();
+                    const int pageNum = p > 0 ? p : 1;
+                    if (pageNum == pendingPage) {
+                        best = i;
+                        break;
+                    }
+                    if (best < 0 && pageNum > pendingPage)
+                        best = i;
+                }
+                initialPos = best >= 0 ? best : loaded.size() - 1;
+            }
+        }
+        setPosition(initialPos);
         setFormat(book.value(QStringLiteral("kind")).toString());
         setPageImageUrl(pageUrlFor(page()));
         m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
@@ -2412,6 +2481,17 @@ void Controller::searchBook(const QString &query) {
     m_searchDebounce.start();
 }
 
+void Controller::setSearchAllBooks(bool allBooks) {
+    if (m_searchAllBooks == allBooks)
+        return;
+    m_searchAllBooks = allBooks;
+    emit searchAllBooksChanged();
+    if (m_ready && !m_searchQuery.isEmpty()) {
+        m_searchDebounce.stop();
+        executeSearchBook(m_searchQuery);
+    }
+}
+
 void Controller::executeSearchBook(const QString &trimmed) {
     if (!m_ready || trimmed.isEmpty())
         return;
@@ -2422,7 +2502,7 @@ void Controller::executeSearchBook(const QString &trimmed) {
     QUrl url = m_base.resolved(QUrl(QStringLiteral("/search")));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("q"), trimmed);
-    if (!m_bookId.isEmpty())
+    if (!m_searchAllBooks && !m_bookId.isEmpty())
         q.addQueryItem(QStringLiteral("book_id"), m_bookId);
     url.setQuery(q);
     QNetworkRequest request(url);
