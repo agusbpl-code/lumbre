@@ -220,6 +220,213 @@ class NotebooksAndOpdsTests(unittest.TestCase):
         self.assertEqual(freeform_after.count('Cita añadida.'), 1)
         self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
 
+    def test_notebook_collision_accented_vs_plain(self):
+        def _ann(aid, quote):
+            return {
+                'id': aid,
+                'fragment_idx': 0,
+                'page': 1,
+                'quote': quote,
+                'note': '',
+                'color': 'yellow',
+                'source': 'user',
+                'created_at': '2026-12-29T12:00:00+00:00',
+            }
+
+        r_accent = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, 'Año 1', [_ann('a1', 'Cita con eñe.')], book_id='id-ano-tilde'
+        )
+        r_plain = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, 'Ano 1', [_ann('a2', 'Cita sin eñe.')], book_id='id-ano-plain'
+        )
+        self.assertNotEqual(r_accent['name'], r_plain['name'])
+        self.assertEqual((r_accent['status'], r_plain['status']), ('added', 'added'))
+
+        text_accent = (self.nb_dir / r_accent['name']).read_text(encoding='utf-8')
+        text_plain = (self.nb_dir / r_plain['name']).read_text(encoding='utf-8')
+        self.assertIn('Cita con eñe.', text_accent)
+        self.assertNotIn('Cita sin eñe.', text_accent)
+        self.assertIn('book_id: "id-ano-tilde"', text_accent)
+        self.assertIn('Cita sin eñe.', text_plain)
+        self.assertNotIn('Cita con eñe.', text_plain)
+        self.assertIn('book_id: "id-ano-plain"', text_plain)
+
+        # Simulated legacy accent-folded collision on the exact same filename (no book_id)
+        legacy_title = 'Año X'
+        self.assertEqual(notebooks_mod.notebook_filename_for_title('Ano X'), 'ano-x.md')
+        (self.nb_dir / 'ano-x.md').write_text(
+            f'---\ntitle: "{legacy_title}"\n---\n\nProsa original.\n', encoding='utf-8'
+        )
+        r_conflict = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, 'Ano X', [_ann('a3', 'Cita nueva Ano X.')]
+        )
+        expected_hash = hashlib.sha256('Ano X'.encode('utf-8')).hexdigest()[:8]
+        self.assertEqual(r_conflict['name'], f'ano-x-{expected_hash}.md')
+        self.assertEqual(r_conflict['status'], 'added')
+        self.assertIn('Prosa original.', (self.nb_dir / 'ano-x.md').read_text(encoding='utf-8'))
+        self.assertIn('Cita nueva Ano X.', (self.nb_dir / r_conflict['name']).read_text(encoding='utf-8'))
+
+        # Idempotent re-sync keeps the exact same files and leaves no .tmp files
+        self.assertEqual(
+            notebooks_mod.sync_annotations_to_notebook(
+                self.nb_dir, 'Año 1', [_ann('a1', 'Cita con eñe.')], book_id='id-ano-tilde'
+            ),
+            {'name': r_accent['name'], 'status': 'unchanged'},
+        )
+        self.assertEqual(
+            notebooks_mod.sync_annotations_to_notebook(
+                self.nb_dir, 'Ano X', [_ann('a3', 'Cita nueva Ano X.')]
+            ),
+            {'name': r_conflict['name'], 'status': 'unchanged'},
+        )
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_notebook_collision_cjk_vs_cyrillic_and_idempotent(self):
+        def _ann(aid, quote):
+            return {
+                'id': aid,
+                'fragment_idx': 0,
+                'page': 1,
+                'quote': quote,
+                'note': '',
+                'color': 'cyan',
+                'source': 'user',
+                'created_at': '2026-12-29T12:00:00+00:00',
+            }
+
+        # Without book_id, both "日本語" and "Русский" collapse to base slug "libro.md"
+        r_ja = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, '日本語', [_ann('j1', '日本語の引用')]
+        )
+        r_ru = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, 'Русский', [_ann('r1', 'Русская цитата')]
+        )
+        expected_ru_hash = hashlib.sha256('Русский'.encode('utf-8')).hexdigest()[:8]
+        self.assertEqual(r_ja, {'name': 'libro.md', 'status': 'added'})
+        self.assertEqual(r_ru, {'name': f'libro-{expected_ru_hash}.md', 'status': 'added'})
+
+        ja_text = (self.nb_dir / r_ja['name']).read_text(encoding='utf-8')
+        ru_text = (self.nb_dir / r_ru['name']).read_text(encoding='utf-8')
+        self.assertIn('日本語の引用', ja_text)
+        self.assertNotIn('Русская цитата', ja_text)
+        self.assertIn('Русская цитата', ru_text)
+        self.assertNotIn('日本語の引用', ru_text)
+
+        # Re-syncing both stays on their exact files, even if libro.md is removed later
+        self.assertEqual(
+            notebooks_mod.sync_annotations_to_notebook(
+                self.nb_dir, '日本語', [_ann('j1', '日本語の引用')]
+            ),
+            {'name': 'libro.md', 'status': 'unchanged'},
+        )
+        self.assertEqual(
+            notebooks_mod.sync_annotations_to_notebook(
+                self.nb_dir, 'Русский', [_ann('r1', 'Русская цитата')]
+            ),
+            {'name': f'libro-{expected_ru_hash}.md', 'status': 'unchanged'},
+        )
+        (self.nb_dir / 'libro.md').unlink()
+        self.assertEqual(
+            notebooks_mod.resolve_notebook_filename(self.nb_dir, 'Русский'),
+            f'libro-{expected_ru_hash}.md',
+        )
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_notebook_collision_same_title_distinct_book_ids(self):
+        def _ann(aid, quote):
+            return {
+                'id': aid,
+                'fragment_idx': 0,
+                'page': 1,
+                'quote': quote,
+                'note': '',
+                'color': 'green',
+                'source': 'user',
+                'created_at': '2026-12-29T12:00:00+00:00',
+            }
+
+        title = 'Manual'
+        self.assertEqual(notebooks_mod.notebook_filename_for_title(title), 'manual.md')
+        self.assertNotEqual(
+            notebooks_mod.notebook_filename_for_title(title, book_id='book-alpha'),
+            notebooks_mod.notebook_filename_for_title(title, book_id='book-beta'),
+        )
+
+        # First book takes manual.md and stamps book_id in frontmatter
+        r1 = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, title, [_ann('a1', 'Cita de Alpha.')], book_id='book-alpha'
+        )
+        self.assertEqual(r1, {'name': 'manual.md', 'status': 'added'})
+
+        # Second book with identical title routes to manual-<sha256[:8]>.md
+        expected_beta_hash = hashlib.sha256(b'book-beta').hexdigest()[:8]
+        r2 = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, title, [_ann('b1', 'Cita de Beta.')], book_id='book-beta'
+        )
+        self.assertEqual(r2, {'name': f'manual-{expected_beta_hash}.md', 'status': 'added'})
+
+        alpha_text = (self.nb_dir / r1['name']).read_text(encoding='utf-8')
+        beta_text = (self.nb_dir / r2['name']).read_text(encoding='utf-8')
+        self.assertIn('book_id: "book-alpha"', alpha_text)
+        self.assertIn('Cita de Alpha.', alpha_text)
+        self.assertNotIn('Cita de Beta.', alpha_text)
+        self.assertIn('book_id: "book-beta"', beta_text)
+        self.assertIn('Cita de Beta.', beta_text)
+        self.assertNotIn('Cita de Alpha.', beta_text)
+
+        # Idempotent re-sync and updates keep each book in its own file
+        r1_upd = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, title, [_ann('a1', 'Cita Alpha editada.')], book_id='book-alpha'
+        )
+        r2_same = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, title, [_ann('b1', 'Cita de Beta.')], book_id='book-beta'
+        )
+        self.assertEqual(r1_upd, {'name': 'manual.md', 'status': 'updated'})
+        self.assertEqual(r2_same, {'name': f'manual-{expected_beta_hash}.md', 'status': 'unchanged'})
+
+        # Even if manual.md is deleted, book-beta keeps its hashed notebook
+        (self.nb_dir / 'manual.md').unlink()
+        self.assertEqual(
+            notebooks_mod.resolve_notebook_filename(self.nb_dir, title, book_id='book-beta'),
+            f'manual-{expected_beta_hash}.md',
+        )
+        # Re-creating book-alpha picks manual.md without touching book-beta
+        r1_again = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir, title, [_ann('a1', 'Cita Alpha nueva.')], book_id='book-alpha'
+        )
+        self.assertEqual(r1_again, {'name': 'manual.md', 'status': 'added'})
+        self.assertIn('Cita de Beta.', (self.nb_dir / r2['name']).read_text(encoding='utf-8'))
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_notebook_legacy_migration_matches_title_without_book_id(self):
+        legacy = self.nb_dir / 'libro-viejo.md'
+        self.nb_dir.mkdir(parents=True, exist_ok=True)
+        legacy.write_text('---\ntitle: "Libro Viejo"\n---\n\nNotas previas.\n', encoding='utf-8')
+        self.assertEqual(
+            notebooks_mod.resolve_notebook_filename(self.nb_dir, 'Libro Viejo', book_id='legacy-1'),
+            'libro-viejo.md',
+        )
+        res = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir,
+            'Libro Viejo',
+            [{
+                'id': 'l1',
+                'fragment_idx': 0,
+                'page': 1,
+                'quote': 'Cita migrada.',
+                'note': '',
+                'color': 'yellow',
+                'source': 'user',
+                'created_at': '2026-12-29T12:00:00+00:00',
+            }],
+            book_id='legacy-1',
+        )
+        self.assertEqual(res, {'name': 'libro-viejo.md', 'status': 'updated'})
+        after = legacy.read_text(encoding='utf-8')
+        self.assertIn('Notas previas.', after)
+        self.assertIn('Cita migrada.', after)
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
     def test_stats_dedup_streak_and_device_queue(self):
         now = int(time.time())
         payload = {

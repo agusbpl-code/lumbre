@@ -262,6 +262,127 @@ static int split_http_response(
     return 0;
 }
 
+static int ascii_casecmp_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)tolower((unsigned char)a[i]);
+        unsigned char cb = (unsigned char)tolower((unsigned char)b[i]);
+        if (ca != cb) return (int)ca - (int)cb;
+    }
+    return 0;
+}
+
+static void trim_ows(const char **p, size_t *len) {
+    while (*len > 0 && ((*p)[0] == ' ' || (*p)[0] == '\t')) {
+        (*p)++;
+        (*len)--;
+    }
+    while (*len > 0 && ((*p)[*len - 1] == ' ' || (*p)[*len - 1] == '\t')) {
+        (*len)--;
+    }
+}
+
+static int parse_strict_ull(const char *s, size_t len, unsigned long long *out) {
+    if (!s || !out || len == 0) return -1;
+    unsigned long long val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isdigit(c)) return -1;
+        unsigned long long d = (unsigned long long)(c - '0');
+        if (val > (ULLONG_MAX - d) / 10ULL) return -1;
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return 0;
+}
+
+static int header_value_has_chunked(const char *val, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t comma = pos;
+        while (comma < len && val[comma] != ',') comma++;
+        const char *tok = val + pos;
+        size_t tok_len = comma - pos;
+        trim_ows(&tok, &tok_len);
+        if (tok_len == 7 && ascii_casecmp_n(tok, "chunked", 7) == 0) {
+            return 1;
+        }
+        pos = (comma < len) ? comma + 1 : len;
+    }
+    return 0;
+}
+
+static int parse_content_length(
+    const char *hdr,
+    size_t hdr_len,
+    int *out_has_length,
+    unsigned long long *out_length,
+    int *out_is_chunked
+) {
+    if (!hdr || !out_has_length || !out_length || !out_is_chunked) return -1;
+    int has_length = 0;
+    unsigned long long length = 0;
+    int is_chunked = 0;
+
+    size_t pos = 0;
+    size_t line_idx = 0;
+    while (pos < hdr_len) {
+        size_t line_end = pos;
+        while (line_end < hdr_len && hdr[line_end] != '\r' && hdr[line_end] != '\n') {
+            line_end++;
+        }
+        const char *line = hdr + pos;
+        size_t line_len = line_end - pos;
+
+        /* Advance past CRLF / LF line ending. */
+        if (line_end < hdr_len) {
+            if (hdr[line_end] == '\r' && line_end + 1 < hdr_len && hdr[line_end + 1] == '\n') {
+                pos = line_end + 2;
+            } else {
+                pos = line_end + 1;
+            }
+        } else {
+            pos = hdr_len;
+        }
+
+        /* Empty line marks end of HTTP headers. */
+        if (line_len == 0) break;
+
+        if (line_idx == 0 && line_len >= 5 && memcmp(line, "HTTP/", 5) == 0) {
+            line_idx++;
+            continue;
+        }
+        line_idx++;
+
+        const char *colon = memchr(line, ':', line_len);
+        if (!colon) continue;
+        size_t name_len = (size_t)(colon - line);
+        const char *val = colon + 1;
+        size_t val_len = line_len - name_len - 1;
+        trim_ows(&val, &val_len);
+
+        if (name_len == 14 && ascii_casecmp_n(line, "content-length", 14) == 0) {
+            unsigned long long parsed = 0;
+            if (parse_strict_ull(val, val_len, &parsed) != 0) {
+                return -1;
+            }
+            if (has_length && parsed != length) {
+                return -1;
+            }
+            has_length = 1;
+            length = parsed;
+        } else if (name_len == 17 && ascii_casecmp_n(line, "transfer-encoding", 17) == 0) {
+            if (header_value_has_chunked(val, val_len)) {
+                is_chunked = 1;
+            }
+        }
+    }
+
+    *out_has_length = has_length;
+    *out_length = length;
+    *out_is_chunked = is_chunked;
+    return 0;
+}
+
 static int send_all(int fd, const char *data, size_t len) {
     size_t sent_total = 0;
     while (sent_total < len) {
@@ -370,12 +491,46 @@ static int http_exchange(
         return -1;
     }
 
+    int has_length = 0;
+    unsigned long long content_length = 0;
+    int is_chunked = 0;
+    if (parse_content_length(hdr_buf, body_offset, &has_length, &content_length, &is_chunked) != 0) {
+        fprintf(stderr, "Cabecera Content-Length inválida\n");
+        close(fd);
+        return -1;
+    }
+    if (is_chunked) {
+        fprintf(stderr, "Transfer-Encoding: chunked no soportado\n");
+        close(fd);
+        return -1;
+    }
+
+    size_t initial = (body_offset < hdr_len) ? (hdr_len - body_offset) : 0;
+    if (has_length && (unsigned long long)initial > content_length) {
+        fprintf(stderr, "Cuerpo HTTP excede Content-Length (%zu/%llu bytes)\n",
+                initial, content_length);
+        close(fd);
+        return -1;
+    }
+
     FILE *out = stdout;
     int close_out = 0;
+    char *tmp_path = NULL;
     if (out_path && out_path[0] != '\0') {
-        out = fopen(out_path, "wb");
+        size_t out_len = strlen(out_path);
+        tmp_path = malloc(out_len + 5);
+        if (!tmp_path) {
+            fprintf(stderr, "Sin memoria para ruta temporal\n");
+            close(fd);
+            return -1;
+        }
+        memcpy(tmp_path, out_path, out_len);
+        memcpy(tmp_path + out_len, ".tmp", 5);
+
+        out = fopen(tmp_path, "wb");
         if (!out) {
-            fprintf(stderr, "No se pudo abrir salida: %s\n", out_path);
+            fprintf(stderr, "No se pudo abrir salida temporal: %s\n", tmp_path);
+            free(tmp_path);
             close(fd);
             return -1;
         }
@@ -383,16 +538,25 @@ static int http_exchange(
     }
 
     int rc = 0;
-    if (body_offset < hdr_len) {
-        size_t initial = hdr_len - body_offset;
+    unsigned long long received_bytes = 0;
+    if (initial > 0) {
         if (fwrite(hdr_buf + body_offset, 1, initial, out) != initial) {
             rc = -1;
+        } else {
+            received_bytes = (unsigned long long)initial;
         }
     }
 
     char buf[4096];
-    while (rc == 0) {
-        ssize_t r = recv(fd, buf, sizeof(buf), 0);
+    while (rc == 0 && (!has_length || received_bytes < content_length)) {
+        size_t to_read = sizeof(buf);
+        if (has_length) {
+            unsigned long long remaining = content_length - received_bytes;
+            if (remaining < (unsigned long long)to_read) {
+                to_read = (size_t)remaining;
+            }
+        }
+        ssize_t r = recv(fd, buf, to_read, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
             rc = -1;
@@ -403,11 +567,29 @@ static int http_exchange(
             rc = -1;
             break;
         }
+        received_bytes += (unsigned long long)r;
     }
 
     close(fd);
+
+    if (rc == 0 && has_length && received_bytes != content_length) {
+        fprintf(stderr, "Respuesta HTTP truncada (%llu/%llu bytes)\n",
+                received_bytes, content_length);
+        rc = -1;
+    }
+
     if (close_out) {
         if (fclose(out) != 0) rc = -1;
+        if (rc == 0) {
+            if (rename(tmp_path, out_path) != 0) {
+                fprintf(stderr, "No se pudo renombrar %s -> %s\n", tmp_path, out_path);
+                rc = -1;
+            }
+        }
+        if (rc != 0) {
+            (void)unlink(tmp_path);
+        }
+        free(tmp_path);
     } else {
         if (fflush(out) != 0) rc = -1;
     }
@@ -520,6 +702,86 @@ static int run_selftest(void) {
 
     const char bad_code[] = "HTTP/1.1 20X OK\r\n\r\n";
     if (split_http_response(bad_code, sizeof(bad_code) - 1, &status, &body_off) == 0) return 37;
+
+    /* Content-Length & Transfer-Encoding parsing tests. */
+    int has_len = 0;
+    unsigned long long clen = 0;
+    int is_chunked = 0;
+
+    const char cl_valid[] = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
+    if (parse_content_length(cl_valid, sizeof(cl_valid) - 1, &has_len, &clen, &is_chunked) != 0) return 58;
+    if (!has_len || clen != 42 || is_chunked) return 59;
+
+    const char cl_zero[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    if (parse_content_length(cl_zero, sizeof(cl_zero) - 1, &has_len, &clen, &is_chunked) != 0) return 60;
+    if (!has_len || clen != 0 || is_chunked) return 61;
+
+    const char cl_missing[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+    if (parse_content_length(cl_missing, sizeof(cl_missing) - 1, &has_len, &clen, &is_chunked) != 0) return 62;
+    if (has_len || clen != 0 || is_chunked) return 63;
+
+    const char cl_lower[] = "HTTP/1.1 200 OK\r\ncontent-length:\t 1234 \r\n\r\n";
+    if (parse_content_length(cl_lower, sizeof(cl_lower) - 1, &has_len, &clen, &is_chunked) != 0) return 64;
+    if (!has_len || clen != 1234 || is_chunked) return 65;
+
+    const char cl_upper[] = "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 99\r\n\r\n";
+    if (parse_content_length(cl_upper, sizeof(cl_upper) - 1, &has_len, &clen, &is_chunked) != 0) return 66;
+    if (!has_len || clen != 99 || is_chunked) return 67;
+
+    const char cl_mixed[] = "HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 7\r\n\r\n";
+    if (parse_content_length(cl_mixed, sizeof(cl_mixed) - 1, &has_len, &clen, &is_chunked) != 0) return 68;
+    if (!has_len || clen != 7 || is_chunked) return 69;
+
+    const char cl_empty[] = "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n";
+    if (parse_content_length(cl_empty, sizeof(cl_empty) - 1, &has_len, &clen, &is_chunked) == 0) return 70;
+
+    const char cl_alpha[] = "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\n";
+    if (parse_content_length(cl_alpha, sizeof(cl_alpha) - 1, &has_len, &clen, &is_chunked) == 0) return 71;
+
+    const char cl_neg[] = "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n";
+    if (parse_content_length(cl_neg, sizeof(cl_neg) - 1, &has_len, &clen, &is_chunked) == 0) return 72;
+
+    const char cl_plus[] = "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n";
+    if (parse_content_length(cl_plus, sizeof(cl_plus) - 1, &has_len, &clen, &is_chunked) == 0) return 73;
+
+    const char cl_space[] = "HTTP/1.1 200 OK\r\nContent-Length: 1 2\r\n\r\n";
+    if (parse_content_length(cl_space, sizeof(cl_space) - 1, &has_len, &clen, &is_chunked) == 0) return 74;
+
+    const char cl_comma[] = "HTTP/1.1 200 OK\r\nContent-Length: 4, 4\r\n\r\n";
+    if (parse_content_length(cl_comma, sizeof(cl_comma) - 1, &has_len, &clen, &is_chunked) == 0) return 75;
+
+    const char cl_overflow[] = "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n";
+    if (parse_content_length(cl_overflow, sizeof(cl_overflow) - 1, &has_len, &clen, &is_chunked) == 0) return 76;
+
+    const char cl_ull_over[] = "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n";
+    if (parse_content_length(cl_ull_over, sizeof(cl_ull_over) - 1, &has_len, &clen, &is_chunked) == 0) return 77;
+
+    const char cl_ull_max[] = "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
+    if (parse_content_length(cl_ull_max, sizeof(cl_ull_max) - 1, &has_len, &clen, &is_chunked) != 0) return 78;
+    if (!has_len || clen != ULLONG_MAX || is_chunked) return 79;
+
+    const char cl_dup_same[] = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\ncontent-length: 8\r\n\r\n";
+    if (parse_content_length(cl_dup_same, sizeof(cl_dup_same) - 1, &has_len, &clen, &is_chunked) != 0) return 80;
+    if (!has_len || clen != 8) return 81;
+
+    const char cl_dup_diff[] = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Length: 9\r\n\r\n";
+    if (parse_content_length(cl_dup_diff, sizeof(cl_dup_diff) - 1, &has_len, &clen, &is_chunked) == 0) return 82;
+
+    const char te_chunked[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    if (parse_content_length(te_chunked, sizeof(te_chunked) - 1, &has_len, &clen, &is_chunked) != 0) return 83;
+    if (!is_chunked || has_len) return 84;
+
+    const char te_case[] = "HTTP/1.1 200 OK\r\ntRaNsFeR-eNcOdInG:  gzip, CHUNKED \r\n\r\n";
+    if (parse_content_length(te_case, sizeof(te_case) - 1, &has_len, &clen, &is_chunked) != 0) return 85;
+    if (!is_chunked) return 86;
+
+    const char te_other[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, unchunked\r\nContent-Length: 5\r\n\r\n";
+    if (parse_content_length(te_other, sizeof(te_other) - 1, &has_len, &clen, &is_chunked) != 0) return 87;
+    if (is_chunked || !has_len || clen != 5) return 88;
+
+    const char te_both[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n";
+    if (parse_content_length(te_both, sizeof(te_both) - 1, &has_len, &clen, &is_chunked) != 0) return 89;
+    if (!is_chunked) return 90;
 
     printf("lumbre_kindle selftest: OK\n");
     return 0;

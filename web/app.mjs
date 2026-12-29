@@ -9,6 +9,8 @@ import {
   estimateReadingMinutes,
   normalizeColor,
   getPrefetchPages,
+  getSpreadPages,
+  stepSpreadPage,
   findPageStartPosition,
   filterAnnotationsForPage,
   normalizeAnnotationRects,
@@ -60,6 +62,9 @@ let provider = localStorage.getItem('provider') || 'mock';
 if (!Object.hasOwn(providers, provider)) provider = 'mock';
 let einkMode = localStorage.getItem('einkMode') === '1';
 let autocrop = localStorage.getItem('autocrop') === '1';
+let spreadMode = localStorage.getItem('spreadMode') === '1';
+let lastViewportWide = window.innerWidth >= 900;
+let resizeTimer;
 const readingThemes = ['dark', 'sepia', 'paper'];
 const readingFontSizes = ['16', '18', '20', '22', '24', '26'];
 const readingLineHeights = ['1.4', '1.6', '1.85', '2.05'];
@@ -247,11 +252,36 @@ async function say(text, epoch) {
   } catch (error) { fail(error, epoch); }
 }
 
-function prefetchAdjacentPages(part) {
+function currentSpread(page) {
+  if (!book) return { active: false, left: 1, right: null, pages: [1] };
+  const totalPages = Math.max(Number(book.pages) || 0, book.parts?.at(-1)?.page || 0);
+  return getSpreadPages(page, totalPages, {
+    enabled: spreadMode,
+    viewportWidth: window.innerWidth,
+    kind: book.kind,
+    textView,
+  });
+}
+
+function prefetchAdjacentPages(part, spread = currentSpread(part.page)) {
   if (!book || book.kind !== 'pdf') return;
   const minPage = book.parts[0]?.page ?? 1;
-  const maxPage = book.parts.at(-1)?.page ?? book.pages ?? 1;
-  for (const target of getPrefetchPages(part.page, minPage, maxPage)) {
+  const maxPage = Math.max(book.parts.at(-1)?.page ?? 1, Number(book.pages) || 0);
+  let targets;
+  if (spread.active) {
+    const visible = new Set(spread.pages);
+    const baseLeft = spread.left;
+    const baseRight = spread.right ?? spread.left;
+    targets = [];
+    for (const candidate of [baseRight + 1, baseRight + 2, baseLeft - 1, baseLeft - 2]) {
+      if (candidate >= minPage && candidate <= maxPage && !visible.has(candidate) && !targets.includes(candidate)) {
+        targets.push(candidate);
+      }
+    }
+  } else {
+    targets = getPrefetchPages(part.page, minPage, maxPage);
+  }
+  for (const target of targets) {
     const cacheKey = `${book.id}/${target}/${einkMode}/${autocrop}`;
     if (prefetchedPages.has(cacheKey)) continue;
     prefetchedPages.add(cacheKey);
@@ -273,25 +303,30 @@ function appendRectElement(layer, rect, className, title = '') {
 }
 
 function renderPdfOverlays(part) {
-  const layer = document.querySelector('#document .pdf-overlays');
-  if (!layer || !book || book.kind !== 'pdf' || textView) return;
-  layer.replaceChildren();
-
-  const pageNotes = filterAnnotationsForPage(annotations, part.page);
-  for (const item of pageNotes) {
-    const rects = normalizeAnnotationRects(item.rect_json ?? item.rect);
-    const color = normalizeColor(item.color);
-    const label = item.note ? `${item.note}\n«${item.quote || ''}»` : (item.quote || 'Resaltado');
-    for (const rect of rects) {
-      appendRectElement(layer, rect, `hl-${color}`, label);
-    }
-  }
+  if (!book || book.kind !== 'pdf' || textView) return;
+  const layers = document.querySelectorAll('#document .pdf-overlays');
+  if (!layers.length) return;
 
   const fKey = `${book.id}/${state.position}`;
   const cachedFollow = followCache.get(fKey);
-  if (cachedFollow && cachedFollow !== 'none') {
-    for (const rect of cachedFollow) {
-      appendRectElement(layer, rect, 'follow', 'Fragmento actual');
+
+  for (const layer of layers) {
+    layer.replaceChildren();
+    const layerPage = Number.parseInt(layer.dataset.page || '', 10) || part.page;
+    const pageNotes = filterAnnotationsForPage(annotations, layerPage);
+    for (const item of pageNotes) {
+      const rects = normalizeAnnotationRects(item.rect_json ?? item.rect);
+      const color = normalizeColor(item.color);
+      const label = item.note ? `${item.note}\n«${item.quote || ''}»` : (item.quote || 'Resaltado');
+      for (const rect of rects) {
+        appendRectElement(layer, rect, `hl-${color}`, label);
+      }
+    }
+
+    if (layerPage === part.page && cachedFollow && cachedFollow !== 'none') {
+      for (const rect of cachedFollow) {
+        appendRectElement(layer, rect, 'follow', 'Fragmento actual');
+      }
     }
   }
 }
@@ -352,26 +387,41 @@ function exitVisualMode() {
   drawVisualSelection();
 }
 
-function drawDocument(part) {
-  const key = `${book.id}/${part.page}/${textView}/${einkMode}/${autocrop}`;
+function buildPdfStage(pageNum, key) {
+  const stage = document.createElement('div');
+  stage.className = 'pdf-stage';
+  stage.dataset.page = String(pageNum);
+  const image = document.createElement('img');
+  image.src = buildPageImageUrl(book.id, pageNum, { eink: einkMode, crop: autocrop });
+  image.alt = `Página ${pageNum} del PDF`;
+  image.onerror = () => { if (pageKey === key) message('No se pudo mostrar la página.'); };
+  const overlays = document.createElement('div');
+  overlays.className = 'pdf-overlays';
+  overlays.dataset.page = String(pageNum);
+  overlays.setAttribute('aria-hidden', 'true');
+  stage.append(image, overlays);
+  return stage;
+}
+
+function drawDocument(part, spread = currentSpread(part.page)) {
+  const isDual = spread.active && spread.right !== null;
+  const spreadKey = isDual ? `${spread.left}-${spread.right}` : `${part.page}`;
+  const key = `${book.id}/${spreadKey}/${textView}/${einkMode}/${autocrop}/${isDual}`;
   const container = $('document');
   if (key !== pageKey) {
     pageKey = key;
     container.replaceChildren();
     container.scrollTop = 0;
     if (book.kind === 'pdf' && !textView) {
-      const stage = document.createElement('div');
-      stage.className = 'pdf-stage';
-      const image = document.createElement('img');
-      image.src = buildPageImageUrl(book.id, part.page, { eink: einkMode, crop: autocrop });
-      image.alt = `Página ${part.page} del PDF`;
-      image.onerror = () => { if (pageKey === key) message('No se pudo mostrar la página.'); };
-      const overlays = document.createElement('div');
-      overlays.className = 'pdf-overlays';
-      overlays.setAttribute('aria-hidden', 'true');
-      stage.append(image, overlays);
-      container.append(stage);
-      prefetchAdjacentPages(part);
+      if (isDual) {
+        const spreadEl = document.createElement('div');
+        spreadEl.className = 'pdf-spread';
+        spreadEl.append(buildPdfStage(spread.left, key), buildPdfStage(spread.right, key));
+        container.append(spreadEl);
+      } else {
+        container.append(buildPdfStage(part.page, key));
+      }
+      prefetchAdjacentPages(part, spread);
     } else {
       const paragraph = document.createElement('p');
       for (let i = state.position; i >= 0 && book.parts[i].page === part.page; i--) {
@@ -478,14 +528,20 @@ function hideScrubberTooltip() {
 function draw() {
   if (!book) return;
   const part = book.parts[state.position];
+  const spread = currentSpread(part.page);
+  const isDual = spread.active && spread.right !== null;
   $('title').textContent = book.title;
   $('format').textContent = { demo: 'Libro de muestra', pdf: 'PDF', epub: 'EPUB' }[book.kind];
   $('view').hidden = book.kind !== 'pdf';
   $('view').textContent = textView ? 'Ver página' : 'Ver texto';
-  $('page').textContent = `${part.page} / ${book.pages}`;
+  $('page').textContent = isDual
+    ? `${spread.left}–${spread.right} / ${book.pages}`
+    : `${part.page} / ${book.pages}`;
   drawEta(part);
-  $('previous').disabled = part.page === book.parts[0].page;
-  $('next').disabled = part.page === book.parts.at(-1).page;
+  const minPage = book.parts[0].page;
+  const maxPage = book.parts.at(-1).page;
+  $('previous').disabled = isDual ? spread.left <= minPage : part.page === minPage;
+  $('next').disabled = isDual ? spread.right >= maxPage : part.page === maxPage;
   drawJumpButtons();
   $('fragment').textContent = part.text;
   $('status').textContent = labels[state.mode];
@@ -502,7 +558,7 @@ function draw() {
   $('mic').textContent = state.mode === 'listening' ? 'Terminar grabación' : 'Usar micrófono';
   $('provider-label').textContent = providers[provider];
   if ($('speed')) $('speed').value = String(playbackSpeed);
-  drawDocument(part);
+  drawDocument(part, spread);
 }
 
 function drawTurns() {
@@ -586,8 +642,10 @@ function setStudyTab(tab) {
 function drawRenderToggles() {
   const einkBtn = $('eink-toggle');
   const cropBtn = $('crop-toggle');
+  const spreadBtn = $('spread-toggle');
   if (einkBtn) einkBtn.setAttribute('aria-pressed', String(einkMode));
   if (cropBtn) cropBtn.setAttribute('aria-pressed', String(autocrop));
+  if (spreadBtn) spreadBtn.setAttribute('aria-pressed', String(spreadMode));
 }
 
 function applyReadingPrefs() {
@@ -1746,6 +1804,32 @@ $('form').onsubmit = async event => {
 function move(direction) {
   if (!book) return;
   const page = book.parts[state.position].page;
+  const spread = currentSpread(page);
+  if (spread.active) {
+    const totalPages = Math.max(Number(book.pages) || 0, book.parts.at(-1)?.page || 0);
+    const targetPage = stepSpreadPage(page, totalPages, direction);
+    if (targetPage === page) return;
+    let pos = findPageStartPosition(book.parts, targetPage);
+    if (pos === null) {
+      if (direction > 0) {
+        pos = book.parts.findIndex(p => Number(p.page) >= targetPage);
+      } else {
+        for (let i = book.parts.length - 1; i >= 0; i--) {
+          if (Number(book.parts[i].page) <= targetPage) {
+            pos = i;
+            break;
+          }
+        }
+        if (pos !== null) {
+          while (pos > 0 && book.parts[pos - 1].page === book.parts[pos].page) pos--;
+        }
+      }
+    }
+    if (pos !== null && pos >= 0 && pos < book.parts.length) {
+      dispatch({ type: 'seek', position: pos });
+    }
+    return;
+  }
   let part = state.position;
   while (part >= 0 && part < book.parts.length && book.parts[part].page === page) part += direction;
   if (part < 0 || part >= book.parts.length) return;
@@ -2007,6 +2091,21 @@ $('crop-toggle').onclick = () => {
   drawRenderToggles();
   draw();
 };
+$('spread-toggle')?.addEventListener('click', () => {
+  spreadMode = !spreadMode;
+  localStorage.setItem('spreadMode', spreadMode ? '1' : '0');
+  drawRenderToggles();
+  draw();
+});
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    const isWide = window.innerWidth >= 900;
+    if (isWide === lastViewportWide) return;
+    lastViewportWide = isWide;
+    if (book && spreadMode && book.kind === 'pdf' && !textView) draw();
+  }, 100);
+});
 $('send-tablet').onclick = () => sendCurrentBookToDevice('tablet');
 $('send-kindle').onclick = () => sendCurrentBookToDevice('kindle');
 $('sync-now').onclick = () => triggerSync();
@@ -2268,6 +2367,7 @@ document.addEventListener('keydown', event => {
   }
   if (!event.shiftKey && key === 'e') { $('eink-toggle').click(); }
   if (!event.shiftKey && key === 'c') { $('crop-toggle').click(); }
+  if (key === 's') { event.preventDefault(); $('spread-toggle')?.click(); }
   if ((event.key === 'm' || event.key === 'M') && book) {
     event.preventDefault();
     const part = book.parts[state.position];

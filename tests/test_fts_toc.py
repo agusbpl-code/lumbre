@@ -588,7 +588,10 @@ class ConcurrentServerTests(unittest.TestCase):
             self.assertIn('max-age=', headers.get('Cache-Control', ''))
             with self.assertRaises(HTTPError) as ctx:
                 self._get(f'/books/{book_id}/page/1', headers={'If-None-Match': etag})
-            self.assertEqual(ctx.exception.code, 304)
+            try:
+                self.assertEqual(ctx.exception.code, 304)
+            finally:
+                ctx.exception.close()
 
     def test_tcp_nodelay_global_search_rich_catalog_and_cover(self):
         # TCP_NODELAY enabled on Handler
@@ -662,11 +665,17 @@ class ConcurrentServerTests(unittest.TestCase):
         # /books/<id>/cover: 404 for demo and missing book
         with self.assertRaises(HTTPError) as ctx_demo:
             self._get('/books/demo/cover')
-        self.assertEqual(ctx_demo.exception.code, 404)
+        try:
+            self.assertEqual(ctx_demo.exception.code, 404)
+        finally:
+            ctx_demo.exception.close()
 
         with self.assertRaises(HTTPError) as ctx_missing:
             self._get(f'/books/{"d" * 64}/cover')
-        self.assertEqual(ctx_missing.exception.code, 404)
+        try:
+            self.assertEqual(ctx_missing.exception.code, 404)
+        finally:
+            ctx_missing.exception.close()
 
         # /books/<id>/cover: 200 + ETag + 304 for source PDF and BLOB PDF fallback
         if shutil.which('pdftoppm'):
@@ -678,7 +687,10 @@ class ConcurrentServerTests(unittest.TestCase):
             self.assertEqual(headers.get('Cache-Control'), 'private, max-age=3600')
             with self.assertRaises(HTTPError) as ctx_304:
                 self._get(f'/books/{book_id}/cover', headers={'If-None-Match': etag})
-            self.assertEqual(ctx_304.exception.code, 304)
+            try:
+                self.assertEqual(ctx_304.exception.code, 304)
+            finally:
+                ctx_304.exception.close()
 
             # BLOB-only PDF cover fallback
             blob_id = 'e' * 64
@@ -700,7 +712,10 @@ class ConcurrentServerTests(unittest.TestCase):
             self.assertTrue(blob_headers.get('ETag'))
             with self.assertRaises(HTTPError) as ctx_blob_304:
                 self._get(f'/books/{blob_id}/cover', headers={'If-None-Match': blob_headers['ETag']})
-            self.assertEqual(ctx_blob_304.exception.code, 304)
+            try:
+                self.assertEqual(ctx_blob_304.exception.code, 304)
+            finally:
+                ctx_blob_304.exception.close()
 
 
 if __name__ == '__main__':

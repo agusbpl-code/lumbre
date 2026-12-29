@@ -340,7 +340,7 @@ def _sync_book_notebook(conn: Any, nbs: Path, book_id: str) -> dict[str, str] | 
     if not record or not record['title']:
         return None
     anns = annotation_store.list_annotations(conn, book_id)
-    return notebooks_mod.sync_annotations_to_notebook(nbs, record['title'], anns)
+    return notebooks_mod.sync_annotations_to_notebook(nbs, record['title'], anns, book_id=book_id)
 
 
 def _format_study_pack_markdown(
@@ -716,8 +716,10 @@ def call_tool(
                     'reading_states_count': len(reading_states),
                 }
                 if raw_write:
-                    filename = notebooks_mod.safe_notebook_name(notebooks_mod.notebook_filename_for_title(title))
                     nb_root = nbs.resolve()
+                    filename = notebooks_mod.safe_notebook_name(
+                        notebooks_mod.resolve_notebook_filename(nb_root, title, book_id=bid)
+                    )
                     target = (nb_root / filename).resolve()
                     if os.path.commonpath([str(nb_root), str(target)]) != str(nb_root):
                         raise ValueError('Acceso fuera del directorio de notebooks.')

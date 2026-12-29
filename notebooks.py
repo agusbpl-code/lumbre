@@ -183,15 +183,150 @@ def sync_notebook_content(nb_dir: Path | str, name: str, remote_text: str) -> st
     return 'updated'
 
 
-def notebook_filename_for_title(book_title: str) -> str:
+def _yaml_quote(value: str) -> str:
+    cleaned = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value or '')).strip()
+    cleaned = cleaned.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{cleaned}"'
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    val = (raw or '').strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return re.sub(r'\\(["\\])', r'\1', val[1:-1])
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def _parse_frontmatter_field(fm: str, field: str) -> str | None:
+    if not fm:
+        return None
+    pattern = re.compile(rf'^{re.escape(field)}\s*:\s*(.*)$')
+    lines = fm.splitlines()
+    for line in lines[1:]:
+        if line.strip() == '---':
+            break
+        match = pattern.match(line)
+        if match:
+            value = _unquote_yaml_scalar(match.group(1)).strip()
+            return value or None
+    return None
+
+
+def _clean_book_id(book_id: str | None) -> str | None:
+    if not isinstance(book_id, str):
+        return None
+    cleaned = re.sub(r'[\x00-\x1f\x7f]+', ' ', book_id).strip()
+    return cleaned or None
+
+
+def _stamp_frontmatter_book_id(fm: str, book_id: str | None) -> str:
+    clean_id = _clean_book_id(book_id)
+    if clean_id is None:
+        return fm
+    quoted = f'book_id: {_yaml_quote(clean_id)}'
+    if not fm:
+        return f'---\n{quoted}\n---\n'
+    if _parse_frontmatter_field(fm, 'book_id') is not None:
+        return fm
+    lines = fm.splitlines()
+    insert_at = 1
+    for idx, line in enumerate(lines[1:], start=1):
+        if line.strip() == '---':
+            break
+        if re.match(r'^title\s*:', line):
+            insert_at = idx + 1
+            break
+    lines.insert(insert_at, quoted)
+    return '\n'.join(lines) + '\n'
+
+
+def _base_notebook_slug(book_title: str) -> str:
     slug = _SLUG_RE.sub('-', (book_title or 'libro').strip()).strip('-_').lower()
-    slug = slug[:80] or 'libro'
+    return slug[:80] or 'libro'
+
+
+def _hash_suffix(value: str, length: int = 8) -> str:
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:length]
+
+
+def notebook_filename_for_title(book_title: str, book_id: str | None = None) -> str:
+    slug = _base_notebook_slug(book_title)
+    clean_id = _clean_book_id(book_id)
+    if clean_id is not None:
+        return f'{slug}-{_hash_suffix(clean_id)}.md'
     return f'{slug}.md'
 
 
 def _normalize_book_title(book_title: str) -> str:
     raw_title = book_title if isinstance(book_title, str) else ''
     return re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]+', ' ', raw_title)).strip() or 'Sin título'
+
+
+def _inspect_notebook_owner(target: Path, normalized_title: str, clean_id: str | None) -> str:
+    """Inspect a candidate notebook path and return one of: unused, symlink, match, conflict."""
+    if target.is_symlink():
+        return 'symlink'
+    if not target.exists():
+        return 'unused'
+    if not target.is_file():
+        return 'conflict'
+    try:
+        local_text = target.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return 'conflict'
+
+    fm, _body = split_frontmatter(local_text)
+    existing_id = _parse_frontmatter_field(fm, 'book_id')
+    existing_title = _parse_frontmatter_field(fm, 'title')
+    norm_existing_title = _normalize_book_title(existing_title) if existing_title else None
+
+    if clean_id is not None and existing_id is not None:
+        return 'match' if existing_id == clean_id else 'conflict'
+    if norm_existing_title is not None and norm_existing_title.casefold() != normalized_title.casefold():
+        return 'conflict'
+    return 'match'
+
+
+def resolve_notebook_filename(
+    nb_dir: Path | str,
+    book_title: str,
+    book_id: str | None = None,
+) -> str:
+    """Resolve a collision-safe flat `.md` notebook filename under `nb_dir`.
+
+    Keeps `<slug>.md` when unused, when its YAML frontmatter `book_id:` matches,
+    or when migrating a legacy file without a conflicting `book_id` / normalized `title`.
+    Routes conflicts deterministically to `<slug>-<sha256[:8]>.md`.
+    """
+    root = Path(nb_dir)
+    slug = _base_notebook_slug(book_title)
+    base_name = safe_notebook_name(f'{slug}.md')
+    base_path = root / base_name
+    if base_path.is_symlink():
+        return base_name
+
+    clean_id = _clean_book_id(book_id)
+    normalized_title = _normalize_book_title(book_title)
+    digest_input = clean_id if clean_id is not None else normalized_title
+    full_digest = hashlib.sha256(digest_input.encode('utf-8')).hexdigest()
+
+    first_unused_hashed: str | None = None
+    for prefix_len in (8, 12, 16, 24, 32):
+        max_slug = 160 - 1 - prefix_len - 3  # "-<hex>.md"
+        cand_name = safe_notebook_name(f'{slug[:max_slug]}-{full_digest[:prefix_len]}.md')
+        status = _inspect_notebook_owner(root / cand_name, normalized_title, clean_id)
+        if status == 'match':
+            return cand_name
+        if status == 'unused' and first_unused_hashed is None:
+            first_unused_hashed = cand_name
+
+    base_status = _inspect_notebook_owner(base_path, normalized_title, clean_id)
+    if base_status in ('unused', 'match'):
+        return base_name
+    if first_unused_hashed is not None:
+        return first_unused_hashed
+    return safe_notebook_name(f'{slug[:80]}-{full_digest[:32]}.md')
 
 
 def _managed_annotations_block(rendered_body: str) -> str:
@@ -259,12 +394,12 @@ def sync_annotations_to_notebook(
     nb_dir: Path | str,
     book_title: str,
     annotations_list: list[dict[str, Any]],
+    book_id: str | None = None,
 ) -> dict[str, str]:
-    """Export annotations into an idempotent marker-delimited section in `<slug>.md`."""
-    filename = notebook_filename_for_title(book_title)
-    safe_name = safe_notebook_name(filename)
+    """Export annotations into an idempotent marker-delimited section in a collision-safe `.md` file."""
     root = Path(nb_dir)
     root.mkdir(parents=True, exist_ok=True)
+    safe_name = safe_notebook_name(resolve_notebook_filename(root, book_title, book_id=book_id))
     target = root / safe_name
 
     rendered = annotation_store.export_markdown(book_title, annotations_list)
@@ -272,7 +407,9 @@ def sync_annotations_to_notebook(
     managed_block = _managed_annotations_block(rendered_body)
 
     if not target.exists():
-        fm = rendered_fm if (not rendered_fm or rendered_fm.endswith('\n')) else f'{rendered_fm}\n'
+        fm = _stamp_frontmatter_book_id(rendered_fm, book_id)
+        if fm and not fm.endswith('\n'):
+            fm = f'{fm}\n'
         content = f'{fm}\n{managed_block}\n' if fm else f'{managed_block}\n'
         _atomic_write_text(target, content)
         return {'name': safe_name, 'status': 'added'}

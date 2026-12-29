@@ -1098,7 +1098,11 @@ ApplicationWindow {
         Flickable {
             id: view
             objectName: "readerView"
-            anchors.fill: parent
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: visualModeBanner.visible ? visualModeBanner.top : parent.bottom
+            anchors.bottomMargin: visualModeBanner.visible ? 6 : 0
 
             readonly property bool showingPdf: backend.format === "pdf" && !backend.textView
             readonly property bool showingSpread: showingPdf && backend.spreadMode && win.width >= 900 && backend.pages > 1
@@ -1363,9 +1367,9 @@ ApplicationWindow {
                 id: visualModeBanner
                 objectName: "visualModeBanner"
                 visible: win.visualMode && backend.size > 0
-                anchors.top: parent.top
+                anchors.bottom: parent.bottom
                 anchors.horizontalCenter: parent.horizontalCenter
-                anchors.topMargin: 10
+                anchors.bottomMargin: 12
                 z: 10
                 radius: 12
                 color: theme.colors.selection || theme.background

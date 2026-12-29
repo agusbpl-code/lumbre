@@ -619,7 +619,9 @@ def _record_undo(conn, book_id, action_type, undo_payload):
 def _sync_book_notebook_safe(conn, identifier, book_title):
     try:
         items = annotation_store.list_annotations(conn, identifier)
-        notebooks_mod.sync_annotations_to_notebook(NOTEBOOKS_DIR, book_title, items)
+        notebooks_mod.sync_annotations_to_notebook(
+            NOTEBOOKS_DIR, book_title, items, book_id=identifier
+        )
     except OSError:
         pass
 
@@ -1425,7 +1427,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.output({'query': '', 'results': []})
                 with database() as conn:
                     if book_id:
-                        _index_if_needed(conn, book_id, read_book(book_id))
+                        if not db_mod.is_book_indexed(conn, book_id):
+                            _index_if_needed(conn, book_id, read_book(book_id))
                     else:
                         _index_missing_books(conn)
                     results = db_mod.search_fts(conn, q, book_id=book_id, limit=limit)

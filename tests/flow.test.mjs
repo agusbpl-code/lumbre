@@ -7,6 +7,8 @@ import {
   estimateReadingMinutes,
   normalizeColor,
   getPrefetchPages,
+  getSpreadPages,
+  stepSpreadPage,
   findPageStartPosition,
   filterAnnotationsForPage,
   buildPageImageUrl,
@@ -386,6 +388,67 @@ test('filterNotesList separates highlights, notes, bookmarks (including legacy p
   assert.deepEqual(filterNotesList(sample, { kind: 'notes', color: 'pink' }).map(a => a.id), ['n1']);
   assert.deepEqual(filterNotesList(sample, { kind: 'highlights', color: 'pink' }), []);
   assert.deepEqual(filterNotesList(sample, { kind: 'unknown', color: 'all' }).map(a => a.id), ['h1', 'n1', 'b1', 'b2', 'h2']);
+});
+
+test('getSpreadPages enforces cover offset, viewport breakpoint, format and odd/even endings', () => {
+  const widePdf = { enabled: true, viewportWidth: 1200, kind: 'pdf', textView: false };
+
+  // Cover page stays solo while spread mode remains active
+  assert.deepEqual(getSpreadPages(1, 5, widePdf), { active: true, left: 1, right: null, pages: [1] });
+
+  // Interior spreads pair even left with odd right
+  assert.deepEqual(getSpreadPages(2, 5, widePdf), { active: true, left: 2, right: 3, pages: [2, 3] });
+  assert.deepEqual(getSpreadPages(3, 5, widePdf), { active: true, left: 2, right: 3, pages: [2, 3] });
+  assert.deepEqual(getSpreadPages(4, 5, widePdf), { active: true, left: 4, right: 5, pages: [4, 5] });
+  assert.deepEqual(getSpreadPages(5, 5, widePdf), { active: true, left: 4, right: 5, pages: [4, 5] });
+
+  // Even total pages leave the final page solo
+  assert.deepEqual(getSpreadPages(4, 4, widePdf), { active: true, left: 4, right: null, pages: [4] });
+  assert.deepEqual(getSpreadPages(2, 4, widePdf), { active: true, left: 2, right: 3, pages: [2, 3] });
+
+  // Clamping out-of-range page numbers
+  assert.deepEqual(getSpreadPages(99, 5, widePdf), { active: true, left: 4, right: 5, pages: [4, 5] });
+  assert.deepEqual(getSpreadPages(0, 5, widePdf), { active: true, left: 1, right: null, pages: [1] });
+
+  // Disabled conditions: narrow viewport (< 900px), textView, EPUB, disabled flag, single-page PDF
+  assert.deepEqual(getSpreadPages(2, 5, { ...widePdf, viewportWidth: 899 }), { active: false, left: 2, right: null, pages: [2] });
+  assert.deepEqual(getSpreadPages(2, 5, { ...widePdf, viewportWidth: 900 }), { active: true, left: 2, right: 3, pages: [2, 3] });
+  assert.deepEqual(getSpreadPages(2, 5, { ...widePdf, textView: true }), { active: false, left: 2, right: null, pages: [2] });
+  assert.deepEqual(getSpreadPages(2, 5, { ...widePdf, kind: 'epub' }), { active: false, left: 2, right: null, pages: [2] });
+  assert.deepEqual(getSpreadPages(2, 5, { ...widePdf, enabled: false }), { active: false, left: 2, right: null, pages: [2] });
+  assert.deepEqual(getSpreadPages(1, 1, widePdf), { active: false, left: 1, right: null, pages: [1] });
+});
+
+test('stepSpreadPage moves cleanly by spread forward and backward matching desktop parity', () => {
+  // Odd total pages: 1, [2-3], [4-5]
+  assert.equal(stepSpreadPage(1, 5, 1), 2);
+  assert.equal(stepSpreadPage(2, 5, 1), 4);
+  assert.equal(stepSpreadPage(3, 5, 1), 4);
+  assert.equal(stepSpreadPage(4, 5, 1), 4);
+  assert.equal(stepSpreadPage(5, 5, 1), 5);
+  assert.equal(stepSpreadPage(5, 5, -1), 2);
+  assert.equal(stepSpreadPage(4, 5, -1), 2);
+  assert.equal(stepSpreadPage(3, 5, -1), 1);
+  assert.equal(stepSpreadPage(2, 5, -1), 1);
+  assert.equal(stepSpreadPage(1, 5, -1), 1);
+
+  // Even total pages: 1, [2-3], 4
+  assert.equal(stepSpreadPage(1, 4, 1), 2);
+  assert.equal(stepSpreadPage(2, 4, 1), 4);
+  assert.equal(stepSpreadPage(3, 4, 1), 4);
+  assert.equal(stepSpreadPage(4, 4, 1), 4);
+  assert.equal(stepSpreadPage(4, 4, -1), 2);
+
+  // Small documents
+  assert.equal(stepSpreadPage(1, 3, 1), 2);
+  assert.equal(stepSpreadPage(2, 3, 1), 2);
+  assert.equal(stepSpreadPage(3, 3, 1), 3);
+  assert.equal(stepSpreadPage(3, 3, -1), 1);
+  assert.equal(stepSpreadPage(1, 2, 1), 2);
+  assert.equal(stepSpreadPage(2, 2, -1), 1);
+  assert.equal(stepSpreadPage(1, 1, 1), 1);
+  assert.equal(stepSpreadPage(1, 1, -1), 1);
+  assert.equal(stepSpreadPage(1, 0, 1), 0);
 });
 
 test('jump history records, deduplicates, navigates back/forward and enforces cap of 50', () => {

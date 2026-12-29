@@ -69,6 +69,39 @@ export function getPrefetchPages(currentPage, minPage = 1, maxPage = 1) {
   return out;
 }
 
+export function getSpreadPages(page, totalPages, { enabled = false, viewportWidth = 0, kind = 'pdf', textView = false } = {}) {
+  const total = Math.max(0, Math.floor(Number(totalPages) || 0));
+  const p = total > 0 ? Math.max(1, Math.min(total, Math.floor(Number(page) || 1))) : 1;
+  const active = Boolean(enabled) && Number(viewportWidth) >= 900 && kind === 'pdf' && !textView && total > 1;
+  if (!active || p <= 1) {
+    return { active, left: p, right: null, pages: [p] };
+  }
+  const left = p % 2 === 0 ? p : p - 1;
+  const right = left + 1 <= total ? left + 1 : null;
+  return {
+    active,
+    left,
+    right,
+    pages: right !== null ? [left, right] : [left],
+  };
+}
+
+export function stepSpreadPage(page, totalPages, direction) {
+  const total = Math.max(0, Math.floor(Number(totalPages) || 0));
+  if (total <= 1) return total > 0 ? 1 : 0;
+  const cur = Math.max(1, Math.min(total, Math.floor(Number(page) || 1)));
+  const dir = Number(direction) >= 0 ? 1 : -1;
+  if (dir > 0) {
+    if (cur <= 1) return Math.min(total, 2);
+    const spreadLeft = cur % 2 === 0 ? cur : cur - 1;
+    const target = spreadLeft + 2;
+    return target <= total ? target : cur;
+  }
+  if (cur <= 1) return 1;
+  const spreadLeft = cur % 2 === 0 ? cur : cur - 1;
+  return spreadLeft <= 2 ? 1 : spreadLeft - 2;
+}
+
 export function findPageStartPosition(parts, page) {
   if (!Array.isArray(parts) || !Number.isFinite(Number(page))) return null;
   const target = Number(page);

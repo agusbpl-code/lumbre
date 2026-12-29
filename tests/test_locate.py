@@ -205,13 +205,15 @@ class LocateTests(unittest.TestCase):
             origin = url
 
             def get(path):
-                return urllib.request.urlopen(url + path, timeout=15).read()
+                with urllib.request.urlopen(url + path, timeout=15) as resp:
+                    return resp.read()
 
             def post(path, body=b'', headers={}):
                 h = dict(headers)
                 h['Origin'] = origin
                 req = urllib.request.Request(url + path, data=body, headers=h, method='POST')
-                return urllib.request.urlopen(req, timeout=30).read()
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.read()
 
             with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tf:
                 tf.write(self.pdf)
@@ -251,10 +253,17 @@ class LocateTests(unittest.TestCase):
             # posicion invalida -> 400
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 get('/books/%s/page/1/locate?position=99' % book_id)
-            self.assertEqual(ctx.exception.code, 400)
+            try:
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                ctx.exception.close()
         finally:
             proc.terminate()
-            proc.wait(timeout=10)
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
             import shutil
             shutil.rmtree(directory, ignore_errors=True)
 
@@ -305,7 +314,8 @@ class LocateTests(unittest.TestCase):
             self.assertIsInstance(toc_calls[0][1], Path)
             self.assertEqual(toc_calls[0][1].resolve(), pdf_file.resolve())
 
-            catalog = json.loads(urllib.request.urlopen(base + '/books', timeout=5).read())
+            with urllib.request.urlopen(base + '/books', timeout=5) as http_resp:
+                catalog = json.loads(http_resp.read())
             book_id = next(b['id'] for b in catalog if b['id'] != 'demo')
 
             # 2. _get_book_toc passes disk Path when cached TOC is absent
@@ -322,9 +332,10 @@ class LocateTests(unittest.TestCase):
             # 3. GET /books/<id>/page/1/locate uses book_pdf_source (Path) and book_id
             with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
                  mock.patch.object(app_mod, 'book_fragment_location', wraps=app_mod.book_fragment_location) as loc_spy:
-                resp = json.loads(urllib.request.urlopen(
+                with urllib.request.urlopen(
                     f'{base}/books/{book_id}/page/1/locate?position=0', timeout=15
-                ).read())
+                ) as http_resp:
+                    resp = json.loads(http_resp.read())
             self.assertTrue(resp['locatable'])
             loc_spy.assert_called_once()
             self.assertIsInstance(loc_spy.call_args.args[0], Path)
@@ -340,7 +351,8 @@ class LocateTests(unittest.TestCase):
             )
             with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
                  mock.patch.object(ann_mod, 'book_fragment_location', wraps=ann_mod.book_fragment_location) as ann_loc_spy:
-                created = json.loads(urllib.request.urlopen(req, timeout=15).read())
+                with urllib.request.urlopen(req, timeout=15) as http_resp:
+                    created = json.loads(http_resp.read())
             self.assertIsNotNone(created.get('rect'))
             ann_loc_spy.assert_called_once()
             self.assertIsInstance(ann_loc_spy.call_args.args[0], Path)
@@ -355,7 +367,8 @@ class LocateTests(unittest.TestCase):
             )
             with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
                  mock.patch.object(ann_mod, 'book_fragment_location', wraps=ann_mod.book_fragment_location) as ask_loc_spy:
-                ask_resp = json.loads(urllib.request.urlopen(ask_req, timeout=15).read())
+                with urllib.request.urlopen(ask_req, timeout=15) as http_resp:
+                    ask_resp = json.loads(http_resp.read())
             self.assertTrue(ask_resp.get('created_annotations'))
             ask_loc_spy.assert_called_once()
             self.assertIsInstance(ask_loc_spy.call_args.args[0], Path)
