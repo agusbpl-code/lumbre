@@ -19,6 +19,10 @@ import {
   computeChapterTicks,
   findChapterAtPosition,
   buildDailyActivityBars,
+  startVisualSelection,
+  extendVisualSelection,
+  getVisualRange,
+  buildMultiFragmentQuote,
 } from './flow.mjs';
 
 const $ = id => document.getElementById(id);
@@ -106,6 +110,7 @@ let lastFocusBeforeLibrary = null;
 let scrubberDragging = false;
 let scrubberDragPos = null;
 let scrubberTicks = [];
+let visualSelection = null;
 const prefetchedPages = new Set();
 const followCache = new Map();
 let followVersion = 0;
@@ -307,6 +312,37 @@ async function fetchFollowLocation(part) {
   }
 }
 
+function drawVisualSelection() {
+  const pill = $('visual-mode-pill');
+  const container = $('document');
+  if (container) {
+    container.querySelectorAll('.visual-selected').forEach(el => el.classList.remove('visual-selected'));
+  }
+  const range = visualSelection ? getVisualRange(visualSelection) : null;
+  if (!range || !book) {
+    if (pill) {
+      pill.textContent = '';
+      pill.hidden = true;
+    }
+    return;
+  }
+  if (pill) {
+    pill.textContent = `Visual: #${range.start + 1}–#${range.end + 1} · Y guardar · Esc cancelar`;
+    pill.hidden = false;
+  }
+  if (container) {
+    for (let i = range.start; i <= range.end; i++) {
+      container.querySelector(`[data-part="${i}"]`)?.classList.add('visual-selected');
+    }
+  }
+}
+
+function exitVisualMode() {
+  if (!visualSelection) return;
+  visualSelection = null;
+  drawVisualSelection();
+}
+
 function drawDocument(part) {
   const key = `${book.id}/${part.page}/${textView}/${einkMode}/${autocrop}`;
   const container = $('document');
@@ -350,6 +386,7 @@ function drawDocument(part) {
   }
   container.querySelector('.active')?.classList.remove('active');
   container.querySelector(`[data-part="${state.position}"]`)?.classList.add('active');
+  drawVisualSelection();
 }
 
 function drawEta(part) {
@@ -1308,6 +1345,8 @@ async function load(id) {
   book = result;
   sessionStartMs = !document.hidden ? Date.now() : null;
   textView = false;
+  visualSelection = null;
+  drawVisualSelection();
   annotations = [];
   editingAnnotationId = null;
   tocItems = [];
@@ -2031,6 +2070,11 @@ document.addEventListener('keydown', event => {
   }
   if (event.key === 'Escape') {
     if (hasOpenDialog()) return;
+    if (visualSelection) {
+      event.preventDefault();
+      exitVisualMode();
+      return;
+    }
     if (typoPopoverOpen) {
       setTypoPopoverOpen(false, { restoreFocus: true });
       return;
@@ -2042,6 +2086,42 @@ document.addEventListener('keydown', event => {
   }
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || hasOpenDialog() ||
       isEditableTarget(event.target)) return;
+  if (key === 'v' && !event.shiftKey && book && book.parts.length) {
+    event.preventDefault();
+    visualSelection = visualSelection ? null : startVisualSelection(state.position);
+    drawVisualSelection();
+    return;
+  }
+  if (visualSelection && book) {
+    if (key === 'j' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      visualSelection = extendVisualSelection(visualSelection, 1, book.parts.length);
+      drawVisualSelection();
+      return;
+    }
+    if (key === 'k' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      visualSelection = extendVisualSelection(visualSelection, -1, book.parts.length);
+      drawVisualSelection();
+      return;
+    }
+    if (key === 'y' || event.key === 'Enter') {
+      event.preventDefault();
+      const range = getVisualRange(visualSelection);
+      if (range) {
+        const multi = buildMultiFragmentQuote(book.parts, range.start, range.end);
+        createAnnotation({
+          fragment_idx: multi.fragment_idx,
+          page: multi.page,
+          quote: multi.quote,
+          note: $('note-text')?.value?.trim() || '',
+          color: selectedColor || 'yellow',
+        });
+      }
+      exitVisualMode();
+      return;
+    }
+  }
   if (event.key === '[') { event.preventDefault(); stepPlaybackSpeed(-1); return; }
   if (event.key === ']') { event.preventDefault(); stepPlaybackSpeed(1); return; }
   if (event.code === 'Space' && !event.target.closest('button, a')) { event.preventDefault(); toggle(); }

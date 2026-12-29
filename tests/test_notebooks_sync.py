@@ -1,16 +1,20 @@
 """Tests for Markdown notebooks merge, stats sync, device queue, OPDS 1.2, and HTTP sync routes."""
+import hashlib
 import json
 import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
 import app
 import db as db_mod
+import memory as memory_mod
 import notebooks as notebooks_mod
 import opds as opds_mod
 import stats as stats_mod
@@ -283,6 +287,210 @@ class SyncHttpServerTests(unittest.TestCase):
         s3 = json.loads(raw3)
         self.assertEqual(s3['books_disk'], 0)
         self.assertEqual(s3['notebooks'], 1)
+
+    def test_batch_sync_state_and_backwards_compat(self):
+        # Single object remains backwards compatible
+        _, single = self._post('/api/sync/state', {
+            'book_id': 'single-book', 'device_id': 'kindle', 'position': 7, 'page': 3, 'percent': 12.5
+        })
+        self.assertEqual(single['book_id'], 'single-book')
+        self.assertEqual(single['position'], 7)
+        self.assertNotIn('applied', single)
+
+        # Batch >20 states in a single request
+        states = [
+            {'book_id': f'book-{i:03d}', 'device_id': 'tablet', 'position': i, 'page': i + 1, 'percent': float(i % 100)}
+            for i in range(25)
+        ]
+        code, res = self._post('/api/sync/state', {'states': states})
+        self.assertEqual(code, 200)
+        self.assertEqual(res['applied'], 25)
+        self.assertEqual(len(res['states']), 25)
+
+        _, raw_all = self._get('/api/sync/state?device_id=tablet')
+        self.assertEqual(len(json.loads(raw_all)['states']), 25)
+
+        # Batch >200 is clamped to 200 items in a single transaction
+        big_states = [
+            {'book_id': f'big-{i:03d}', 'device_id': 'bigdev', 'position': i, 'page': 1, 'percent': 1.0}
+            for i in range(215)
+        ]
+        code_big, res_big = self._post('/api/sync/state', {'states': big_states})
+        self.assertEqual(code_big, 200)
+        self.assertEqual(res_big['applied'], 200)
+        self.assertEqual(len(res_big['states']), 200)
+        _, raw_big = self._get('/api/sync/state?device_id=bigdev')
+        self.assertEqual(len(json.loads(raw_big)['states']), 200)
+
+    def _start_mock_hub(self, remote_deltas, state_holder=None):
+        holder = state_holder if state_holder is not None else {}
+        holder.setdefault('requests', [])
+        holder.setdefault('fail_post_memory', False)
+        holder.setdefault('fail_get_memory_since', None)
+        holder.setdefault('pushed_batches', [])
+        holder.setdefault('state_batches', [])
+
+        class MockHubHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                query = parse_qs(parsed.query)
+                holder['requests'].append(('GET', parsed.path, parsed.query, None))
+                if parsed.path == '/api/sync/memory':
+                    since = int(query.get('since', ['0'])[0])
+                    if holder['fail_get_memory_since'] is not None and since == holder['fail_get_memory_since']:
+                        return self._send(500, {'error': 'simulated get failure'})
+                    page = [d for d in remote_deltas if d['seq'] > since][:200]
+                    latest = max((d['seq'] for d in remote_deltas), default=0)
+                    return self._send(200, {'deltas': page, 'latest_seq': latest})
+                return self._send(404, {'error': 'not found'})
+
+            def do_POST(self):
+                parsed = urlsplit(self.path)
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                holder['requests'].append(('POST', parsed.path, parsed.query, body))
+                if parsed.path == '/api/sync/memory':
+                    if holder['fail_post_memory']:
+                        return self._send(500, {'error': 'simulated post failure'})
+                    deltas = body.get('deltas', [])
+                    holder['pushed_batches'].append(deltas)
+                    return self._send(200, {'applied': len(deltas), 'unchanged': 0, 'latest_seq': len(deltas)})
+                if parsed.path == '/api/sync/state':
+                    holder['state_batches'].append(body)
+                    states = body.get('states', []) if isinstance(body.get('states'), list) else [body]
+                    return self._send(200, {'applied': len(states), 'states': states})
+                return self._send(404, {'error': 'not found'})
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), MockHubHandler)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), thr.join(timeout=2)))
+        return f'http://127.0.0.1:{srv.server_port}', holder
+
+    def _cursor_values(self, hub_url):
+        digest = hashlib.sha256(hub_url.rstrip('/').encode('utf-8')).hexdigest()[:16]
+        with app.database() as conn:
+            rows = conn.execute(
+                'SELECT key, value FROM settings WHERE key IN (?, ?)',
+                (f'hub_sync:{digest}:push_seq', f'hub_sync:{digest}:pull_seq'),
+            ).fetchall()
+        vals = {r[0]: int(r[1]) for r in rows}
+        return (
+            vals.get(f'hub_sync:{digest}:push_seq', 0),
+            vals.get(f'hub_sync:{digest}:pull_seq', 0),
+        )
+
+    def test_hub_sync_persists_cursors_and_batches_states(self):
+        remote_deltas = [
+            {'id': 'rem-1', 'seq': 10, 'scope': 'dudas', 'op': 'append', 'device_id': 'hub', 'content': 'Remota uno'},
+            {'id': 'rem-2', 'seq': 11, 'scope': 'dudas', 'op': 'append', 'device_id': 'hub', 'content': 'Remota dos'},
+        ]
+        hub_url, holder = self._start_mock_hub(remote_deltas)
+
+        with app.database() as conn:
+            memory_mod.apply_delta(conn, app.MEMORY_DIR, {
+                'id': 'loc-1', 'scope': 'dudas', 'op': 'append', 'device_id': 'pc', 'content': 'Local uno',
+            })
+            memory_mod.apply_delta(conn, app.MEMORY_DIR, {
+                'id': 'loc-2', 'scope': 'dudas', 'op': 'append', 'device_id': 'pc', 'content': 'Local dos',
+            })
+            for i in range(25):
+                stats_mod.sync_reading_state(conn, f'b-{i}', 'pc', position=i, page=i + 1, percent=10.0)
+
+        r1 = app._sync_with_hub(hub_url)
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['pushed_deltas'], 2)
+        self.assertEqual(r1['pulled_deltas'], 2)
+        # push_seq advances past local (1..2) and contiguous pulled (3..4) to prevent echo-back
+        self.assertEqual(self._cursor_values(hub_url), (4, 11))
+        # All 25 states sent in one batch POST
+        self.assertEqual(len(holder['state_batches']), 1)
+        self.assertEqual(len(holder['state_batches'][0]['states']), 25)
+
+        # Second sync with no new deltas pushes 0 deltas and pulls with ?since=11
+        holder['requests'].clear()
+        holder['pushed_batches'].clear()
+        r2 = app._sync_with_hub(hub_url)
+        self.assertTrue(r2['ok'])
+        self.assertEqual(r2['pushed_deltas'], 0)
+        self.assertEqual(r2['pulled_deltas'], 0)
+        self.assertEqual(holder['pushed_batches'], [])
+        get_mem = [req for req in holder['requests'] if req[0] == 'GET' and req[1] == '/api/sync/memory']
+        self.assertEqual(len(get_mem), 1)
+        self.assertEqual(get_mem[0][2], 'since=11')
+        self.assertEqual(self._cursor_values(hub_url), (4, 11))
+
+    def test_hub_sync_paginates_over_200_deltas_without_skipping(self):
+        total = 250
+        remote_deltas = [
+            {'id': f'r-{i}', 'seq': i, 'scope': 'dudas', 'op': 'append', 'device_id': 'hub', 'content': f'Remota {i}'}
+            for i in range(1, total + 1)
+        ]
+        hub_url, holder = self._start_mock_hub(remote_deltas)
+
+        with app.database() as conn:
+            for i in range(1, total + 1):
+                memory_mod.apply_delta(conn, app.MEMORY_DIR, {
+                    'id': f'l-{i}', 'scope': 'dudas', 'op': 'append', 'device_id': 'pc', 'content': f'Local {i}',
+                })
+
+        res = app._sync_with_hub(hub_url)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['pushed_deltas'], total)
+        self.assertEqual(res['pulled_deltas'], total)
+        self.assertEqual([len(b) for b in holder['pushed_batches']], [200, 50])
+        get_mem_queries = [req[2] for req in holder['requests'] if req[0] == 'GET' and req[1] == '/api/sync/memory']
+        self.assertEqual(get_mem_queries, ['since=0', 'since=200'])
+        self.assertEqual(self._cursor_values(hub_url), (500, 250))
+
+    def test_hub_sync_failure_does_not_advance_cursors(self):
+        total = 250
+        remote_deltas = [
+            {'id': f'rf-{i}', 'seq': i, 'scope': 'dudas', 'op': 'append', 'device_id': 'hub', 'content': f'FailRem {i}'}
+            for i in range(1, total + 1)
+        ]
+        hub_url, holder = self._start_mock_hub(remote_deltas)
+
+        with app.database() as conn:
+            memory_mod.apply_delta(conn, app.MEMORY_DIR, {
+                'id': 'lf-1', 'scope': 'dudas', 'op': 'append', 'device_id': 'pc', 'content': 'FailLoc 1',
+            })
+
+        # Failure on POST /api/sync/memory must not advance push_seq or pull_seq
+        holder['fail_post_memory'] = True
+        r_post_fail = app._sync_with_hub(hub_url)
+        self.assertFalse(r_post_fail['ok'])
+        self.assertEqual(self._cursor_values(hub_url), (0, 0))
+
+        # POST succeeds, GET page 2 (since=200) fails -> push_seq=201 (1 local + 200 pulled), pull_seq stays at 200 (not 250)
+        holder['fail_post_memory'] = False
+        holder['fail_get_memory_since'] = 200
+        r_pull_fail = app._sync_with_hub(hub_url)
+        self.assertFalse(r_pull_fail['ok'])
+        self.assertEqual(self._cursor_values(hub_url), (201, 200))
+
+        # Retry succeeds from persisted cursors without re-pushing or skipping page 2
+        holder['fail_get_memory_since'] = None
+        holder['requests'].clear()
+        holder['pushed_batches'].clear()
+        r_retry = app._sync_with_hub(hub_url)
+        self.assertTrue(r_retry['ok'])
+        self.assertEqual(holder['pushed_batches'], [])
+        self.assertEqual(r_retry['pulled_deltas'], 50)
+        get_mem_queries = [req[2] for req in holder['requests'] if req[0] == 'GET' and req[1] == '/api/sync/memory']
+        self.assertEqual(get_mem_queries, ['since=200'])
+        self.assertEqual(self._cursor_values(hub_url), (251, 250))
 
 
 if __name__ == '__main__':

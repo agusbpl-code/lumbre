@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,10 +13,15 @@ from voice import CLOUD_VOICE, SPEED, VOICE, cloud_speech, configured_piper_mode
 
 
 class NarrationCache:
-    def __init__(self, directory, max_recent=24, prefetch_workers=2):
+    PROFILE_TTL = 1.0
+
+    def __init__(self, directory, max_recent=24, prefetch_workers=2, max_recent_bytes=32 * 1024 * 1024):
         self.directory = directory
         self.max_recent = max(1, int(max_recent))
+        self.max_recent_bytes = max(0, int(max_recent_bytes))
         self.recent = OrderedDict()
+        self._recent_bytes = 0
+        self._profile_key_cache = {}
         self.lock = Lock()
         self.cloud_lock = Lock()
         self._inflight = {}
@@ -24,13 +30,14 @@ class NarrationCache:
             thread_name_prefix='lumbre-narr',
         )
 
-    def folder(self, identifier, voice_mode='local'):
-        if voice_mode == 'cloud':
-            return self.directory / identifier / ('azure-' + CLOUD_VOICE)
-        if voice_mode != 'local':
-            return self.directory / identifier / str(voice_mode)
-
+    def _profile_key(self):
         model = configured_piper_model()
+        cache_key = (VOICE, SPEED, model)
+        now = time.monotonic()
+        with self.lock:
+            cached = self._profile_key_cache.get(cache_key)
+            if cached is not None and now < cached[0]:
+                return cached[1]
         profile = [VOICE, SPEED, model]
         if model:
             for name in (model, model + '.json'):
@@ -40,7 +47,23 @@ class NarrationCache:
                 except OSError:
                     profile.append(None)
         key = hashlib.sha256(json.dumps(profile).encode()).hexdigest()
-        return self.directory / identifier / key
+        with self.lock:
+            self._profile_key_cache[cache_key] = (now + self.PROFILE_TTL, key)
+            if len(self._profile_key_cache) > 16:
+                expired = [k for k, (exp, _) in self._profile_key_cache.items() if now >= exp]
+                for k in expired:
+                    self._profile_key_cache.pop(k, None)
+                while len(self._profile_key_cache) > 16:
+                    self._profile_key_cache.pop(next(iter(self._profile_key_cache)))
+        return key
+
+    def folder(self, identifier, voice_mode='local'):
+        if voice_mode == 'cloud':
+            return self.directory / identifier / ('azure-' + CLOUD_VOICE)
+        if voice_mode != 'local':
+            return self.directory / identifier / str(voice_mode)
+
+        return self.directory / identifier / self._profile_key()
 
     def saved(self, identifier, voice_mode='local'):
         return (self.folder(identifier, voice_mode) / 'complete').is_file()
@@ -64,11 +87,18 @@ class NarrationCache:
             return None
 
     def _store_recent(self, path, audio):
+        size = len(audio)
         with self.lock:
-            self.recent.pop(path, None)
+            old = self.recent.pop(path, None)
+            if old is not None:
+                self._recent_bytes -= len(old)
+            if size > self.max_recent_bytes:
+                return
             self.recent[path] = audio
-            while len(self.recent) > self.max_recent:
-                self.recent.popitem(last=False)
+            self._recent_bytes += size
+            while len(self.recent) > self.max_recent or self._recent_bytes > self.max_recent_bytes:
+                _, evicted = self.recent.popitem(last=False)
+                self._recent_bytes -= len(evicted)
 
     def prefetch(self, book_id, voice_key, positions, synth_fn):
         """Schedule deduplicated background audio synthesis for upcoming fragments.
@@ -144,8 +174,13 @@ class NarrationCache:
                 audio = path.read_bytes()
                 from_disk = True
             except FileNotFoundError:
+                inflight = None
                 with self.lock:
-                    inflight = self._inflight.get(path)
+                    audio = self.recent.pop(path, None)
+                    if audio is not None:
+                        self.recent[path] = audio
+                    else:
+                        inflight = self._inflight.get(path)
                 if inflight is not None:
                     inflight.wait()
                     audio = self._get_recent(path)
@@ -155,6 +190,12 @@ class NarrationCache:
                             from_disk = True
                         except FileNotFoundError:
                             pass
+                elif audio is None:
+                    try:
+                        audio = path.read_bytes()
+                        from_disk = True
+                    except FileNotFoundError:
+                        pass
                 if audio is None:
                     audio = cloud_speech(text) if voice_mode == 'cloud' else speak(text, background=mode != 'play')
 

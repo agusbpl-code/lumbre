@@ -53,8 +53,9 @@ def contained(directory, path):
         return False
 
 
-def candidates(directory):
-    """Archivos PDF/EPUB dentro de la biblioteca, sin enlaces ni puntos."""
+def candidates(directory, extensions=None):
+    """Archivos con las extensiones indicadas dentro de la biblioteca, sin enlaces ni puntos."""
+    allowed = SUFFIXES if extensions is None else {ext.lower() for ext in extensions}
     pending = [(Path(directory), 0)]
     scanned = yielded = 0
     while pending and yielded < MAX_FILES and scanned < MAX_ENTRIES:
@@ -78,7 +79,7 @@ def candidates(directory):
                             continue
                     except OSError:
                         continue
-                    if Path(entry.name).suffix.lower() in SUFFIXES:
+                    if Path(entry.name).suffix.lower() in allowed:
                         yielded += 1
                         yield Path(entry.path)
         except OSError:

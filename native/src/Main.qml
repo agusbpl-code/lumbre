@@ -22,6 +22,9 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     property bool focusMode: false
+    property bool visualMode: false
+    property int visualAnchor: 0
+    property int visualEnd: 0
     property bool studyOpen: false
     property int studyTab: 0
     property string selectedNoteColor: "yellow"
@@ -65,6 +68,43 @@ ApplicationWindow {
             opacity: down ? 0.75 : 1
             border.width: 0
         }
+    }
+
+    function visualRangeStart() {
+        return Math.min(win.visualAnchor, win.visualEnd);
+    }
+
+    function visualRangeEnd() {
+        return Math.max(win.visualAnchor, win.visualEnd);
+    }
+
+    function toggleVisualMode() {
+        if (backend.size <= 0)
+            return;
+        if (win.visualMode) {
+            win.visualMode = false;
+        } else {
+            win.visualAnchor = backend.position;
+            win.visualEnd = backend.position;
+            win.visualMode = true;
+        }
+        if (commandPaletteDialog.opened)
+            win.rebuildCommandCache();
+    }
+
+    function extendVisualSelection(delta) {
+        if (!win.visualMode || backend.size <= 0)
+            return;
+        win.visualEnd = Math.max(0, Math.min(backend.size - 1, win.visualEnd + delta));
+    }
+
+    function commitVisualHighlight() {
+        if (!win.visualMode || backend.size <= 0)
+            return;
+        backend.addAnnotationRange(win.visualRangeStart(), win.visualRangeEnd(), "", win.selectedNoteColor || "yellow");
+        win.visualMode = false;
+        if (commandPaletteDialog.opened)
+            win.rebuildCommandCache();
     }
 
     function statusLabel(mode) {
@@ -385,6 +425,9 @@ ApplicationWindow {
             { label: qsTr("Resaltar fragmento"), hint: "Shift+H", kind: "action", run: function() {
                 if (backend.size > 0) backend.addAnnotation("", win.selectedNoteColor || "yellow");
             } },
+            { label: win.visualMode ? qsTr("Salir de selección visual") : qsTr("Selección visual"), hint: "V", kind: "action", run: function() {
+                win.toggleVisualMode();
+            } },
             { label: qsTr("Biblioteca visual"), hint: "Ctrl+L", kind: "action", stealsFocus: true, run: function() { win.openLibraryDialog(); } },
             { label: qsTr("Buscar en biblioteca"), hint: "Ctrl+Shift+F", kind: "action", stealsFocus: true, run: function() {
                 backend.setSearchAllBooks(true);
@@ -504,10 +547,14 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+J"; enabled: !settingsDialog.opened && backend.ready; onActivated: backend.smartJump() }
     Shortcut { sequence: "Alt+Left"; enabled: !settingsDialog.opened && backend.canJumpBack; onActivated: backend.jumpBack() }
 
-    Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(-1, 0) }
-    Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(0, 1) }
-    Shortcut { sequence: "K"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(0, -1) }
-    Shortcut { sequence: "L"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(1, 0) }
+    Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(-1, 0) }
+    Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(0, 1) }
+    Shortcut { sequence: "K"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(0, -1) }
+    Shortcut { sequence: "L"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(1, 0) }
+    Shortcut { sequence: "V"; enabled: win.readerShortcuts; autoRepeat: false; onActivated: win.toggleVisualMode() }
+    Shortcut { sequence: "J"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.extendVisualSelection(1) }
+    Shortcut { sequence: "K"; enabled: win.readerShortcuts && win.visualMode; onActivated: win.extendVisualSelection(-1) }
+    Shortcut { sequence: "Y"; enabled: win.readerShortcuts && win.visualMode; autoRepeat: false; onActivated: win.commitVisualHighlight() }
 
     Shortcut { sequence: "+"; enabled: win.readerShortcuts; onActivated: view.changeZoom(1) }
     Shortcut { sequence: "-"; enabled: win.readerShortcuts; onActivated: view.changeZoom(-1) }
@@ -520,9 +567,10 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
+        enabled: (win.visualMode || win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened && !goToPageDialog.opened && !libraryDialog.opened
         onActivated: {
-            if (win.focusMode) win.focusMode = false
+            if (win.visualMode) win.visualMode = false
+            else if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
             else if (win.studyOpen) win.studyOpen = false
         }
@@ -1244,6 +1292,33 @@ ApplicationWindow {
                 radius: 3
             }
         }
+
+            Rectangle {
+                id: visualModeBanner
+                objectName: "visualModeBanner"
+                visible: win.visualMode && backend.size > 0
+                anchors.top: parent.top
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.topMargin: 10
+                z: 10
+                radius: 999
+                color: theme.colors.selection || theme.background
+                border.color: theme.accent
+                border.width: 1
+                implicitWidth: visualModeLabel.implicitWidth + 24
+                implicitHeight: visualModeLabel.implicitHeight + 12
+
+                Label {
+                    id: visualModeLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Selección #%1–#%2 · Y guardar · Esc cancelar")
+                          .arg(win.visualRangeStart() + 1)
+                          .arg(win.visualRangeEnd() + 1)
+                    color: theme.accent
+                    font.bold: true
+                    font.pixelSize: 12
+                }
+            }
         }
 
             // Panel lateral de estudio: Notas, Índice (TOC), Buscar (Ctrl+F) y Sync.
@@ -2168,6 +2243,7 @@ ApplicationWindow {
                     }
                     function onBookIdChanged() {
                         win.editingNoteId = ""
+                        win.visualMode = false
                     }
                     function onPageChanged() {
                         win.refreshAnnotationOverlays()
@@ -2993,6 +3069,7 @@ ApplicationWindow {
                         { keys: "S", action: qsTr("Alternar vista de doble página") },
                         { keys: "M", action: qsTr("Marcar la página actual") },
                         { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
+                        { keys: "V / j k / Y", action: qsTr("Selección visual de fragmentos y guardar resaltado") },
                         { keys: "Ctrl+L", action: qsTr("Abrir biblioteca visual") },
                         { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
                         { keys: "Ctrl+Shift+F", action: qsTr("Buscar en toda la biblioteca") },

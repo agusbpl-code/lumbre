@@ -8,8 +8,12 @@ import hashlib
 import mimetypes
 import os
 import posixpath
+import stat
 import tempfile
+import threading
+import time
 import zipfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +35,54 @@ MIME_MAP = {
     '.cbr': 'application/vnd.comicbook-rar',
 }
 
+CATALOG_CACHE_TTL = 2.0
+MAX_FEED_CACHE_ENTRIES = 128
+MAX_COVER_CACHE_ENTRIES = 64
+MAX_COVER_CACHE_BYTES = 16 * 1024 * 1024
+
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, tuple[float, int, list[tuple[dict[str, Any], tuple[str, int, int]]]]] = {}
+_FEED_CACHE: OrderedDict[tuple[str, str, str, str], tuple[float, int, bytes]] = OrderedDict()
+
+_COVER_CACHE_LOCK = threading.Lock()
+_COVER_CACHE: OrderedDict[tuple[str, int, int], tuple[bytes, str]] = OrderedDict()
+_COVER_CACHE_BYTES = 0
+
+
+def clear_caches() -> None:
+    """Clear in-memory cover, catalog, and OPDS feed caches."""
+    global _COVER_CACHE_BYTES
+    with _COVER_CACHE_LOCK:
+        _COVER_CACHE.clear()
+        _COVER_CACHE_BYTES = 0
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE.clear()
+        _FEED_CACHE.clear()
+
+
+def _cover_ram_get(key: tuple[str, int, int]) -> tuple[bytes, str] | None:
+    with _COVER_CACHE_LOCK:
+        hit = _COVER_CACHE.get(key)
+        if hit is not None:
+            _COVER_CACHE.move_to_end(key)
+        return hit
+
+
+def _cover_ram_put(key: tuple[str, int, int], data: bytes, mime: str) -> None:
+    global _COVER_CACHE_BYTES
+    size = len(data)
+    if size > MAX_COVER_CACHE_BYTES or MAX_COVER_CACHE_ENTRIES <= 0:
+        return
+    with _COVER_CACHE_LOCK:
+        old = _COVER_CACHE.pop(key, None)
+        if old is not None:
+            _COVER_CACHE_BYTES -= len(old[0])
+        _COVER_CACHE[key] = (data, mime)
+        _COVER_CACHE_BYTES += size
+        while len(_COVER_CACHE) > MAX_COVER_CACHE_ENTRIES or _COVER_CACHE_BYTES > MAX_COVER_CACHE_BYTES:
+            _, (evicted_data, _) = _COVER_CACHE.popitem(last=False)
+            _COVER_CACHE_BYTES -= len(evicted_data)
+
 
 def resolve_library_file(library_dir: Path | str, raw_rel: str) -> Path:
     """Safely resolve a relative path inside `library_dir`, blocking traversal, hidden files and symlinks."""
@@ -47,31 +99,55 @@ def resolve_library_file(library_dir: Path | str, raw_rel: str) -> Path:
     return candidate
 
 
-def list_library_books(library_dir: Path | str, query: str = '') -> list[dict[str, Any]]:
-    base = Path(library_dir).resolve()
-    if not base.is_dir():
-        return []
-    needle = (query or '').strip().lower()
-    items: list[dict[str, Any]] = []
-    for path in sorted(shelf.candidates(base)):
-        if path.suffix.lower() not in BOOK_EXTENSIONS:
-            continue
+def _list_library_entries(
+    base: Path,
+) -> tuple[int, list[tuple[dict[str, Any], tuple[str, int, int]]]] | None:
+    try:
+        dir_st = base.stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return None
+    dir_mtime_ns = dir_st.st_mtime_ns
+    base_key = str(base)
+    now = time.monotonic()
+    with _CATALOG_LOCK:
+        cached = _CATALOG_CACHE.get(base_key)
+        if cached is not None and cached[1] == dir_mtime_ns and (now - cached[0]) < CATALOG_CACHE_TTL:
+            return dir_mtime_ns, cached[2]
+
+    entries: list[tuple[dict[str, Any], tuple[str, int, int]]] = []
+    for path in sorted(shelf.candidates(base, extensions=BOOK_EXTENSIONS)):
         rel = path.relative_to(base).as_posix()
-        if needle and needle not in rel.lower():
-            continue
         try:
             st = path.stat()
         except OSError:
             continue
-        items.append({
+        item = {
             'rel': rel,
             'title': path.stem,
             'ext': path.suffix.lower(),
             'mime': MIME_MAP.get(path.suffix.lower(), 'application/octet-stream'),
             'size': st.st_size,
             'mtime': int(st.st_mtime),
-        })
-    return items
+        }
+        entries.append((item, (str(path), st.st_mtime_ns, st.st_size)))
+
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE[base_key] = (now, dir_mtime_ns, entries)
+    return dir_mtime_ns, entries
+
+
+def list_library_books(library_dir: Path | str, query: str = '') -> list[dict[str, Any]]:
+    base = Path(library_dir).resolve()
+    res = _list_library_entries(base)
+    if res is None:
+        return []
+    _dir_mtime_ns, entries = res
+    needle = (query or '').strip().lower()
+    if not needle:
+        return [dict(item) for item, _ in entries]
+    return [dict(item) for item, _ in entries if needle in item['rel'].lower()]
 
 
 def build_opensearch_xml(base_url: str = '') -> bytes:
@@ -94,10 +170,32 @@ def build_opds_feed(
     title: str = 'Lumbre Biblioteca',
     query: str = '',
 ) -> bytes:
+    base = Path(library_dir).resolve()
     prefix = base_url.rstrip('/')
+    query_val = query or ''
+    feed_key = (str(base), prefix, title, query_val)
+    try:
+        dir_st = base.stat()
+        dir_mtime_ns: int | None = dir_st.st_mtime_ns if stat.S_ISDIR(dir_st.st_mode) else None
+    except OSError:
+        dir_mtime_ns = None
+
+    now_mono = time.monotonic()
+    if dir_mtime_ns is not None:
+        with _CATALOG_LOCK:
+            cached = _FEED_CACHE.get(feed_key)
+            if cached is not None and cached[1] == dir_mtime_ns and (now_mono - cached[0]) < CATALOG_CACHE_TTL:
+                _FEED_CACHE.move_to_end(feed_key)
+                return cached[2]
+
+    res = _list_library_entries(base)
+    entries = res[1] if res is not None else []
+    actual_mtime_ns = res[0] if res is not None else None
+    needle = query_val.strip().lower()
+    filtered = [(item, ckey) for item, ckey in entries if not needle or needle in item['rel'].lower()]
+
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    books = list_library_books(library_dir, query=query)
-    feed_id = f'urn:lumbre:opds:{escape(query or "root")}'
+    feed_id = f'urn:lumbre:opds:{escape(query_val or "root")}'
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<feed xmlns="http://www.w3.org/2005/Atom" '
@@ -113,9 +211,11 @@ def build_opds_feed(
         f'  <link rel="search" href="{escape(prefix)}/opds/opensearch.xml" '
         'type="application/opensearchdescription+xml"/>',
     ]
-    for item in books:
+    for item, ckey in filtered:
         rel_q = quote(item['rel'], safe='/')
         updated = datetime.fromtimestamp(item['mtime'], tz=timezone.utc).replace(microsecond=0).isoformat()
+        cover_hit = _cover_ram_get(ckey)
+        thumb_mime = cover_hit[1] if cover_hit is not None else 'image/png'
         lines.extend([
             '  <entry>',
             f'    <id>urn:lumbre:book:{escape(rel_q)}</id>',
@@ -126,11 +226,18 @@ def build_opds_feed(
             f'type="{escape(item["mime"])}"/>',
             f'    <link rel="http://opds-spec.org/image/thumbnail" '
             f'href="{escape(prefix)}/cover/{escape(rel_q)}" '
-            'type="image/png"/>',
+            f'type="{escape(thumb_mime)}"/>',
             '  </entry>',
         ])
     lines.append('</feed>')
-    return ('\n'.join(lines) + '\n').encode('utf-8')
+    payload = ('\n'.join(lines) + '\n').encode('utf-8')
+    if actual_mtime_ns is not None:
+        with _CATALOG_LOCK:
+            _FEED_CACHE[feed_key] = (now_mono, actual_mtime_ns, payload)
+            _FEED_CACHE.move_to_end(feed_key)
+            while len(_FEED_CACHE) > MAX_FEED_CACHE_ENTRIES:
+                _FEED_CACHE.popitem(last=False)
+    return payload
 
 
 MAX_COVER_BYTES = 5 * 1024 * 1024
@@ -206,11 +313,20 @@ def cached_cover(
     file_path: Path,
     render_pdf_page1: Callable[[Path], bytes] | None = None,
 ) -> tuple[bytes, str] | None:
-    """Extract a book cover and cache it atomically on disk keyed by path, mtime_ns, and size."""
+    """Extract a book cover and cache it in a bounded RAM LRU and atomically on disk."""
     try:
-        cache_path = cover_cache_path(cache_dir, file_path)
+        resolved = file_path.resolve()
+        st = resolved.stat()
+        ram_key = (str(resolved), st.st_mtime_ns, st.st_size)
     except OSError:
         return extract_cover(file_path, render_pdf_page1=render_pdf_page1)
+
+    ram_hit = _cover_ram_get(ram_key)
+    if ram_hit is not None:
+        return ram_hit
+
+    cache_key = f'{ram_key[0]}:{ram_key[1]}:{ram_key[2]}'.encode('utf-8')
+    cache_path = Path(cache_dir) / f'{hashlib.sha256(cache_key).hexdigest()}.cover'
 
     try:
         raw = cache_path.read_bytes()
@@ -219,6 +335,7 @@ def cached_cover(
             mime = raw[:sep].decode('ascii', errors='ignore').strip() or 'image/png'
             data = raw[sep + 1:]
             if data:
+                _cover_ram_put(ram_key, data, mime)
                 return data, mime
     except OSError:
         pass
@@ -231,6 +348,7 @@ def cached_cover(
         _write_atomic(cache_path, mime.encode('ascii', errors='ignore') + b'\n' + data)
     except OSError:
         pass
+    _cover_ram_put(ram_key, data, mime)
     return data, mime
 
 

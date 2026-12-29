@@ -2,8 +2,10 @@
 import gzip
 import http.client
 import json
+import os
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +16,7 @@ import app
 import books
 import db as db_mod
 import opds as opds_mod
+import shelf
 import stats as stats_mod
 
 
@@ -330,6 +333,179 @@ class HttpKeepAliveAndEinkTests(unittest.TestCase):
             self.assertEqual(counts, {'dev-a': 2, 'dev-b': 1, 'dev-c': 0})
         finally:
             conn.close()
+
+
+class OpdsParityAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.lib_dir = self.root / 'library'
+        self.lib_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = self.root / 'covers'
+        opds_mod.clear_caches()
+
+    def tearDown(self):
+        opds_mod.clear_caches()
+        self.tmp.cleanup()
+
+    def test_opds_extension_parity_while_shelf_sync_stays_pdf_epub(self):
+        pdf_path = self.lib_dir / 'libro.pdf'
+        pdf_path.write_bytes(_make_pdf(1))
+        other_names = ['kindle.azw3', 'viejo.mobi', 'ruso.fb2', 'comic.cbz']
+        for name in other_names:
+            (self.lib_dir / name).write_bytes(b'dummy-book-content')
+        (self.lib_dir / 'notas.txt').write_bytes(b'not-a-book')
+
+        old_ts = time.time() - (shelf.SETTLE_SECONDS + 10)
+        for p in self.lib_dir.iterdir():
+            os.utime(p, (old_ts, old_ts))
+
+        listed = {item['rel'] for item in opds_mod.list_library_books(self.lib_dir)}
+        self.assertEqual(listed, {'libro.pdf', *other_names})
+
+        shelf_only = {p.name for p in shelf.candidates(self.lib_dir)}
+        self.assertEqual(shelf_only, {'libro.pdf'})
+
+        inserted = []
+        added = shelf.sync(
+            self.lib_dir,
+            lookup=lambda _digest: False,
+            insert=lambda book, source: inserted.append((book['title'], Path(source).name)),
+        )
+        self.assertEqual(added, 1)
+        self.assertEqual([name for _, name in inserted], ['libro.pdf'])
+
+    def test_cached_cover_ram_lru_skips_disk_and_bounds(self):
+        epub_path = self.lib_dir / 'jpeg-cover.epub'
+        jpeg_bytes = b'\xff\xd8\xff\xe0' + b'j' * 120
+        with zipfile.ZipFile(epub_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                'META-INF/container.xml',
+                '<container><rootfiles>'
+                '<rootfile full-path="OEBPS/content.opf"/>'
+                '</rootfiles></container>',
+            )
+            zf.writestr(
+                'OEBPS/content.opf',
+                '<package><metadata/><manifest>'
+                '<item id="cov" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>'
+                '</manifest><spine/></package>',
+            )
+            zf.writestr('OEBPS/cover.jpg', jpeg_bytes)
+
+        first = opds_mod.cached_cover(self.cache_dir, epub_path)
+        self.assertEqual(first, (jpeg_bytes, 'image/jpeg'))
+
+        # Repeated hit must come from RAM LRU without touching disk read_bytes()
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('disk read should not happen')):
+            second = opds_mod.cached_cover(self.cache_dir, epub_path)
+        self.assertEqual(second, (jpeg_bytes, 'image/jpeg'))
+
+        # OPDS feed reflects actual cover MIME type from RAM cache
+        feed = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')
+        self.assertIn(b'type="image/jpeg"', feed)
+
+        # After clearing caches, disk cache is read again
+        opds_mod.clear_caches()
+        read_calls = []
+        orig_read_bytes = Path.read_bytes
+
+        def counting_read_bytes(path_obj):
+            read_calls.append(path_obj)
+            return orig_read_bytes(path_obj)
+
+        with patch.object(Path, 'read_bytes', new=counting_read_bytes):
+            third = opds_mod.cached_cover(self.cache_dir, epub_path)
+        self.assertEqual(third, (jpeg_bytes, 'image/jpeg'))
+        self.assertEqual(len(read_calls), 1)
+
+        # Count and byte bounds eviction
+        opds_mod.clear_caches()
+        blob = b'\x89PNG' + b'x' * 796  # 800 bytes
+        with (
+            patch.object(opds_mod, 'MAX_COVER_CACHE_ENTRIES', 2),
+            patch.object(opds_mod, 'MAX_COVER_CACHE_BYTES', 2000),
+        ):
+            opds_mod._cover_ram_put(('a', 1, 800), blob, 'image/png')
+            opds_mod._cover_ram_put(('b', 1, 800), blob, 'image/png')
+            opds_mod._cover_ram_put(('c', 1, 800), blob, 'image/png')
+            self.assertEqual(len(opds_mod._COVER_CACHE), 2)
+            self.assertEqual(opds_mod._COVER_CACHE_BYTES, 1600)
+            self.assertNotIn(('a', 1, 800), opds_mod._COVER_CACHE)
+            self.assertIn(('b', 1, 800), opds_mod._COVER_CACHE)
+            self.assertIn(('c', 1, 800), opds_mod._COVER_CACHE)
+
+            # Oversized entry (> MAX_COVER_CACHE_BYTES) is skipped without evicting existing entries
+            opds_mod._cover_ram_put(('huge', 1, 2500), b'z' * 2500, 'image/png')
+            self.assertEqual(len(opds_mod._COVER_CACHE), 2)
+            self.assertEqual(opds_mod._COVER_CACHE_BYTES, 1600)
+
+        # Byte limit tighter than entry count limit
+        opds_mod.clear_caches()
+        with (
+            patch.object(opds_mod, 'MAX_COVER_CACHE_ENTRIES', 10),
+            patch.object(opds_mod, 'MAX_COVER_CACHE_BYTES', 1700),
+        ):
+            opds_mod._cover_ram_put(('x1', 1, 800), blob, 'image/png')
+            opds_mod._cover_ram_put(('x2', 1, 800), blob, 'image/png')
+            opds_mod._cover_ram_put(('x3', 1, 800), blob, 'image/png')
+            self.assertEqual(len(opds_mod._COVER_CACHE), 2)
+            self.assertLessEqual(opds_mod._COVER_CACHE_BYTES, 1700)
+
+    def test_opds_catalog_and_feed_ttl_cache_and_mtime_invalidation(self):
+        (self.lib_dir / 'alpha.epub').write_bytes(b'epub-data')
+        (self.lib_dir / 'beta.pdf').write_bytes(b'%PDF-1.4\n')
+
+        orig_candidates = shelf.candidates
+        scan_calls = []
+
+        def counting_candidates(directory, extensions=None):
+            scan_calls.append((Path(directory), extensions))
+            return orig_candidates(directory, extensions=extensions)
+
+        clock = [100.0]
+        with (
+            patch.object(shelf, 'candidates', side_effect=counting_candidates),
+            patch.object(opds_mod.time, 'monotonic', side_effect=lambda: clock[0]),
+        ):
+            books_all = opds_mod.list_library_books(self.lib_dir)
+            books_again = opds_mod.list_library_books(self.lib_dir)
+            books_filtered = opds_mod.list_library_books(self.lib_dir, query='alpha')
+            self.assertEqual(len(scan_calls), 1)
+            self.assertEqual(scan_calls[0][1], opds_mod.BOOK_EXTENSIONS)
+            self.assertEqual(len(books_all), 2)
+            self.assertEqual(len(books_again), 2)
+            self.assertEqual([b['rel'] for b in books_filtered], ['alpha.epub'])
+
+            # Feed builds reuse cached catalog and cache rendered XML bytes per key
+            feed1 = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')
+            feed2 = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')
+            self.assertIs(feed1, feed2)
+            self.assertEqual(len(scan_calls), 1)
+            self.assertIn(b'alpha.epub', feed1)
+
+            # Mutating returned dict must not corrupt the cached catalog
+            books_all[0]['title'] = 'MUTATED'
+            self.assertNotEqual(opds_mod.list_library_books(self.lib_dir)[0]['title'], 'MUTATED')
+
+            # Adding a new file changes directory mtime_ns -> immediate invalidation within TTL
+            before_mtime = self.lib_dir.stat().st_mtime_ns
+            (self.lib_dir / 'gamma.azw3').write_bytes(b'azw3-data')
+            if self.lib_dir.stat().st_mtime_ns == before_mtime:
+                os.utime(self.lib_dir, ns=(before_mtime + 1_000_000, before_mtime + 1_000_000))
+
+            books_new = opds_mod.list_library_books(self.lib_dir)
+            self.assertEqual(len(scan_calls), 2)
+            self.assertEqual({b['rel'] for b in books_new}, {'alpha.epub', 'beta.pdf', 'gamma.azw3'})
+
+            feed3 = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')
+            self.assertIn(b'gamma.azw3', feed3)
+            self.assertEqual(len(scan_calls), 2)
+
+            # Advancing past CATALOG_CACHE_TTL triggers a fresh rescan
+            clock[0] += opds_mod.CATALOG_CACHE_TTL + 0.1
+            opds_mod.list_library_books(self.lib_dir)
+            self.assertEqual(len(scan_calls), 3)
 
 
 if __name__ == '__main__':

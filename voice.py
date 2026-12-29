@@ -11,7 +11,7 @@ import unicodedata
 import wave
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
@@ -24,6 +24,8 @@ VOICE = os.environ.get('LECTOR_VOICE', 'es-419')
 SPEED = os.environ.get('LECTOR_SPEED', '165')
 model_lock = Lock()
 piper_lock = Lock()
+_piper_state_lock = Lock()
+_fg_waiters = 0
 wake_lock = Lock()
 wake_sessions = {}
 WAKE_SESSION_TTL = 30.0
@@ -116,11 +118,52 @@ def cloud_speech(text):
     return audio
 
 
-def speak(text, *, background=False):
+def warmup_piper(daemon=True):
+    """Opt-in non-blocking preload of the configured Piper model under piper_lock."""
+    model = configured_piper_model()
+    if not model:
+        return None
+
+    def _preload():
+        with _piper_state_lock:
+            if _fg_waiters > 0 or not piper_lock.acquire(blocking=False):
+                return
+        try:
+            load_piper(model)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                'No se pudo precargar Piper (%s).', type(exc).__name__)
+        finally:
+            piper_lock.release()
+
+    thread = Thread(target=_preload, name='lumbre-piper-warmup', daemon=daemon)
+    thread.start()
+    return thread
+
+
+def speak(text, *, background=False, priority=None, is_prefetch=False):
+    global _fg_waiters
+    if priority is not None:
+        if priority not in ('fg', 'bg'):
+            raise ValueError("priority debe ser 'fg' o 'bg'.")
+        is_bg = priority == 'bg'
+    else:
+        is_bg = bool(background or is_prefetch)
     if model := configured_piper_model():
-        if not piper_lock.acquire(timeout=0 if background else 0.5):
-            if background:
-                raise VoiceBusy
+        if is_bg:
+            with _piper_state_lock:
+                if _fg_waiters > 0 or not piper_lock.acquire(blocking=False):
+                    raise VoiceBusy
+            acquired = True
+        else:
+            with _piper_state_lock:
+                _fg_waiters += 1
+            try:
+                acquired = piper_lock.acquire(timeout=0.5)
+            finally:
+                with _piper_state_lock:
+                    _fg_waiters -= 1
+        if not acquired:
             logging.getLogger(__name__).warning(
                 'Piper está ocupado; se utilizará eSpeak NG.')
         else:
@@ -133,7 +176,7 @@ def speak(text, *, background=False):
                         raise ValueError
                 return audio.getvalue()
             except Exception as exc:
-                if background:
+                if is_bg:
                     raise ValueError('Piper no pudo generar la narración para guardar.') from exc
                 logging.getLogger(__name__).warning(
                     'Piper no pudo generar audio (%s); se utilizará eSpeak NG.',

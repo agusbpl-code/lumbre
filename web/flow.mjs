@@ -362,6 +362,58 @@ export function buildDailyActivityBars(daily, days = 14) {
   });
 }
 
+export function startVisualSelection(anchor = 0) {
+  const n = Number(anchor);
+  const idx = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  return { anchor: idx, end: idx };
+}
+
+export function extendVisualSelection(sel, delta = 0, size = 0) {
+  if (!sel || typeof sel !== 'object') return null;
+  const total = Number(size);
+  const maxIdx = Number.isFinite(total) && total > 0 ? Math.floor(total) - 1 : 0;
+  const anchorRaw = Number(sel.anchor);
+  const endRaw = Number(sel.end);
+  const anchor = Number.isFinite(anchorRaw) ? Math.max(0, Math.min(maxIdx, Math.floor(anchorRaw))) : 0;
+  const currentEnd = Number.isFinite(endRaw) ? Math.floor(endRaw) : anchor;
+  const step = Number(delta);
+  const nextEnd = Number.isFinite(step) ? currentEnd + Math.trunc(step) : currentEnd;
+  return { anchor, end: Math.max(0, Math.min(maxIdx, nextEnd)) };
+}
+
+export function getVisualRange(sel) {
+  if (!sel || typeof sel !== 'object') return null;
+  const anchorRaw = Number(sel.anchor);
+  const endRaw = Number(sel.end);
+  if (!Number.isFinite(anchorRaw) || !Number.isFinite(endRaw)) return null;
+  const a = Math.max(0, Math.floor(anchorRaw));
+  const b = Math.max(0, Math.floor(endRaw));
+  return { start: Math.min(a, b), end: Math.max(a, b) };
+}
+
+export function buildMultiFragmentQuote(parts, start, end, maxChars = 4000) {
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return { fragment_idx: 0, page: null, quote: '' };
+  }
+  const last = parts.length - 1;
+  const rawStart = Number(start);
+  const rawEnd = Number(end);
+  const s = Number.isFinite(rawStart) ? Math.max(0, Math.min(last, Math.floor(rawStart))) : 0;
+  const e = Number.isFinite(rawEnd) ? Math.max(0, Math.min(last, Math.floor(rawEnd))) : s;
+  const lo = Math.min(s, e);
+  const hi = Math.max(s, e);
+  const chunks = [];
+  for (let i = lo; i <= hi; i++) {
+    const text = String(parts[i]?.text ?? '').trim();
+    if (text) chunks.push(text);
+  }
+  const limit = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : 4000;
+  const quote = chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const startPart = parts[lo];
+  const page = startPart?.page != null ? startPart.page : null;
+  return { fragment_idx: lo, page, quote };
+}
+
 export function describeAction(action) {
   switch (action?.type) {
     case 'go_to_page': return `Ir a pág. ${action.page}`;

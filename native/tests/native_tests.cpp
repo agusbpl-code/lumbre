@@ -2936,6 +2936,76 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
     }
+
+    void visualHighlightModeSelectsRangeCommitsAndCancelsFirst() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        // rangeText clamps, sorts reversed bounds, and joins cleanly.
+        const QString single0 = controller.rangeText(0, 0);
+        const QString single1 = controller.rangeText(1, 1);
+        const QString joined01 = controller.rangeText(1, -5);
+        QCOMPARE(joined01, single0 + QLatin1Char(' ') + single1);
+
+        auto *banner = item(window->contentItem(), QStringLiteral("visualModeBanner"));
+        QVERIFY(banner);
+        QCOMPARE(window->property("visualMode").toBool(), false);
+        QCOMPARE(banner->isVisible(), false);
+
+        // Escape cancels visualMode before closing studyDrawer or focusMode.
+        window->setProperty("studyOpen", true);
+        window->setProperty("focusMode", true);
+        QTest::keyClick(window, Qt::Key_V);
+        QCOMPARE(window->property("visualMode").toBool(), true);
+        QCOMPARE(banner->isVisible(), true);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("visualMode").toBool(), false);
+        QCOMPARE(banner->isVisible(), false);
+        QCOMPARE(window->property("studyOpen").toBool(), true);
+        QCOMPARE(window->property("focusMode").toBool(), true);
+
+        // Multi-fragment selection with V -> J -> J -> K -> Y posts combined highlight.
+        window->setProperty("focusMode", false);
+        window->setProperty("selectedNoteColor", QStringLiteral("pink"));
+        QTest::keyClick(window, Qt::Key_V);
+        QCOMPARE(window->property("visualMode").toBool(), true);
+        QCOMPARE(window->property("visualAnchor").toInt(), 0);
+        QCOMPARE(window->property("visualEnd").toInt(), 0);
+
+        QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(window->property("visualEnd").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(window->property("visualEnd").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_K);
+        QCOMPARE(window->property("visualEnd").toInt(), 1);
+
+        QTest::keyClick(window, Qt::Key_Y);
+        QCOMPARE(window->property("visualMode").toBool(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 1, 3000);
+        const QJsonObject posted = service.annotationsList.at(0).toObject();
+        QCOMPARE(posted.value(QStringLiteral("fragment_idx")).toInt(), 0);
+        QCOMPARE(posted.value(QStringLiteral("page")).toInt(), 1);
+        QCOMPARE(posted.value(QStringLiteral("color")).toString(), QStringLiteral("pink"));
+        QCOMPARE(posted.value(QStringLiteral("quote")).toString(), joined01);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
 };
 
 QTEST_MAIN(NativeTests)

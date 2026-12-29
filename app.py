@@ -494,44 +494,137 @@ def _try_fallback_delivery(book_id, title, target):
     return 'native'
 
 
+_SYNC_BATCH_SIZE = 200
+
+
+def _hub_cursor_key(base, kind):
+    digest = hashlib.sha256(base.encode('utf-8')).hexdigest()[:16]
+    return f'hub_sync:{digest}:{kind}'
+
+
+def _get_sync_cursor(conn, base, kind):
+    key = _hub_cursor_key(base, kind)
+    row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+    if not row:
+        return 0
+    try:
+        return max(0, int(row[0]))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _set_sync_cursor(conn, base, kind, seq):
+    key = _hub_cursor_key(base, kind)
+    val = str(max(0, int(seq)))
+    conn.execute(
+        'INSERT INTO settings (key, value) VALUES (?, ?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        (key, val),
+    )
+
+
 def _sync_with_hub(hub_url):
     """Push/pull memory deltas and reading state with a remote Lumbre hub."""
     base = (hub_url or '').strip().rstrip('/')
     if not base:
         return {'ok': False, 'reason': 'no_hub_url'}
     with database() as conn:
-        deltas = memory_mod.list_deltas_since(conn, 0, limit=200)
+        push_seq = _get_sync_cursor(conn, base, 'push_seq')
+        pull_seq = _get_sync_cursor(conn, base, 'pull_seq')
         states = stats_mod.get_reading_states(conn)
     pushed_deltas = 0
     pulled_deltas = 0
     try:
-        if deltas:
+        while True:
+            with database() as conn:
+                batch = memory_mod.list_deltas_since(conn, push_seq, limit=_SYNC_BATCH_SIZE)
+            if not batch:
+                break
             req = Request(
                 base + '/api/sync/memory',
-                json.dumps({'deltas': deltas, 'device_id': DEVICE_ID}, ensure_ascii=False).encode('utf-8'),
+                json.dumps({'deltas': batch, 'device_id': DEVICE_ID}, ensure_ascii=False).encode('utf-8'),
                 {'Content-Type': 'application/json'},
             )
             with urlopen(req, timeout=10) as resp:
+                status = getattr(resp, 'status', 200)
+                if not (200 <= status < 300):
+                    raise RuntimeError(f'HTTP {status}')
                 data = json.load(resp)
-                pushed_deltas = int(data.get('applied', 0))
-        with urlopen(base + '/api/sync/memory?since=0', timeout=10) as resp:
-            remote = json.load(resp)
+                pushed_deltas += int(data.get('applied', 0))
+            next_push_seq = max((int(d.get('seq', 0) or 0) for d in batch), default=0)
+            if next_push_seq > push_seq:
+                push_seq = next_push_seq
+                with database() as conn:
+                    _set_sync_cursor(conn, base, 'push_seq', push_seq)
+            else:
+                break
+            if len(batch) < _SYNC_BATCH_SIZE:
+                break
+
+        while True:
+            with urlopen(f'{base}/api/sync/memory?since={pull_seq}', timeout=10) as resp:
+                status = getattr(resp, 'status', 200)
+                if not (200 <= status < 300):
+                    raise RuntimeError(f'HTTP {status}')
+                remote = json.load(resp)
+            batch = remote.get('deltas', [])
+            if not batch:
+                break
             with database() as conn:
-                for d in remote.get('deltas', []):
+                pulled_seqs = set()
+                for d in batch:
                     res = memory_mod.apply_delta(conn, MEMORY_DIR, d)
                     if res.get('status') == 'applied':
                         pulled_deltas += 1
-        for st in states[:20]:
+                        if res.get('seq'):
+                            pulled_seqs.add(int(res['seq']))
+                if pulled_seqs:
+                    rows = conn.execute(
+                        'SELECT seq FROM memory_deltas WHERE seq > ? AND seq <= ? ORDER BY seq ASC',
+                        (push_seq, max(pulled_seqs)),
+                    ).fetchall()
+                    new_push_seq = push_seq
+                    for row in rows:
+                        seq_val = int(row[0])
+                        if seq_val in pulled_seqs:
+                            new_push_seq = seq_val
+                        else:
+                            break
+                    if new_push_seq > push_seq:
+                        push_seq = new_push_seq
+                        _set_sync_cursor(conn, base, 'push_seq', push_seq)
+                next_pull_seq = max((int(d.get('seq', 0) or 0) for d in batch), default=0)
+                if next_pull_seq > pull_seq:
+                    pull_seq = next_pull_seq
+                    _set_sync_cursor(conn, base, 'pull_seq', pull_seq)
+                else:
+                    break
+            if len(batch) < _SYNC_BATCH_SIZE:
+                break
+
+        for i in range(0, len(states), _SYNC_BATCH_SIZE):
+            chunk = states[i:i + _SYNC_BATCH_SIZE]
             req = Request(
                 base + '/api/sync/state',
-                json.dumps(st, ensure_ascii=False).encode('utf-8'),
+                json.dumps({'states': chunk}, ensure_ascii=False).encode('utf-8'),
                 {'Content-Type': 'application/json'},
             )
-            with urlopen(req, timeout=10):
-                pass
+            with urlopen(req, timeout=10) as resp:
+                status = getattr(resp, 'status', 200)
+                if not (200 <= status < 300):
+                    raise RuntimeError(f'HTTP {status}')
     except Exception as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         return {'ok': False, 'error': str(exc)}
-    return {'ok': True, 'hub': base, 'pushed_deltas': pushed_deltas, 'pulled_deltas': pulled_deltas}
+    return {
+        'ok': True,
+        'hub': base,
+        'pushed_deltas': pushed_deltas,
+        'pulled_deltas': pulled_deltas,
+        'push_seq': push_seq,
+        'pull_seq': pull_seq,
+    }
 
 
 def _write_cover_atomic(path: Path, payload: bytes):
@@ -1166,6 +1259,29 @@ class Handler(BaseHTTPRequestHandler):
         data = self.read_json(limit=512 * 1024 if path.startswith('/api/sync/') else 24576)
 
         if path == '/api/sync/state':
+            if isinstance(data.get('states'), list):
+                items = data['states'][:_SYNC_BATCH_SIZE]
+                applied = []
+                default_dev = getattr(self.server, 'device_id', DEVICE_ID)
+                with database() as conn:
+                    seen_devs = set()
+                    for item in items:
+                        if not isinstance(item, dict):
+                            raise ValueError('Estado de lectura inválido.')
+                        book_id = item.get('book_id') or item.get('id')
+                        dev_id = item.get('device_id') or default_dev
+                        position = item.get('position', 0)
+                        page = item.get('page', 1)
+                        percent = item.get('percent', 0.0)
+                        updated_at = item.get('updated_at')
+                        res = stats_mod.sync_reading_state(
+                            conn, book_id, dev_id, position, page=page, percent=percent, updated_at=updated_at
+                        )
+                        applied.append(res)
+                        seen_devs.add(res['device_id'])
+                    for dev_id in seen_devs:
+                        stats_mod.register_device(conn, dev_id, name=dev_id)
+                return self.output({'applied': len(applied), 'states': applied})
             book_id = data.get('book_id') or data.get('id')
             dev_id = data.get('device_id') or getattr(self.server, 'device_id', DEVICE_ID)
             position = data.get('position', 0)

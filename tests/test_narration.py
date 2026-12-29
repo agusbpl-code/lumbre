@@ -133,3 +133,81 @@ class NarrationCacheTests(TestCase):
             finally:
                 release.set()
                 cache.shutdown(wait=True)
+
+    def test_recent_cache_evicts_oldest_when_byte_cap_exceeded(self):
+        with TemporaryDirectory() as directory:
+            cache = narration.NarrationCache(Path(directory) / 'narration', max_recent=10, max_recent_bytes=10)
+            try:
+                p0, p1, p2 = Path('0.wav'), Path('1.wav'), Path('2.wav')
+                cache._store_recent(p0, b'0123')
+                cache._store_recent(p1, b'4567')
+                self.assertEqual(cache._recent_bytes, 8)
+                self.assertEqual(cache._get_recent(p0), b'0123')
+                cache._store_recent(p2, b'89ab')
+                self.assertNotIn(p1, cache.recent)
+                self.assertEqual(list(cache.recent.keys()), [p0, p2])
+                self.assertEqual(cache._recent_bytes, 8)
+                cache._store_recent(p0, b'xyz')
+                self.assertEqual(cache._recent_bytes, 7)
+            finally:
+                cache.shutdown(wait=True)
+
+    def test_recent_cache_skips_oversized_entry_without_retaining(self):
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', return_value=b'x' * 9):
+            cache = narration.NarrationCache(Path(directory) / 'narration', max_recent=10, max_recent_bytes=8)
+            try:
+                p0, p1 = Path('0.wav'), Path('1.wav')
+                cache._store_recent(p0, b'abcd')
+                cache._store_recent(p1, b'123456789')
+                self.assertIn(p0, cache.recent)
+                self.assertNotIn(p1, cache.recent)
+                self.assertEqual(cache._recent_bytes, 4)
+                cache._store_recent(p0, b'123456789')
+                self.assertEqual(cache.recent, {})
+                self.assertEqual(cache._recent_bytes, 0)
+                audio = cache.clip('book', 0, 'Big.', 'prefetch', 1)
+                self.assertEqual(audio, b'x' * 9)
+                self.assertEqual(cache.recent, {})
+                self.assertEqual(cache._recent_bytes, 0)
+            finally:
+                cache.shutdown(wait=True)
+
+    def test_folder_memoizes_with_ttl_and_invalidates_on_profile_change(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            model_a = root / 'a.onnx'
+            model_b = root / 'b.onnx'
+            for model in (model_a, model_b):
+                model.write_bytes(b'm')
+                model.with_name(model.name + '.json').write_bytes(b'{}')
+            cache = narration.NarrationCache(root / 'narration')
+            clock = [100.0]
+            real_stat = Path.stat
+            try:
+                with patch.object(narration.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(narration, 'configured_piper_model', return_value=str(model_a)) as get_model, \
+                     patch.object(Path, 'stat', autospec=True, side_effect=real_stat) as stat_spy:
+                    f1 = cache.folder('book')
+                    f2 = cache.folder('book')
+                    self.assertEqual(f1, f2)
+                    self.assertEqual(stat_spy.call_count, 2)
+
+                    with patch.object(narration, 'SPEED', '210'):
+                        f_speed = cache.folder('book')
+                    self.assertNotEqual(f1, f_speed)
+                    self.assertEqual(stat_spy.call_count, 4)
+
+                    get_model.return_value = str(model_b)
+                    f_model = cache.folder('book')
+                    self.assertNotEqual(f1, f_model)
+                    self.assertEqual(stat_spy.call_count, 6)
+
+                    get_model.return_value = str(model_a)
+                    clock[0] += cache.PROFILE_TTL + 0.1
+                    f_after_ttl = cache.folder('book')
+                    self.assertEqual(f1, f_after_ttl)
+                    self.assertEqual(stat_spy.call_count, 8)
+            finally:
+                cache.shutdown(wait=True)

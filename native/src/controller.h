@@ -199,7 +199,9 @@ public:
 
     Q_INVOKABLE void toggleSaveNarration();
     Q_INVOKABLE void refreshAnnotations();
+    Q_INVOKABLE QString rangeText(int startIdx, int endIdx) const;
     Q_INVOKABLE void addAnnotation(const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void addAnnotationRange(int startIdx, int endIdx, const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
     Q_INVOKABLE void updateAnnotation(const QString &id, const QString &note, const QString &color);
     Q_INVOKABLE void deleteAnnotation(const QString &id);
     Q_INVOKABLE void exportAnnotationsMarkdown();

@@ -2408,6 +2408,28 @@ void Controller::refreshAnnotations() {
     });
 }
 
+QString Controller::rangeText(int startIdx, int endIdx) const {
+    if (m_parts.isEmpty())
+        return {};
+    const int maxIdx = m_parts.size() - 1;
+    const int clampedStart = qBound(0, startIdx, maxIdx);
+    const int clampedEnd = qBound(0, endIdx, maxIdx);
+    const int lo = qMin(clampedStart, clampedEnd);
+    const int hi = qMax(clampedStart, clampedEnd);
+    QStringList chunks;
+    chunks.reserve(hi - lo + 1);
+    for (int i = lo; i <= hi; ++i) {
+        const QString partText = m_parts.at(i).toMap().value(QStringLiteral("text")).toString().trimmed();
+        if (!partText.isEmpty())
+            chunks.append(partText);
+    }
+    QString joined = chunks.join(QLatin1Char(' ')).simplified();
+    constexpr int maxQuoteChars = 4000;
+    if (joined.size() > maxQuoteChars)
+        joined.truncate(maxQuoteChars);
+    return joined;
+}
+
 void Controller::addAnnotation(const QString &note, const QString &color) {
     if (!m_ready || m_bookId.isEmpty() || m_parts.isEmpty())
         return;
@@ -2423,6 +2445,44 @@ void Controller::addAnnotation(const QString &note, const QString &color) {
         {QStringLiteral("fragment_idx"), m_position},
         {QStringLiteral("page"), page()},
         {QStringLiteral("quote"), text()},
+        {QStringLiteral("note"), note.trimmed()},
+        {QStringLiteral("color"), safeColor},
+        {QStringLiteral("source"), QStringLiteral("user")}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo guardar la nota."));
+            return;
+        }
+        refreshAnnotations();
+    });
+}
+
+void Controller::addAnnotationRange(int startIdx, int endIdx, const QString &note, const QString &color) {
+    if (!m_ready || m_bookId.isEmpty() || m_parts.isEmpty())
+        return;
+    const int maxIdx = m_parts.size() - 1;
+    const int clampedStart = qBound(0, startIdx, maxIdx);
+    const int clampedEnd = qBound(0, endIdx, maxIdx);
+    const int lo = qMin(clampedStart, clampedEnd);
+    const int hi = qMax(clampedStart, clampedEnd);
+    const int startPage = m_parts.at(lo).toMap().value(QStringLiteral("page")).toInt();
+    const QString quote = rangeText(lo, hi);
+    const QString id = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QString safeColor = color.isEmpty() ? QStringLiteral("yellow") : color;
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("fragment_idx"), lo},
+        {QStringLiteral("page"), startPage > 0 ? startPage : page()},
+        {QStringLiteral("quote"), quote},
         {QStringLiteral("note"), note.trimmed()},
         {QStringLiteral("color"), safeColor},
         {QStringLiteral("source"), QStringLiteral("user")}

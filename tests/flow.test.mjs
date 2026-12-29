@@ -20,6 +20,10 @@ import {
   computeChapterTicks,
   findChapterAtPosition,
   buildDailyActivityBars,
+  startVisualSelection,
+  extendVisualSelection,
+  getVisualRange,
+  buildMultiFragmentQuote,
 } from '../web/flow.mjs';
 
 test('interrupts reading, answers follow-ups, and resumes the same sentence', () => {
@@ -298,4 +302,55 @@ test('buildDailyActivityBars pads, slices, normalizes heights and sanitizes valu
     { date: '2026-12-29', seconds: NaN, pages: 'bad' },
   ], 2);
   assert.equal(sanitized.every(b => b.seconds === 0 && b.pages === 0 && b.heightPct === 0), true);
+});
+
+test('visual selection helpers start, extend, sort and build capped multi-fragment quotes', () => {
+  const sel = startVisualSelection(2);
+  assert.deepEqual(sel, { anchor: 2, end: 2 });
+  assert.deepEqual(startVisualSelection(-3), { anchor: 0, end: 0 });
+  assert.deepEqual(startVisualSelection('bad'), { anchor: 0, end: 0 });
+
+  const down = extendVisualSelection(sel, 2, 5);
+  assert.deepEqual(down, { anchor: 2, end: 4 });
+  assert.deepEqual(sel, { anchor: 2, end: 2 });
+  assert.deepEqual(extendVisualSelection(down, 5, 5), { anchor: 2, end: 4 });
+
+  const up = extendVisualSelection(sel, -4, 5);
+  assert.deepEqual(up, { anchor: 2, end: 0 });
+  assert.deepEqual(getVisualRange(up), { start: 0, end: 2 });
+  assert.deepEqual(getVisualRange(down), { start: 2, end: 4 });
+  assert.equal(getVisualRange(null), null);
+  assert.equal(extendVisualSelection(null, 1, 5), null);
+
+  const parts = [
+    { page: 1, text: 'Primera frase.' },
+    { page: 1, text: '  Segunda   frase. ' },
+    { page: 2, text: 'Tercera frase.' },
+    { page: 2, text: '   ' },
+    { page: 3, text: 'Cuarta frase.' },
+  ];
+  assert.deepEqual(buildMultiFragmentQuote(parts, 2, 0), {
+    fragment_idx: 0,
+    page: 1,
+    quote: 'Primera frase. Segunda frase. Tercera frase.',
+  });
+  assert.deepEqual(buildMultiFragmentQuote(parts, 2, 99), {
+    fragment_idx: 2,
+    page: 2,
+    quote: 'Tercera frase. Cuarta frase.',
+  });
+  assert.deepEqual(buildMultiFragmentQuote([], 0, 2), {
+    fragment_idx: 0,
+    page: null,
+    quote: '',
+  });
+
+  const longParts = Array.from({ length: 10 }, (_, i) => ({
+    page: i + 1,
+    text: 'a'.repeat(600),
+  }));
+  const capped = buildMultiFragmentQuote(longParts, 0, 9);
+  assert.equal(capped.fragment_idx, 0);
+  assert.equal(capped.page, 1);
+  assert.equal(capped.quote.length, 4000);
 });
