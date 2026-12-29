@@ -42,6 +42,22 @@
           <button type="button" id="export-md" class="secondary">Exportar .md</button>
         </div>
       </div>
+      <div id="notes-filters" class="notes-filters" role="group" aria-label="Filtrar anotaciones">
+        <div class="notes-filter-chips">
+          <button type="button" class="filter-chip" data-kind="all" aria-pressed="true">Todos <span class="chip-count" data-count="all">0</span></button>
+          <button type="button" class="filter-chip" data-kind="highlights" aria-pressed="false">Resaltados <span class="chip-count" data-count="highlights">0</span></button>
+          <button type="button" class="filter-chip" data-kind="notes" aria-pressed="false">Notas <span class="chip-count" data-count="notes">0</span></button>
+          <button type="button" class="filter-chip" data-kind="bookmarks" aria-pressed="false">Marcadores <span class="chip-count" data-count="bookmarks">0</span></button>
+        </div>
+        <div class="notes-filter-colors" role="group" aria-label="Filtrar por color">
+          <button type="button" class="swatch-filter" data-filter-color="" aria-pressed="true" title="Todos los colores">Todos</button>
+          <button type="button" class="swatch swatch-yellow" data-filter-color="yellow" aria-pressed="false" title="Filtrar amarillo" aria-label="Filtrar amarillo"></button>
+          <button type="button" class="swatch swatch-cyan" data-filter-color="cyan" aria-pressed="false" title="Filtrar cian" aria-label="Filtrar cian"></button>
+          <button type="button" class="swatch swatch-pink" data-filter-color="pink" aria-pressed="false" title="Filtrar rosa" aria-label="Filtrar rosa"></button>
+          <button type="button" class="swatch swatch-green" data-filter-color="green" aria-pressed="false" title="Filtrar verde" aria-label="Filtrar verde"></button>
+          <button type="button" class="swatch swatch-orange" data-filter-color="orange" aria-pressed="false" title="Filtrar naranja" aria-label="Filtrar naranja"></button>
+        </div>
+      </div>
       <div id="notes-list" class="study-list"><p class="empty">Sin resaltados ni notas en este libro.</p></div>
     </section>
 
@@ -167,6 +183,8 @@
         <button id="eink-toggle" class="secondary" aria-pressed="false" title="Vista E-Ink 4-bit (E)">E-Ink</button>
         <button id="crop-toggle" class="secondary" aria-pressed="false" title="Autocrop de márgenes (C)">Recorte</button>
         <button id="view" title="Alternar entre la página y el texto extraído" hidden>Ver texto</button>
+        <button type="button" id="jump-back" class="secondary" aria-label="Volver al salto anterior" title="Volver atrás (Alt+←)" disabled>↩</button>
+        <button type="button" id="jump-forward" class="secondary" aria-label="Ir al salto siguiente" title="Avanzar (Alt+→)" disabled>↪</button>
         <button id="previous" aria-label="Página o sección anterior" title="Anterior">←</button>
         <span id="page"></span>
         <span id="eta" class="eta"></span>
@@ -263,7 +281,7 @@
     </div>
     <p id="backup-status" class="empty" hidden></p>
   </div>
-  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>[</kbd>/<kbd>]</kbd> ajusta velocidad, <kbd>Ctrl+G</kbd> ir a página, <kbd>Ctrl+L</kbd> abre la biblioteca, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>Ctrl+Shift+F</kbd> busca en toda la biblioteca, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>V</kbd> activa selección visual (<kbd>J</kbd>/<kbd>K</kbd> o <kbd>↓</kbd>/<kbd>↑</kbd> extiende, <kbd>Y</kbd>/<kbd>Enter</kbd> guarda), <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cancela la selección o cierra el panel abierto.</p>
+  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>[</kbd>/<kbd>]</kbd> ajusta velocidad, <kbd>Ctrl+G</kbd> ir a página, <kbd>Alt+←</kbd>/<kbd>Alt+→</kbd> vuelve o avanza entre saltos, <kbd>Ctrl+L</kbd> abre la biblioteca, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>Ctrl+Shift+F</kbd> busca en toda la biblioteca, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>V</kbd> activa selección visual (<kbd>J</kbd>/<kbd>K</kbd> o <kbd>↓</kbd>/<kbd>↑</kbd> extiende, <kbd>Y</kbd>/<kbd>Enter</kbd> guarda), <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cancela la selección o cierra el panel abierto.</p>
 </dialog>
 <dialog id="goto-page-modal" class="goto-modal" aria-label="Ir a página">
   <form id="goto-page-form">

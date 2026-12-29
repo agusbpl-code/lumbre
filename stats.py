@@ -447,6 +447,21 @@ def get_stats_summary(conn: Any, days: int = 30, device: str | None = None) -> d
             'last_device': r[10],
         })
 
+    if device_filter:
+        active_rows = conn.execute(
+            "SELECT date(start_time, 'unixepoch') FROM reading_page_events "
+            "WHERE device = ? AND start_time > 0 AND duration > 0 "
+            "GROUP BY date(start_time, 'unixepoch')",
+            (device_filter,),
+        ).fetchall()
+    else:
+        active_rows = conn.execute(
+            "SELECT date(start_time, 'unixepoch') FROM reading_page_events "
+            "WHERE start_time > 0 AND duration > 0 "
+            "GROUP BY date(start_time, 'unixepoch')"
+        ).fetchall()
+    active_days = {str(r[0]): 1 for r in active_rows if r[0]}
+
     return {
         'total_books': len(books_out),
         'finished_books': finished_books,
@@ -456,7 +471,7 @@ def get_stats_summary(conn: Any, days: int = 30, device: str | None = None) -> d
         'today_seconds': day_seconds.get(today.isoformat(), 0),
         'last_7_days_seconds': sum(day_seconds.get((today - timedelta(days=i)).isoformat(), 0) for i in range(7)),
         'last_30_days_seconds': sum(day_seconds.get((today - timedelta(days=i)).isoformat(), 0) for i in range(30)),
-        'streak_days': _compute_streak(day_seconds, today),
+        'streak_days': _compute_streak(active_days, today),
         'daily': daily,
         'devices': list_devices(conn),
         'books': books_out,

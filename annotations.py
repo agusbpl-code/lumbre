@@ -115,7 +115,7 @@ def create_annotation(
 
     if rect_json is None and pdf_bytes and page and quote:
         try:
-            location = book_fragment_location(pdf_bytes, page, quote)
+            location = book_fragment_location(pdf_bytes, page, quote, book_id=book_id)
             if location is not None:
                 rect_json = json.dumps(location, ensure_ascii=False)
         except Exception:

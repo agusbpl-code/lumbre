@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
@@ -483,6 +483,10 @@ class SyncHttpServerTests(unittest.TestCase):
         holder.setdefault('fail_get_memory_since', None)
         holder.setdefault('pushed_batches', [])
         holder.setdefault('state_batches', [])
+        holder.setdefault('remote_states', [])
+        holder.setdefault('remote_notebooks', {})
+        holder.setdefault('pushed_notebooks', [])
+        holder.setdefault('pushed_stats', [])
 
         class MockHubHandler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -507,6 +511,19 @@ class SyncHttpServerTests(unittest.TestCase):
                     page = [d for d in remote_deltas if d['seq'] > since][:200]
                     latest = max((d['seq'] for d in remote_deltas), default=0)
                     return self._send(200, {'deltas': page, 'latest_seq': latest})
+                if parsed.path == '/api/sync/state':
+                    return self._send(200, {'states': list(holder['remote_states'])})
+                if parsed.path == '/api/sync/notebooks':
+                    nbs = [
+                        {'name': name, 'size': len(content.encode('utf-8')), 'mtime': 1}
+                        for name, content in sorted(holder['remote_notebooks'].items())
+                    ]
+                    return self._send(200, {'notebooks': nbs})
+                if parsed.path.startswith('/api/sync/notebooks/'):
+                    name = unquote(parsed.path.removeprefix('/api/sync/notebooks/'))
+                    if name not in holder['remote_notebooks']:
+                        return self._send(404, {'error': 'not found'})
+                    return self._send(200, {'name': name, 'content': holder['remote_notebooks'][name]})
                 return self._send(404, {'error': 'not found'})
 
             def do_POST(self):
@@ -524,6 +541,27 @@ class SyncHttpServerTests(unittest.TestCase):
                     holder['state_batches'].append(body)
                     states = body.get('states', []) if isinstance(body.get('states'), list) else [body]
                     return self._send(200, {'applied': len(states), 'states': states})
+                if parsed.path == '/api/sync/notebooks':
+                    name = body.get('name', '')
+                    content = body.get('content', '')
+                    holder['pushed_notebooks'].append({'name': name, 'content': content})
+                    if name not in holder['remote_notebooks']:
+                        holder['remote_notebooks'][name] = content
+                        return self._send(200, {'name': name, 'status': 'added'})
+                    merged = notebooks_mod.merge_notebook_markdown(holder['remote_notebooks'][name], content)
+                    if merged == holder['remote_notebooks'][name]:
+                        return self._send(200, {'name': name, 'status': 'unchanged'})
+                    holder['remote_notebooks'][name] = merged
+                    return self._send(200, {'name': name, 'status': 'updated'})
+                if parsed.path == '/api/sync/stats':
+                    holder['pushed_stats'].append(body)
+                    books = body.get('books') or []
+                    events = body.get('page_events') or []
+                    return self._send(200, {
+                        'device': body.get('device', 'unknown'),
+                        'books_upserted': len(books),
+                        'events_added': len(events),
+                    })
                 return self._send(404, {'error': 'not found'})
 
         srv = ThreadingHTTPServer(('127.0.0.1', 0), MockHubHandler)
@@ -645,6 +683,169 @@ class SyncHttpServerTests(unittest.TestCase):
         get_mem_queries = [req[2] for req in holder['requests'] if req[0] == 'GET' and req[1] == '/api/sync/memory']
         self.assertEqual(get_mem_queries, ['since=200'])
         self.assertEqual(self._cursor_values(hub_url), (251, 250))
+
+    def test_progress_mirrors_into_sync_state(self):
+        demo = app.read_book('demo')
+        target_pos = min(2, len(demo['parts']) - 1)
+        code, res = self._post('/progress', {'id': 'demo', 'position': target_pos}, headers={'Origin': self.base})
+        self.assertEqual(code, 200)
+        self.assertTrue(res['ok'])
+
+        _, raw_states = self._get(f'/api/sync/state?book_id=demo&device_id={self.server.device_id}')
+        states = json.loads(raw_states)['states']
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]['book_id'], 'demo')
+        self.assertEqual(states[0]['device_id'], self.server.device_id)
+        self.assertEqual(states[0]['position'], target_pos)
+        self.assertEqual(states[0]['page'], demo['parts'][target_pos]['page'])
+        self.assertEqual(states[0]['percent'], float(app._reading_percent(target_pos, len(demo['parts']))))
+
+    def test_hub_sync_pulls_state_syncs_notebooks_and_pushes_stats(self):
+        demo = app.read_book('demo')
+        # Warm catalog cache before syncing
+        app._list_catalog()
+
+        holder = {
+            'remote_states': [
+                # Newer than local -> should apply and update catalog cache
+                {
+                    'book_id': 'demo',
+                    'device_id': 'android',
+                    'position': len(demo['parts']) - 1,
+                    'page': demo['parts'][-1]['page'],
+                    'percent': 100.0,
+                    'updated_at': '2030-01-01T12:00:00Z',
+                },
+                # Older than local -> should NOT overwrite
+                {
+                    'book_id': 'demo',
+                    'device_id': 'kindle',
+                    'position': 0,
+                    'page': 1,
+                    'percent': 0.0,
+                    'updated_at': '2020-01-01T00:00:00Z',
+                },
+            ],
+            'remote_notebooks': {
+                'remoto.md': '---\ntitle: "Remoto"\n---\n\nNota remota\n',
+                'compartido.md': '---\ntitle: "Compartido"\n---\n\nEntrada hub\n',
+            },
+        }
+        hub_url, holder = self._start_mock_hub([], state_holder=holder)
+
+        # Local newer state for kindle
+        with app.database() as conn:
+            stats_mod.sync_reading_state(
+                conn, 'demo', 'kindle', position=1, page=1, percent=20.0,
+                updated_at='2029-01-01T00:00:00Z',
+            )
+            stats_mod.ingest_stats(conn, {
+                'device': 'pc-local',
+                'books': [{
+                    'md5': 'statbook1', 'title': 'Dune', 'authors': 'Herbert',
+                    'pages': 500, 'current_page': 50, 'percent_finished': 10.0,
+                    'total_read_time': 1200, 'total_read_pages': 50, 'last_open': 1700000000,
+                }],
+                'page_events': [
+                    {'md5': 'statbook1', 'page': 1, 'start_time': 1700000001, 'duration': 60},
+                    {'md5': 'statbook1', 'page': 2, 'start_time': 1700000061, 'duration': 45},
+                ],
+            })
+
+        # Local-only notebook + shared notebook with extra local entry
+        notebooks_mod.sync_notebook_content(
+            app.NOTEBOOKS_DIR, 'local.md', '---\ntitle: "Local"\n---\n\nNota local\n'
+        )
+        notebooks_mod.sync_notebook_content(
+            app.NOTEBOOKS_DIR, 'compartido.md', '---\ntitle: "Compartido"\n---\n\nEntrada pc\n'
+        )
+
+        # Warm status cache right before sync to confirm invalidation
+        before_books, before_nbs = app._status_disk_counts()
+        self.assertEqual(before_nbs, 2)
+
+        result = app._sync_with_hub(hub_url)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['pulled_states'], 1)
+        self.assertEqual(result['synced_notebooks'], 3)
+        self.assertEqual(result['pushed_stats'], 3)
+
+        # Verify remote state merged and catalog cache updated
+        with app.database() as conn:
+            android_state = stats_mod.get_reading_states(conn, book_id='demo', device_id='android')
+            kindle_state = stats_mod.get_reading_states(conn, book_id='demo', device_id='kindle')
+        self.assertEqual(android_state[0]['position'], len(demo['parts']) - 1)
+        self.assertEqual(kindle_state[0]['position'], 1)
+        demo_cat = next(item for item in app._list_catalog() if item['id'] == 'demo')
+        self.assertEqual(demo_cat['position'], len(demo['parts']) - 1)
+
+        # Verify notebooks merged bidirectionally and status disk cache invalidated
+        self.assertTrue((app.NOTEBOOKS_DIR / 'remoto.md').is_file())
+        shared_local = (app.NOTEBOOKS_DIR / 'compartido.md').read_text(encoding='utf-8')
+        self.assertIn('Entrada hub', shared_local)
+        self.assertIn('Entrada pc', shared_local)
+        self.assertIn('local.md', holder['remote_notebooks'])
+        self.assertIn('Entrada pc', holder['remote_notebooks']['compartido.md'])
+        self.assertIn('Entrada hub', holder['remote_notebooks']['compartido.md'])
+        _, after_nbs = app._status_disk_counts()
+        self.assertEqual(after_nbs, 3)
+
+        # Verify stats pushed with device attribution
+        self.assertEqual(len(holder['pushed_stats']), 1)
+        pushed_payload = holder['pushed_stats'][0]
+        self.assertEqual(pushed_payload['device'], 'pc-local')
+        self.assertEqual(len(pushed_payload['books']), 1)
+        self.assertEqual(len(pushed_payload['page_events']), 2)
+
+        # Verify POST /ask sync_devices returns _sync_with_hub() result cleanly
+        self.server.hub_url = hub_url
+        code_ask, ask_res = self._post(
+            '/ask',
+            {'id': 'demo', 'position': 0, 'question': 'sincronizá los dispositivos'},
+            headers={'Origin': self.base},
+        )
+        self.assertEqual(code_ask, 200)
+        self.assertEqual(ask_res['actions'][0]['type'], 'sync_devices')
+        sync_act_res = ask_res['actions'][0]['result']
+        self.assertTrue(sync_act_res['ok'])
+        self.assertIn('pulled_states', sync_act_res)
+        self.assertIn('synced_notebooks', sync_act_res)
+        self.assertIn('pushed_stats', sync_act_res)
+
+    def test_device_queue_enriches_download_url(self):
+        sub_dir = app.LIBRARY / 'ensayos'
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        disk_pdf = sub_dir / 'Mi Libro.pdf'
+        disk_pdf.write_bytes(b'%PDF-1.4\n%queue test\n')
+        book_id = hashlib.sha256(b'queue-book').hexdigest()
+        with app.database() as conn:
+            conn.execute(
+                'INSERT INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
+                (book_id, json.dumps({'id': book_id, 'title': 'Mi Libro', 'kind': 'pdf', 'pages': 1, 'parts': []}), str(disk_pdf)),
+            )
+            stats_mod.enqueue_book_for_device(conn, 'kindle', book_id, 'Mi Libro')
+            stats_mod.enqueue_book_for_device(conn, 'kindle', 'demo', 'Demo sin archivo')
+
+        _, raw = self._get('/api/devices/kindle/queue')
+        queue = json.loads(raw)['queue']
+        by_bid = {item['book_id']: item for item in queue}
+        self.assertEqual(by_bid[book_id]['download_url'], '/download/ensayos/Mi%20Libro.pdf')
+        self.assertNotIn('download_url', by_bid['demo'])
+
+    def test_content_disposition_sanitization(self):
+        self.assertEqual(app._content_disposition_attachment('libro.pdf'), 'attachment; filename="libro.pdf"')
+        self.assertEqual(
+            app._content_disposition_attachment('evil"\r\nX-Injected: 1\nname.md'),
+            'attachment; filename="evilX-Injected: 1name.md"',
+        )
+        self.assertEqual(app._content_disposition_attachment('"\r\n"'), 'attachment; filename="archivo"')
+
+        with urlopen(self.base + '/books/demo/annotations/export.md', timeout=5) as resp:
+            cd = resp.headers.get('Content-Disposition', '')
+        self.assertTrue(cd.startswith('attachment; filename="'))
+        self.assertTrue(cd.endswith('"'))
+        self.assertNotIn('\r', cd)
+        self.assertNotIn('\n', cd)
 
 
 if __name__ == '__main__':

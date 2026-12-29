@@ -258,6 +258,118 @@ class LocateTests(unittest.TestCase):
             import shutil
             shutil.rmtree(directory, ignore_errors=True)
 
+    def test_zero_ram_path_source_locate_annotations_and_toc(self):
+        import os
+        import threading
+        import app as app_mod
+        import db as db_mod
+        import shelf as shelf_mod
+
+        tmp = tempfile.TemporaryDirectory(prefix='lector-zeroram-')
+        root = Path(tmp.name)
+        orig = (app_mod.DATA, app_mod.DB_PATH, app_mod.LIBRARY, app_mod.MEMORY_DIR, app_mod.NOTEBOOKS_DIR)
+        app_mod.DATA = root / 'data'
+        app_mod.DB_PATH = app_mod.DATA / 'library.sqlite3'
+        app_mod.LIBRARY = root / 'library'
+        app_mod.MEMORY_DIR = root / 'memory'
+        app_mod.NOTEBOOKS_DIR = root / 'notebooks'
+        app_mod.LIBRARY.mkdir(parents=True, exist_ok=True)
+        app_mod.initialize()
+
+        pdf_file = app_mod.LIBRARY / 'zeroram.pdf'
+        pdf_file.write_bytes(self.pdf)
+        old_ts = time.time() - 10
+        os.utime(pdf_file, (old_ts, old_ts))
+
+        server = app_mod.ReusableThreadingHTTPServer(('127.0.0.1', 0), app_mod.Handler)
+        server.hub_mode = False
+        server.run_mode = 'hub-gui'
+        server.hub_url = ''
+        server.device_id = 'test-zeroram'
+        base = f'http://127.0.0.1:{server.server_port}'
+        thr = threading.Thread(target=server.serve_forever, daemon=True)
+        thr.start()
+        try:
+            # 1. refresh_library passes disk Path to extract_toc without shelf.read_source
+            toc_calls = []
+
+            def fake_extract_toc(name, source):
+                toc_calls.append((name, source))
+                return [{'title': 'Cap 1', 'page': 1, 'level': 0}]
+
+            with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
+                 mock.patch.object(books, 'extract_toc', side_effect=fake_extract_toc):
+                added = app_mod.refresh_library()
+            self.assertEqual(added, 1)
+            self.assertEqual(len(toc_calls), 1)
+            self.assertIsInstance(toc_calls[0][1], Path)
+            self.assertEqual(toc_calls[0][1].resolve(), pdf_file.resolve())
+
+            catalog = json.loads(urllib.request.urlopen(base + '/books', timeout=5).read())
+            book_id = next(b['id'] for b in catalog if b['id'] != 'demo')
+
+            # 2. _get_book_toc passes disk Path when cached TOC is absent
+            with app_mod.database() as conn:
+                conn.execute('UPDATE books SET book_toc = NULL WHERE id = ?', (book_id,))
+            toc_calls.clear()
+            with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
+                 mock.patch.object(books, 'extract_toc', side_effect=fake_extract_toc):
+                toc = app_mod._get_book_toc(book_id, app_mod.read_book(book_id))
+            self.assertEqual(toc, [{'title': 'Cap 1', 'page': 1, 'level': 0}])
+            self.assertEqual(len(toc_calls), 1)
+            self.assertIsInstance(toc_calls[0][1], Path)
+
+            # 3. GET /books/<id>/page/1/locate uses book_pdf_source (Path) and book_id
+            with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
+                 mock.patch.object(app_mod, 'book_fragment_location', wraps=app_mod.book_fragment_location) as loc_spy:
+                resp = json.loads(urllib.request.urlopen(
+                    f'{base}/books/{book_id}/page/1/locate?position=0', timeout=15
+                ).read())
+            self.assertTrue(resp['locatable'])
+            loc_spy.assert_called_once()
+            self.assertIsInstance(loc_spy.call_args.args[0], Path)
+            self.assertEqual(loc_spy.call_args.kwargs.get('book_id'), book_id)
+
+            # 4. POST /books/<id>/annotations uses _book_pdf_source_or_none (Path) and passes book_id
+            import annotations as ann_mod
+            req = urllib.request.Request(
+                f'{base}/books/{book_id}/annotations',
+                data=json.dumps({'fragment_idx': 0, 'page': 1, 'quote': 'La primera frase.'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json', 'Origin': base},
+                method='POST',
+            )
+            with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
+                 mock.patch.object(ann_mod, 'book_fragment_location', wraps=ann_mod.book_fragment_location) as ann_loc_spy:
+                created = json.loads(urllib.request.urlopen(req, timeout=15).read())
+            self.assertIsNotNone(created.get('rect'))
+            ann_loc_spy.assert_called_once()
+            self.assertIsInstance(ann_loc_spy.call_args.args[0], Path)
+            self.assertEqual(ann_loc_spy.call_args.kwargs.get('book_id'), book_id)
+
+            # 5. POST /ask highlight uses _book_pdf_source_or_none (Path)
+            ask_req = urllib.request.Request(
+                f'{base}/ask',
+                data=json.dumps({'id': book_id, 'position': 0, 'question': 'subraya esto en amarillo'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json', 'Origin': base},
+                method='POST',
+            )
+            with mock.patch.object(shelf_mod, 'read_source', side_effect=AssertionError('must not call read_source')), \
+                 mock.patch.object(ann_mod, 'book_fragment_location', wraps=ann_mod.book_fragment_location) as ask_loc_spy:
+                ask_resp = json.loads(urllib.request.urlopen(ask_req, timeout=15).read())
+            self.assertTrue(ask_resp.get('created_annotations'))
+            ask_loc_spy.assert_called_once()
+            self.assertIsInstance(ask_loc_spy.call_args.args[0], Path)
+            self.assertEqual(ask_loc_spy.call_args.kwargs.get('book_id'), book_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thr.join(timeout=2)
+            db_mod.close_all(app_mod.DB_PATH)
+            app_mod.read_book.cache_clear()
+            app_mod.book_pdf.cache_clear()
+            app_mod.DATA, app_mod.DB_PATH, app_mod.LIBRARY, app_mod.MEMORY_DIR, app_mod.NOTEBOOKS_DIR = orig
+            tmp.cleanup()
+
 
 if __name__ == '__main__':
     unittest.main()

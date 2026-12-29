@@ -479,6 +479,20 @@ class ActionRouterTests(unittest.TestCase):
             req = mock_open.call_args[0][0]
             self.assertEqual(req.full_url, 'http://127.0.0.1:11434/api/chat')
 
+    def test_validate_actions_guards_unhashable_fields(self):
+        malformed = [
+            {'type': ['go_to_page'], 'page': 2},
+            {'type': {'nested': 'playback'}, 'command': 'pause'},
+            {'type': 'open_book', 'book_id': ['not-hashable'], 'title': ''},
+            {'type': 'open_book', 'book_id': {'id': 'x'}, 'title': 'fisica cuantica'},
+            {'type': 'go_to_page', 'page': 5},
+        ]
+        validated = actions.validate_actions(malformed, book=SAMPLE_BOOK, position=0, catalog=SAMPLE_CATALOG)
+        self.assertEqual(validated, [
+            {'type': 'open_book', 'book_id': 'b' * 64, 'title': 'Introducción a la física cuántica'},
+            {'type': 'go_to_page', 'page': 5},
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -693,7 +693,7 @@ def validate_actions(raw_actions, book=None, position=0, catalog=None):
         if not isinstance(item, dict):
             continue
         kind = item.get('type')
-        if kind not in VALID_ACTION_TYPES:
+        if not isinstance(kind, str) or kind not in VALID_ACTION_TYPES:
             continue
         if kind == 'go_to_page':
             try:
@@ -714,7 +714,7 @@ def validate_actions(raw_actions, book=None, position=0, catalog=None):
         elif kind == 'open_book':
             book_id = item.get('book_id', '')
             title = item.get('title', '')
-            if book_id in catalog_by_id:
+            if isinstance(book_id, str) and book_id in catalog_by_id:
                 validated.append({
                     'type': 'open_book',
                     'book_id': book_id,

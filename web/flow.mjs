@@ -414,6 +414,86 @@ export function buildMultiFragmentQuote(parts, start, end, maxChars = 4000) {
   return { fragment_idx: lo, page, quote };
 }
 
+export function isBookmarkAnnotation(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (String(item.source || '').trim().toLowerCase() === 'bookmark') return true;
+  return /^Marcador\b/i.test(String(item.note || '').trim());
+}
+
+export function filterNotesList(annotations, { kind = 'all', color = null } = {}) {
+  if (!Array.isArray(annotations)) return [];
+  const normalizedKind = ['all', 'highlights', 'notes', 'bookmarks'].includes(kind) ? kind : 'all';
+  const colorRaw = color == null ? '' : String(color).trim().toLowerCase();
+  const targetColor = colorRaw && colorRaw !== 'all' ? normalizeColor(colorRaw) : null;
+
+  return annotations.filter(item => {
+    if (!item || typeof item !== 'object') return false;
+    if (targetColor && normalizeColor(item.color) !== targetColor) return false;
+    if (normalizedKind === 'all') return true;
+    const isBookmark = isBookmarkAnnotation(item);
+    if (normalizedKind === 'bookmarks') return isBookmark;
+    const hasNote = String(item.note || '').trim().length > 0;
+    if (normalizedKind === 'notes') return !isBookmark && hasNote;
+    if (normalizedKind === 'highlights') return !isBookmark && !hasNote;
+    return true;
+  });
+}
+
+export const JUMP_HISTORY_LIMIT = 50;
+
+function toValidJumpPosition(pos) {
+  const n = Number(pos);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.floor(n);
+}
+
+export function createJumpHistory(limit = JUMP_HISTORY_LIMIT) {
+  const n = Number(limit);
+  const capped = Number.isInteger(n) && n >= 1 ? n : JUMP_HISTORY_LIMIT;
+  return { back: [], forward: [], limit: capped };
+}
+
+export function recordJump(history, fromPos, toPos) {
+  const current = history && typeof history === 'object' ? history : createJumpHistory();
+  const limit = Number.isInteger(current.limit) && current.limit >= 1 ? current.limit : JUMP_HISTORY_LIMIT;
+  const from = toValidJumpPosition(fromPos);
+  const to = toValidJumpPosition(toPos);
+  if (from === null || to === null || from === to) return current;
+  const prevBack = Array.isArray(current.back) ? current.back : [];
+  const nextBack = prevBack.at(-1) === from ? prevBack : [...prevBack, from].slice(-limit);
+  return { back: nextBack, forward: [], limit };
+}
+
+export function jumpBack(history, currentPos) {
+  const current = history && typeof history === 'object' ? history : createJumpHistory();
+  const limit = Number.isInteger(current.limit) && current.limit >= 1 ? current.limit : JUMP_HISTORY_LIMIT;
+  const prevBack = Array.isArray(current.back) ? current.back : [];
+  if (!prevBack.length) return { history: current, position: null };
+  const target = prevBack.at(-1);
+  const nextBack = prevBack.slice(0, -1);
+  const prevForward = Array.isArray(current.forward) ? current.forward : [];
+  const from = toValidJumpPosition(currentPos);
+  const nextForward = from !== null && prevForward.at(-1) !== from
+    ? [...prevForward, from].slice(-limit)
+    : prevForward;
+  return { history: { back: nextBack, forward: nextForward, limit }, position: target };
+}
+
+export function jumpForward(history, currentPos) {
+  const current = history && typeof history === 'object' ? history : createJumpHistory();
+  const limit = Number.isInteger(current.limit) && current.limit >= 1 ? current.limit : JUMP_HISTORY_LIMIT;
+  const prevForward = Array.isArray(current.forward) ? current.forward : [];
+  if (!prevForward.length) return { history: current, position: null };
+  const target = prevForward.at(-1);
+  const nextForward = prevForward.slice(0, -1);
+  const prevBack = Array.isArray(current.back) ? current.back : [];
+  const from = toValidJumpPosition(currentPos);
+  const nextBack = from !== null && prevBack.at(-1) !== from
+    ? [...prevBack, from].slice(-limit)
+    : prevBack;
+  return { history: { back: nextBack, forward: nextForward, limit }, position: target };
+}
+
 export function describeAction(action) {
   switch (action?.type) {
     case 'go_to_page': return `Ir a pág. ${action.page}`;

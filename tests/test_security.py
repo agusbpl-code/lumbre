@@ -169,6 +169,48 @@ class SecurityAuditTests(unittest.TestCase):
                 reply = mock.answer('hola', excerpts, [])
                 self.assertIsInstance(reply, str)
 
+    def test_providers_reject_malformed_json_shapes(self):
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        ollama = providers.OllamaProvider(base_url='http://127.0.0.1:11434', default_model='llama3.2')
+        ollama_bad_payloads = [
+            {'message': 'not-a-dict'},
+            {'message': ['bad']},
+            {'message': {'content': ['not', 'a', 'string']}},
+            {'message': {'content': 123}},
+            {'response': {'nested': 'obj'}},
+            {'message': {'content': '   '}},
+        ]
+        for payload in ollama_bad_payloads:
+            raw = json.dumps(payload).encode('utf-8')
+            with self.subTest(provider='ollama', payload=payload):
+                with patch('providers.urlopen', return_value=FakeResp(raw)):
+                    with self.assertRaises(ValueError):
+                        ollama.answer('hola', 'texto', [])
+
+        openai = providers.OpenAIProvider()
+        openai_bad_payloads = [
+            {'output': 'not-a-list'},
+            {'output': ['not-a-dict']},
+            {'output': [{'content': 'not-a-list'}]},
+            {'output': [{'content': ['not-a-dict']}]},
+            {'output': [{'content': [{'type': 'output_text'}]}]},
+            {'output': [{'content': [{'type': 'output_text', 'text': ['bad']}]}]},
+            {'output': [{'content': [{'type': 'output_text', 'text': 42}]}]},
+        ]
+        with patch.dict(os.environ, {'OPENAI_API_KEY': 'test-key'}):
+            for payload in openai_bad_payloads:
+                raw = json.dumps(payload).encode('utf-8')
+                with self.subTest(provider='openai', payload=payload):
+                    with patch('providers.urlopen', return_value=FakeResp(raw)):
+                        with self.assertRaises(ValueError):
+                            openai.answer('hola', 'texto', [])
+
     def test_voice_pcm_validation_and_wake_session_ids(self):
         class DummyRecognizer:
             def AcceptWaveform(self, _chunk):

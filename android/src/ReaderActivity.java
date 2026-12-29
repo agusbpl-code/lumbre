@@ -27,16 +27,23 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import android.util.Xml;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -44,15 +51,20 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import android.widget.EditText;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
 
 public final class ReaderActivity extends Activity {
     private static final int BG = 0xff0e0e10;
@@ -63,14 +75,21 @@ public final class ReaderActivity extends Activity {
     private static final int ACCENT = 0xffffd60a;
     private static final int PICK_PDF = 1;
     private static final String PREF_HUB_URL = "lumbre_hub_url";
+    private static final String PREF_PENDING_STATS_EVENTS = "stats.pending_events";
     private static final String DEVICE_ID = "tablet";
     private static final int MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
+    private static final int MAX_OPDS_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final long MAX_PDF_DOWNLOAD_BYTES = 200L * 1024L * 1024L;
+    private static final int MAX_PENDING_STATS_EVENTS = 200;
+    private static final long MAX_SINGLE_SESSION_SECONDS = 4L * 3600L;
     private static final int HTTP_CONNECT_TIMEOUT_MS = 5000;
     private static final int HTTP_READ_TIMEOUT_MS = 8000;
+    private static final int DOWNLOAD_READ_TIMEOUT_MS = 30000;
     private static final DateTimeFormatter ISO_UTC_SECONDS =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'+00:00'", Locale.US).withZone(ZoneOffset.UTC);
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Object statsLock = new Object();
     private SharedPreferences library;
     private File books;
     private Book current;
@@ -82,6 +101,10 @@ public final class ReaderActivity extends Activity {
     private boolean voiceReady;
     private boolean textMode;
     private boolean fitWidth;
+    private boolean isResumed;
+    private long sessionStartMs;
+    private Book sessionBook;
+    private int sessionPageIndex;
     private Page page;
     private TextToSpeech voice;
     private LinearLayout shelf;
@@ -96,6 +119,7 @@ public final class ReaderActivity extends Activity {
 
     private record Book(String id, String title) {}
     private record Page(int count, Bitmap image, List<String> passages) {}
+    private record QueueItem(String id, String bookId, String title, String downloadUrl) {}
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -122,6 +146,7 @@ public final class ReaderActivity extends Activity {
                         if (textMode) showPage();
                         speak();
                     } else if (pageIndex + 1 < page.count()) {
+                        flushReadingSession();
                         pageIndex++;
                         passageIndex = 0;
                         loadPage();
@@ -307,7 +332,11 @@ public final class ReaderActivity extends Activity {
     private File file(Book book) { return new File(books, book.id() + ".pdf"); }
 
     private PdfRenderer renderer(Book book) throws IOException {
-        ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(file(book), ParcelFileDescriptor.MODE_READ_ONLY);
+        return renderer(file(book));
+    }
+
+    private PdfRenderer renderer(File target) throws IOException {
+        ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
         try {
             return new PdfRenderer(descriptor);
         } catch (IOException | RuntimeException error) {
@@ -317,6 +346,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void open(Book book) {
+        flushReadingSession();
         pause();
         current = book;
         pageIndex = library.getInt("page." + book.id(), 0);
@@ -381,6 +411,7 @@ public final class ReaderActivity extends Activity {
                         }
                         updateControls();
                         showPage();
+                        startReadingSession();
                         if (playing) speak();
                     });
                 }
@@ -474,6 +505,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void goTo(int index) {
+        flushReadingSession();
         pause();
         pageIndex = index;
         passageIndex = 0;
@@ -642,6 +674,8 @@ public final class ReaderActivity extends Activity {
     }
 
     private void syncWithHub(String hubUrl, String openBookId) {
+        flushReadingSession();
+        startReadingSession();
         List<String> dirtyIds = new ArrayList<>();
         for (Map.Entry<String, ?> entry : library.getAll().entrySet()) {
             String key = entry.getKey();
@@ -666,6 +700,13 @@ public final class ReaderActivity extends Activity {
                     offline = true;
                     failed++;
                     break;
+                }
+            }
+            if (!offline) {
+                try {
+                    if (!flushStatsToHub(hubUrl)) failed++;
+                } catch (IOException ex) {
+                    offline = true;
                 }
             }
             if (offline) {
@@ -784,6 +825,7 @@ public final class ReaderActivity extends Activity {
                 if (!hubNewer) return;
                 int targetPage = Math.max(0, remotePage - 1);
                 if (page != null) targetPage = Math.min(targetPage, page.count() - 1);
+                flushReadingSession();
                 pause();
                 pageIndex = targetPage;
                 passageIndex = Math.max(0, remotePos);
@@ -819,27 +861,39 @@ public final class ReaderActivity extends Activity {
             }
             JSONObject root = new JSONObject(text);
             JSONArray queue = root.optJSONArray("queue");
-            List<String> pendingTitles = new ArrayList<>();
+            List<QueueItem> pendingItems = new ArrayList<>();
             if (queue != null) {
                 for (int i = 0; i < queue.length(); i++) {
                     JSONObject item = queue.optJSONObject(i);
                     if (item == null) continue;
                     if (!"pending".equals(item.optString("status", ""))) continue;
+                    String itemId = item.optString("id", "").trim();
+                    String itemBookId = item.optString("book_id", "").trim();
                     String itemTitle = item.optString("title", "").trim();
-                    if (itemTitle.isEmpty()) itemTitle = item.optString("book_id", "").trim();
+                    if (itemTitle.isEmpty()) itemTitle = itemBookId;
                     if (itemTitle.isEmpty()) itemTitle = "Sin título";
-                    pendingTitles.add(itemTitle);
+                    String downloadUrl = item.optString("download_url", "").trim();
+                    if (downloadUrl.isEmpty()) downloadUrl = item.optString("downloadUrl", "").trim();
+                    pendingItems.add(new QueueItem(itemId, itemBookId, itemTitle, downloadUrl));
                 }
             }
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
-                if (pendingTitles.isEmpty()) {
+                if (pendingItems.isEmpty()) {
                     toast("Cola al día: sin libros pendientes.");
                 } else {
+                    String[] labels = new String[pendingItems.size()];
+                    for (int i = 0; i < pendingItems.size(); i++) {
+                        labels[i] = pendingItems.get(i).title();
+                    }
                     new AlertDialog.Builder(this)
-                        .setTitle("Cola pendiente (" + pendingTitles.size() + ")")
-                        .setItems(pendingTitles.toArray(new String[0]), null)
-                        .setPositiveButton("Aceptar", null)
+                        .setTitle("Cola pendiente (" + pendingItems.size() + ")")
+                        .setItems(labels, (dialog, which) -> {
+                            QueueItem selected = pendingItems.get(which);
+                            toast("Descargando «" + selected.title() + "»…");
+                            worker.execute(() -> downloadQueueItem(hubUrl, selected));
+                        })
+                        .setPositiveButton("Cerrar", null)
                         .show();
                 }
             });
@@ -847,6 +901,470 @@ public final class ReaderActivity extends Activity {
             // Offline-first: ignore silently when hub is unreachable or response is invalid.
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void downloadQueueItem(String hubUrl, QueueItem item) {
+        String safeBookId = sanitizeBookId(item.bookId());
+        if (safeBookId.isEmpty()) safeBookId = sanitizeBookId(item.id());
+        if (safeBookId.isEmpty()) safeBookId = UUID.randomUUID().toString();
+        String displayTitle = item.title().trim().isEmpty() ? safeBookId : item.title().trim();
+
+        File tempFile = null;
+        HttpURLConnection conn = null;
+        try {
+            String rawDownloadUrl = item.downloadUrl();
+            if (rawDownloadUrl.isEmpty()) {
+                rawDownloadUrl = fetchOpdsDownloadUrl(hubUrl, item.title(), item.bookId());
+                if (rawDownloadUrl == null || rawDownloadUrl.isEmpty()) {
+                    runOnUiThread(() -> toast("No se encontró «" + displayTitle + "» en el catálogo del hub."));
+                    return;
+                }
+            }
+            URL resolved = resolveAllowedHttpUrl(hubUrl, rawDownloadUrl);
+            File target = new File(books, safeBookId + ".pdf");
+            File canonicalBooks = books.getCanonicalFile();
+            File canonicalTarget = target.getCanonicalFile();
+            if (!canonicalTarget.getPath().startsWith(canonicalBooks.getPath() + File.separator)) {
+                throw new IOException("Ruta de destino inválida.");
+            }
+
+            conn = (HttpURLConnection) resolved.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
+            int code = conn.getResponseCode();
+            String finalProtocol = conn.getURL() != null && conn.getURL().getProtocol() != null
+                ? conn.getURL().getProtocol().toLowerCase(Locale.US) : "";
+            if (!"http".equals(finalProtocol) && !"https".equals(finalProtocol)) {
+                throw new IOException("Esquema de redirección no permitido.");
+            }
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP " + code);
+            }
+
+            tempFile = File.createTempFile("dl-" + safeBookId + "-", ".part", books);
+            try (InputStream is = conn.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(tempFile)) {
+                byte[] buf = new byte[16384];
+                long total = 0L;
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_PDF_DOWNLOAD_BYTES) {
+                        throw new IOException("El archivo excede el límite permitido.");
+                    }
+                    fos.write(buf, 0, n);
+                }
+                fos.getFD().sync();
+            }
+
+            try (PdfRenderer pdf = renderer(tempFile)) {
+                if (pdf.getPageCount() <= 0) {
+                    throw new IOException("PDF vacío.");
+                }
+            } catch (IOException | RuntimeException ex) {
+                runOnUiThread(() -> toast("El archivo descargado no es un PDF válido."));
+                return;
+            }
+
+            try {
+                Files.move(tempFile.toPath(), canonicalTarget.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(tempFile.toPath(), canonicalTarget.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+            }
+            tempFile = null;
+
+            final Book downloadedBook = new Book(safeBookId, displayTitle);
+            library.edit().putString("name." + safeBookId, displayTitle).apply();
+
+            boolean confirmed = false;
+            if (!item.id().isEmpty()) {
+                try {
+                    confirmed = postQueueItemStatus(hubUrl, item.id(), "downloaded");
+                } catch (IOException ignored) {
+                    confirmed = false;
+                }
+            }
+            final String msg = confirmed || item.id().isEmpty()
+                ? "Descargado «" + displayTitle + "»."
+                : "Descargado «" + displayTitle + "» (pendiente de confirmar en el hub).";
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                refreshShelf();
+                open(downloadedBook);
+                toast(msg);
+            });
+        } catch (IOException | RuntimeException ex) {
+            runOnUiThread(() -> toast("No se pudo descargar «" + displayTitle + "»."));
+        } finally {
+            if (conn != null) conn.disconnect();
+            if (tempFile != null && tempFile.exists()) tempFile.delete();
+        }
+    }
+
+    private String fetchOpdsDownloadUrl(String hubUrl, String targetTitle, String targetBookId)
+            throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            URL opdsUrl = resolveAllowedHttpUrl(hubUrl, "/opds");
+            conn = (HttpURLConnection) opdsUrl.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            String xml;
+            try (InputStream is = conn.getInputStream()) {
+                xml = readResponseCapped(is, MAX_OPDS_RESPONSE_BYTES);
+            }
+            return findOpdsDownloadUrl(xml, targetTitle, targetBookId);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String findOpdsDownloadUrl(String xml, String targetTitle, String targetBookId)
+            throws IOException {
+        String normTitle = normalizeForMatch(targetTitle);
+        String normBookId = normalizeForMatch(targetBookId);
+        String exactTitleHref = null;
+        String exactIdHref = null;
+        String partialHref = null;
+        try {
+            XmlPullParser parser = Xml.newPullParser();
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false);
+            parser.setInput(new StringReader(xml));
+
+            boolean inEntry = false;
+            boolean inTitle = false;
+            StringBuilder entryTitle = new StringBuilder();
+            String entryAcqHref = null;
+            String entryPdfHref = null;
+
+            int event = parser.getEventType();
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG) {
+                    String tag = localTagName(parser.getName());
+                    if ("entry".equals(tag)) {
+                        inEntry = true;
+                        inTitle = false;
+                        entryTitle.setLength(0);
+                        entryAcqHref = null;
+                        entryPdfHref = null;
+                    } else if (inEntry && "title".equals(tag)) {
+                        inTitle = true;
+                        entryTitle.setLength(0);
+                    } else if (inEntry && "link".equals(tag)) {
+                        String rel = parser.getAttributeValue(null, "rel");
+                        String href = parser.getAttributeValue(null, "href");
+                        String type = parser.getAttributeValue(null, "type");
+                        if (href != null && !href.trim().isEmpty()) {
+                            String cleanHref = href.trim();
+                            boolean isAcq = rel != null && rel.startsWith("http://opds-spec.org/acquisition");
+                            boolean isDownloadPath = cleanHref.contains("/download/");
+                            if (isAcq || isDownloadPath) {
+                                if (entryAcqHref == null) entryAcqHref = cleanHref;
+                                if ((type != null && type.toLowerCase(Locale.US).contains("pdf"))
+                                        || cleanHref.toLowerCase(Locale.US).endsWith(".pdf")) {
+                                    entryPdfHref = cleanHref;
+                                }
+                            }
+                        }
+                    }
+                } else if (event == XmlPullParser.TEXT && inEntry && inTitle) {
+                    entryTitle.append(parser.getText());
+                } else if (event == XmlPullParser.END_TAG) {
+                    String tag = localTagName(parser.getName());
+                    if ("title".equals(tag) && inTitle) {
+                        inTitle = false;
+                    } else if ("entry".equals(tag) && inEntry) {
+                        inEntry = false;
+                        String chosenHref = entryPdfHref != null ? entryPdfHref : entryAcqHref;
+                        if (chosenHref != null) {
+                            String normEntry = normalizeForMatch(entryTitle.toString());
+                            String decodedHref = decodeHrefSafe(chosenHref).toLowerCase(Locale.US);
+                            if (!normTitle.isEmpty() && normEntry.equals(normTitle)) {
+                                exactTitleHref = chosenHref;
+                            } else if (!normBookId.isEmpty()
+                                    && (normEntry.equals(normBookId) || decodedHref.contains(normBookId))) {
+                                if (exactIdHref == null) exactIdHref = chosenHref;
+                            } else if (!normTitle.isEmpty()
+                                    && ((!normEntry.isEmpty() && (normEntry.contains(normTitle) || normTitle.contains(normEntry)))
+                                        || decodedHref.contains(normTitle))) {
+                                if (partialHref == null) partialHref = chosenHref;
+                            }
+                        }
+                    }
+                }
+                event = parser.next();
+            }
+        } catch (XmlPullParserException ex) {
+            throw new IOException("Catálogo OPDS inválido.", ex);
+        }
+        if (exactTitleHref != null) return exactTitleHref;
+        if (exactIdHref != null) return exactIdHref;
+        return partialHref;
+    }
+
+    private boolean postQueueItemStatus(String hubUrl, String itemId, String status) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            String json = "{\"item_id\":\"" + escapeJson(itemId)
+                + "\",\"status\":\"" + escapeJson(status) + "\"}";
+            conn = (HttpURLConnection) new URL(hubUrl + "/api/devices/" + DEVICE_ID + "/queue").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] body = json.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (InputStream is = conn.getInputStream()) {
+                    readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
+                } catch (IOException ignored) {
+                    // Server accepted status update.
+                }
+                return true;
+            }
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void startReadingSession() {
+        if (!isResumed || current == null || page == null) return;
+        if (sessionStartMs > 0L && sessionBook != null
+                && sessionBook.id().equals(current.id())
+                && sessionPageIndex == pageIndex) {
+            return;
+        }
+        if (sessionStartMs > 0L) flushReadingSession();
+        sessionStartMs = System.currentTimeMillis();
+        sessionBook = current;
+        sessionPageIndex = pageIndex;
+    }
+
+    private void flushReadingSession() {
+        if (sessionStartMs <= 0L || sessionBook == null) {
+            sessionStartMs = 0L;
+            sessionBook = null;
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        long startSec = sessionStartMs / 1000L;
+        long durationSec = (nowMs - sessionStartMs) / 1000L;
+        Book book = sessionBook;
+        int pageNum = Math.max(1, sessionPageIndex + 1);
+        sessionStartMs = 0L;
+        sessionBook = null;
+        if (startSec <= 0L || durationSec <= 0L) return;
+        if (durationSec > MAX_SINGLE_SESSION_SECONDS) durationSec = MAX_SINGLE_SESSION_SECONDS;
+
+        synchronized (statsLock) {
+            JSONArray events;
+            try {
+                events = new JSONArray(library.getString(PREF_PENDING_STATS_EVENTS, "[]"));
+            } catch (JSONException ignored) {
+                events = new JSONArray();
+            }
+            try {
+                JSONObject ev = new JSONObject();
+                ev.put("book_id", book.id());
+                ev.put("title", book.title());
+                ev.put("page", pageNum);
+                ev.put("start_time", startSec);
+                ev.put("duration", durationSec);
+                events.put(ev);
+            } catch (JSONException ignored) {
+                return;
+            }
+            while (events.length() > MAX_PENDING_STATS_EVENTS) {
+                events.remove(0);
+            }
+            String id = book.id();
+            long totalSec = library.getLong("stats.read_sec." + id, 0L) + durationSec;
+            int totalPages = library.getInt("stats.read_pages." + id, 0) + 1;
+            library.edit()
+                .putString(PREF_PENDING_STATS_EVENTS, events.toString())
+                .putLong("stats.read_sec." + id, totalSec)
+                .putInt("stats.read_pages." + id, totalPages)
+                .putLong("stats.last_open." + id, nowMs / 1000L)
+                .putBoolean("stats_dirty." + id, true)
+                .apply();
+        }
+    }
+
+    private boolean flushStatsToHub(String hubUrl) throws IOException {
+        JSONArray eventsSnapshot;
+        Set<String> flushedEventKeys = new HashSet<>();
+        JSONArray booksSnapshot = new JSONArray();
+        Map<String, long[]> bookWatermarks = new HashMap<>();
+
+        synchronized (statsLock) {
+            try {
+                eventsSnapshot = new JSONArray(library.getString(PREF_PENDING_STATS_EVENTS, "[]"));
+            } catch (JSONException ignored) {
+                eventsSnapshot = new JSONArray();
+            }
+            for (int i = 0; i < eventsSnapshot.length(); i++) {
+                JSONObject ev = eventsSnapshot.optJSONObject(i);
+                if (ev != null) flushedEventKeys.add(eventKey(ev));
+            }
+            for (Map.Entry<String, ?> entry : library.getAll().entrySet()) {
+                String key = entry.getKey();
+                if (!key.startsWith("stats_dirty.") || !Boolean.TRUE.equals(entry.getValue())) continue;
+                String bookId = key.substring(12);
+                int totalPages = Math.max(0, library.getInt("totalPages." + bookId, 0));
+                int curPage = Math.max(1, library.getInt("page." + bookId, 0) + 1);
+                double pct = totalPages > 0 ? Math.min(100.0, (curPage * 100.0) / totalPages) : 0.0;
+                double roundedPct = Math.round(pct * 10.0) / 10.0;
+                long readSec = Math.max(0L, library.getLong("stats.read_sec." + bookId, 0L));
+                int readPages = Math.max(0, library.getInt("stats.read_pages." + bookId, 0));
+                long lastOpen = Math.max(0L, library.getLong("stats.last_open." + bookId, 0L));
+                String bookTitle = library.getString("name." + bookId, bookId);
+                try {
+                    JSONObject b = new JSONObject();
+                    b.put("book_id", bookId);
+                    b.put("title", bookTitle);
+                    b.put("pages", totalPages);
+                    b.put("current_page", curPage);
+                    b.put("percent_finished", roundedPct);
+                    b.put("total_read_time", readSec);
+                    b.put("total_read_pages", readPages);
+                    b.put("last_open", lastOpen);
+                    booksSnapshot.put(b);
+                    bookWatermarks.put(bookId, new long[] { readSec, lastOpen });
+                } catch (JSONException ignored) {
+                    // Skip malformed book entry.
+                }
+            }
+        }
+
+        if (eventsSnapshot.length() == 0 && booksSnapshot.length() == 0) return true;
+
+        String payload;
+        try {
+            JSONObject root = new JSONObject();
+            root.put("device_id", DEVICE_ID);
+            root.put("platform", "android");
+            root.put("books", booksSnapshot);
+            root.put("page_events", eventsSnapshot);
+            payload = root.toString();
+        } catch (JSONException ex) {
+            return false;
+        }
+
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(hubUrl + "/api/sync/stats").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] body = payload.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (InputStream is = conn.getInputStream()) {
+                    readResponseCapped(is, MAX_HTTP_RESPONSE_BYTES);
+                } catch (IOException ignored) {
+                    // Server accepted stats payload.
+                }
+                synchronized (statsLock) {
+                    JSONArray currentEvents;
+                    try {
+                        currentEvents = new JSONArray(library.getString(PREF_PENDING_STATS_EVENTS, "[]"));
+                    } catch (JSONException ignored) {
+                        currentEvents = new JSONArray();
+                    }
+                    JSONArray remaining = new JSONArray();
+                    for (int i = 0; i < currentEvents.length(); i++) {
+                        JSONObject ev = currentEvents.optJSONObject(i);
+                        if (ev != null && !flushedEventKeys.contains(eventKey(ev))) {
+                            remaining.put(ev);
+                        }
+                    }
+                    SharedPreferences.Editor editor = library.edit();
+                    if (remaining.length() == 0) {
+                        editor.remove(PREF_PENDING_STATS_EVENTS);
+                    } else {
+                        editor.putString(PREF_PENDING_STATS_EVENTS, remaining.toString());
+                    }
+                    for (Map.Entry<String, long[]> wm : bookWatermarks.entrySet()) {
+                        String id = wm.getKey();
+                        long[] mark = wm.getValue();
+                        long curSec = library.getLong("stats.read_sec." + id, 0L);
+                        long curOpen = library.getLong("stats.last_open." + id, 0L);
+                        if (curSec <= mark[0] && curOpen <= mark[1]) {
+                            editor.putBoolean("stats_dirty." + id, false);
+                        }
+                    }
+                    editor.apply();
+                }
+                return true;
+            }
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String eventKey(JSONObject ev) {
+        return ev.optString("book_id", "") + "|"
+            + ev.optInt("page", 0) + "|"
+            + ev.optLong("start_time", 0L) + "|"
+            + ev.optLong("duration", 0L);
+    }
+
+    private static URL resolveAllowedHttpUrl(String hubUrl, String rawUrl) throws IOException {
+        URL base = new URL(hubUrl.endsWith("/") ? hubUrl : hubUrl + "/");
+        URL resolved = new URL(base, rawUrl.trim());
+        String protocol = resolved.getProtocol() != null
+            ? resolved.getProtocol().toLowerCase(Locale.US) : "";
+        if (!"http".equals(protocol) && !"https".equals(protocol)) {
+            throw new IOException("Esquema de URL no permitido: " + protocol);
+        }
+        return resolved;
+    }
+
+    private static String sanitizeBookId(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim().replaceAll("[^A-Za-z0-9._-]+", "-");
+        while (cleaned.contains("..")) cleaned = cleaned.replace("..", ".");
+        cleaned = cleaned.replaceAll("^[._-]+|[._-]+$", "");
+        if (cleaned.length() > 120) {
+            cleaned = cleaned.substring(0, 120).replaceAll("[._-]+$", "");
+        }
+        return cleaned;
+    }
+
+    private static String localTagName(String rawName) {
+        if (rawName == null) return "";
+        int colon = rawName.indexOf(':');
+        return (colon >= 0 ? rawName.substring(colon + 1) : rawName).toLowerCase(Locale.US);
+    }
+
+    private static String normalizeForMatch(String raw) {
+        if (raw == null) return "";
+        return raw.trim().replaceAll("\\s+", " ").toLowerCase(Locale.US);
+    }
+
+    private static String decodeHrefSafe(String href) {
+        try {
+            return URLDecoder.decode(href, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ignored) {
+            return href;
         }
     }
 
@@ -910,6 +1428,18 @@ public final class ReaderActivity extends Activity {
         if (!isDestroyed()) Toast.makeText(this, text, Toast.LENGTH_LONG).show();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        isResumed = true;
+        startReadingSession();
+    }
+
+    @Override protected void onPause() {
+        flushReadingSession();
+        isResumed = false;
+        super.onPause();
+    }
+
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("textMode", textMode);
         state.putBoolean("fitWidth", fitWidth);
@@ -917,6 +1447,7 @@ public final class ReaderActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        flushReadingSession();
         revision++;
         pause();
         if (voice != null) voice.shutdown();

@@ -23,6 +23,12 @@ import {
   extendVisualSelection,
   getVisualRange,
   buildMultiFragmentQuote,
+  isBookmarkAnnotation,
+  filterNotesList,
+  createJumpHistory,
+  recordJump,
+  jumpBack,
+  jumpForward,
 } from './flow.mjs';
 
 const $ = id => document.getElementById(id);
@@ -93,6 +99,9 @@ let lastFocusBeforeGoto = null;
 
 let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
+let notesFilterKind = 'all';
+let notesFilterColor = null;
+let jumpHistory = createJumpHistory();
 let tocItems = [];
 let searchResults = [];
 let searchScope = 'book';
@@ -477,6 +486,7 @@ function draw() {
   drawEta(part);
   $('previous').disabled = part.page === book.parts[0].page;
   $('next').disabled = part.page === book.parts.at(-1).page;
+  drawJumpButtons();
   $('fragment').textContent = part.text;
   $('status').textContent = labels[state.mode];
   if (!scrubberDragging) {
@@ -807,7 +817,29 @@ function drawColorPicker() {
   });
 }
 
+function drawNotesFilterBar() {
+  const counts = {
+    all: filterNotesList(annotations, { kind: 'all', color: notesFilterColor }).length,
+    highlights: filterNotesList(annotations, { kind: 'highlights', color: notesFilterColor }).length,
+    notes: filterNotesList(annotations, { kind: 'notes', color: notesFilterColor }).length,
+    bookmarks: filterNotesList(annotations, { kind: 'bookmarks', color: notesFilterColor }).length,
+  };
+  document.querySelectorAll('#notes-filters .filter-chip').forEach(btn => {
+    const kind = btn.dataset.kind;
+    btn.setAttribute('aria-pressed', String(kind === notesFilterKind));
+    const countEl = btn.querySelector('.chip-count');
+    if (countEl && Object.hasOwn(counts, kind)) {
+      countEl.textContent = String(counts[kind]);
+    }
+  });
+  document.querySelectorAll('#notes-filters [data-filter-color]').forEach(btn => {
+    const val = btn.dataset.filterColor || null;
+    btn.setAttribute('aria-pressed', String(val === notesFilterColor));
+  });
+}
+
 function drawNotes() {
+  drawNotesFilterBar();
   const list = $('notes-list');
   list.replaceChildren();
   if (!annotations.length) {
@@ -817,16 +849,45 @@ function drawNotes() {
     list.append(empty);
     return;
   }
+  const filtered = filterNotesList(annotations, { kind: notesFilterKind, color: notesFilterColor });
+  if (!filtered.length) {
+    const emptyWrap = document.createElement('div');
+    emptyWrap.className = 'empty-filter-state';
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = 'Sin elementos con este filtro.';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'secondary reset-filters-btn';
+    resetBtn.textContent = 'Limpiar filtros';
+    resetBtn.onclick = () => {
+      notesFilterKind = 'all';
+      notesFilterColor = null;
+      drawNotes();
+    };
+    emptyWrap.append(empty, resetBtn);
+    list.append(emptyWrap);
+    return;
+  }
   let focusTextarea = null;
-  for (const item of annotations) {
+  for (const item of filtered) {
     const card = document.createElement('article');
     card.className = 'study-item';
     const isEditing = editingAnnotationId === item.id;
 
     const head = document.createElement('div');
     head.className = 'study-item-head';
+    const metaWrap = document.createElement('span');
+    metaWrap.className = 'study-item-meta';
     const meta = document.createElement('span');
     meta.textContent = `Pág. ${item.page ?? '—'} · Frag. ${(item.fragment_idx ?? 0) + 1}`;
+    metaWrap.append(meta);
+    if (isBookmarkAnnotation(item)) {
+      const bmBadge = document.createElement('span');
+      bmBadge.className = 'bookmark-badge';
+      bmBadge.textContent = 'Marcador';
+      metaWrap.append(bmBadge);
+    }
     const actions = document.createElement('div');
     actions.className = 'study-item-actions';
 
@@ -851,13 +912,13 @@ function drawNotes() {
     delBtn.onclick = () => deleteAnnotation(item.id);
 
     actions.append(editBtn, delBtn);
-    head.append(meta, actions);
+    head.append(metaWrap, actions);
 
     const jump = document.createElement('button');
     jump.type = 'button';
     jump.className = 'study-jump';
     jump.onclick = () => {
-      if (Number.isInteger(item.fragment_idx)) dispatch({ type: 'seek', position: item.fragment_idx });
+      if (Number.isInteger(item.fragment_idx)) jumpToPosition(item.fragment_idx);
       else if (Number.isInteger(item.page)) jumpToPage(item.page);
     };
     const quote = document.createElement('p');
@@ -1048,13 +1109,14 @@ function drawSearchResults() {
     btn.append(meta, snippet);
     btn.onclick = async () => {
       try {
-        if (hit.book_id && hit.book_id !== book?.id) {
+        const switchedBook = Boolean(hit.book_id && hit.book_id !== book?.id);
+        if (switchedBook) {
           await load(hit.book_id);
         }
         const fragIdx = hit.fragment_idx != null ? Number(hit.fragment_idx) : NaN;
         const pageNum = hit.page != null ? Number(hit.page) : NaN;
-        if (Number.isInteger(fragIdx) && fragIdx >= 0) dispatch({ type: 'seek', position: fragIdx });
-        else if (Number.isInteger(pageNum) && pageNum > 0) jumpToPage(pageNum);
+        if (Number.isInteger(fragIdx) && fragIdx >= 0) jumpToPosition(fragIdx, { record: !switchedBook });
+        else if (Number.isInteger(pageNum) && pageNum > 0) jumpToPage(pageNum, { record: !switchedBook });
       } catch (error) {
         message(error.message);
       }
@@ -1092,7 +1154,7 @@ async function refreshToc(bookId = book?.id) {
   }
 }
 
-async function createAnnotation({ fragment_idx, page, quote, note, color } = {}) {
+async function createAnnotation({ fragment_idx, page, quote, note, color, source = 'user' } = {}) {
   if (!book) return null;
   const idx = Number.isInteger(fragment_idx) ? fragment_idx : state.position;
   const part = book.parts[idx] || book.parts[state.position];
@@ -1102,6 +1164,7 @@ async function createAnnotation({ fragment_idx, page, quote, note, color } = {})
     quote: quote || part.text,
     note: note ?? $('note-text').value.trim(),
     color: normalizeColor(color ?? selectedColor),
+    source: typeof source === 'string' && source.trim() ? source.trim() : 'user',
   };
   try {
     const created = await (await post(`/books/${book.id}/annotations`, payload)).json();
@@ -1211,12 +1274,50 @@ async function runSearch(query) {
   if (token === searchVersion) drawSearchResults();
 }
 
-function jumpToPage(page) {
+function drawJumpButtons() {
+  const backBtn = $('jump-back');
+  const fwdBtn = $('jump-forward');
+  if (backBtn) backBtn.disabled = !book || !jumpHistory.back.length;
+  if (fwdBtn) fwdBtn.disabled = !book || !jumpHistory.forward.length;
+}
+
+function jumpToPosition(position, { record = true } = {}) {
+  if (!book || !book.parts.length) return false;
+  const n = Number(position);
+  if (!Number.isFinite(n)) return false;
+  const target = Math.max(0, Math.min(book.parts.length - 1, Math.floor(n)));
+  const from = state.position;
+  if (record && target !== from) {
+    jumpHistory = recordJump(jumpHistory, from, target);
+  }
+  const changed = dispatch({ type: 'seek', position: target });
+  drawJumpButtons();
+  return changed || target === from;
+}
+
+function jumpToPage(page, { record = true } = {}) {
   if (!book) return false;
   const pos = findPageStartPosition(book.parts, page);
   if (pos === null) return false;
-  dispatch({ type: 'seek', position: pos });
-  return true;
+  return jumpToPosition(pos, { record });
+}
+
+function goJumpBack() {
+  if (!book) return;
+  const res = jumpBack(jumpHistory, state.position);
+  if (res.position === null) return;
+  jumpHistory = res.history;
+  dispatch({ type: 'seek', position: res.position });
+  drawJumpButtons();
+}
+
+function goJumpForward() {
+  if (!book) return;
+  const res = jumpForward(jumpHistory, state.position);
+  if (res.position === null) return;
+  jumpHistory = res.history;
+  dispatch({ type: 'seek', position: res.position });
+  drawJumpButtons();
 }
 
 async function executeActions(rawActions, createdAnnotations = []) {
@@ -1239,7 +1340,7 @@ async function executeActions(rawActions, createdAnnotations = []) {
         jumpToPage(action.page);
         break;
       case 'go_to_fragment':
-        dispatch({ type: 'seek', position: action.position });
+        jumpToPosition(action.position);
         break;
       case 'highlight':
         if (!serverCreatedCount) await createAnnotation(action);
@@ -1252,6 +1353,7 @@ async function executeActions(rawActions, createdAnnotations = []) {
             quote: book?.parts[action.fragment_idx]?.text || '',
             note: action.label,
             color: 'cyan',
+            source: 'bookmark',
           });
         }
         break;
@@ -1348,6 +1450,9 @@ async function load(id) {
   visualSelection = null;
   drawVisualSelection();
   annotations = [];
+  notesFilterKind = 'all';
+  notesFilterColor = null;
+  jumpHistory = createJumpHistory();
   editingAnnotationId = null;
   tocItems = [];
   searchResults = [];
@@ -1855,6 +1960,8 @@ $('settings').onclick = () => {
 };
 $('close').onclick = () => $('preferences').close();
 $('view').onclick = () => { textView = !textView; draw(); };
+$('jump-back')?.addEventListener('click', goJumpBack);
+$('jump-forward')?.addEventListener('click', goJumpForward);
 $('previous').onclick = () => move(-1);
 $('next').onclick = () => move(1);
 $('play').onclick = toggle;
@@ -1871,6 +1978,19 @@ document.querySelectorAll('.note-composer .swatch').forEach(btn => {
     selectedColor = normalizeColor(btn.dataset.color);
     localStorage.setItem('highlightColor', selectedColor);
     drawColorPicker();
+  };
+});
+document.querySelectorAll('#notes-filters .filter-chip').forEach(btn => {
+  btn.onclick = () => {
+    notesFilterKind = btn.dataset.kind || 'all';
+    drawNotes();
+  };
+});
+document.querySelectorAll('#notes-filters [data-filter-color]').forEach(btn => {
+  btn.onclick = () => {
+    const val = btn.dataset.filterColor || null;
+    notesFilterColor = val && notesFilterColor === val ? null : val;
+    drawNotes();
   };
 });
 $('quick-highlight').onclick = () => createAnnotation();
@@ -1950,7 +2070,7 @@ if (scrubberEl) {
     const targetPos = scrubberDragPos;
     scrubberDragPos = null;
     if (commit && Number.isInteger(targetPos)) {
-      dispatch({ type: 'seek', position: targetPos });
+      jumpToPosition(targetPos);
     } else if (book) {
       const ratio = positionToScrubberRatio(state.position, state.size, state.mode === 'finished');
       const info = describeScrubberRatio(ratio);
@@ -2084,6 +2204,19 @@ document.addEventListener('keydown', event => {
       return;
     }
   }
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    if (isEditableTarget(event.target) || hasOpenDialog() || !book) return;
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      goJumpBack();
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      goJumpForward();
+      return;
+    }
+  }
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || hasOpenDialog() ||
       isEditableTarget(event.target)) return;
   if (key === 'v' && !event.shiftKey && book && book.parts.length) {
@@ -2133,8 +2266,8 @@ document.addEventListener('keydown', event => {
     $('search-input').focus();
     $('search-input').select();
   }
-  if (event.key === 'e' || event.key === 'E') { $('eink-toggle').click(); }
-  if (event.key === 'c' || event.key === 'C') { $('crop-toggle').click(); }
+  if (!event.shiftKey && key === 'e') { $('eink-toggle').click(); }
+  if (!event.shiftKey && key === 'c') { $('crop-toggle').click(); }
   if ((event.key === 'm' || event.key === 'M') && book) {
     event.preventDefault();
     const part = book.parts[state.position];
@@ -2145,6 +2278,7 @@ document.addEventListener('keydown', event => {
         quote: part.text,
         note: `Marcador · Pág. ${part.page}`,
         color: 'cyan',
+        source: 'bookmark',
       });
     }
   }

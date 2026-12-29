@@ -22,7 +22,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 import actions as action_router
@@ -187,6 +187,46 @@ def _update_catalog_progress(identifier, position):
                 break
 
 
+def _content_disposition_attachment(filename):
+    clean = re.sub(r'["\r\n]+', '', str(filename or 'archivo')).strip() or 'archivo'
+    return f'attachment; filename="{clean}"'
+
+
+def _book_disk_path(source):
+    if not source:
+        return None
+    src_path = Path(source)
+    if not src_path.is_absolute():
+        src_path = LIBRARY / src_path
+    if src_path.is_file() and shelf.contained(LIBRARY, src_path):
+        return src_path
+    return None
+
+
+def _queue_download_urls(conn, items):
+    book_ids = sorted({item.get('book_id') for item in items if item.get('book_id')})
+    if not book_ids:
+        return {}
+    placeholders = ','.join('?' for _ in book_ids)
+    rows = conn.execute(
+        f'SELECT id, source FROM books WHERE id IN ({placeholders}) AND source IS NOT NULL',
+        book_ids,
+    ).fetchall()
+    base_real = os.path.realpath(LIBRARY)
+    urls = {}
+    for bid, source in rows:
+        src_path = _book_disk_path(source)
+        if src_path is None:
+            continue
+        try:
+            rel = os.path.relpath(os.path.realpath(src_path), base_real).replace(os.sep, '/')
+        except ValueError:
+            continue
+        if rel and not rel.startswith('..') and not any(p.startswith('.') for p in rel.split('/')):
+            urls[bid] = '/download/' + quote(rel, safe='/')
+    return urls
+
+
 def _invalidate_status_disk_cache():
     _STATUS_DISK_CACHE.pop((str(LIBRARY), str(NOTEBOOKS_DIR)), None)
 
@@ -293,9 +333,9 @@ def refresh_library():
         with database() as conn:
             conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
                          (book['id'], json.dumps(book), source))
-            raw_source = shelf.read_source(LIBRARY, source)
-            if raw_source:
-                _store_toc_safe(conn, book['id'], Path(source).name, raw_source)
+            src_path = _book_disk_path(source)
+            if src_path is not None:
+                _store_toc_safe(conn, book['id'], src_path.name, src_path)
         _schedule_fts_index(book['id'], book.get('parts', []))
         _invalidate_catalog_cache()
         known.add(book['id'])
@@ -365,15 +405,19 @@ def book_pdf_source(identifier):
     if not row:
         raise ValueError('No se encontró el PDF del libro.')
     blob, source = row[0], row[1]
-    if source:
-        src_path = Path(source)
-        if not src_path.is_absolute():
-            src_path = LIBRARY / src_path
-        if src_path.is_file() and shelf.contained(LIBRARY, src_path):
-            return src_path
+    src_path = _book_disk_path(source)
+    if src_path is not None:
+        return src_path
     if blob:
         return blob
     raise ValueError('No se encontró el PDF del libro.')
+
+
+def _book_pdf_source_or_none(identifier):
+    try:
+        return book_pdf_source(identifier)
+    except ValueError:
+        return None
 
 
 def _book_pdf_or_none(identifier):
@@ -437,9 +481,10 @@ def _get_book_toc(identifier, book):
         data = None
         name = f"{book.get('title', identifier)}.{book.get('kind', 'pdf')}"
         if row:
-            data = row[0] or shelf.read_source(LIBRARY, row[1])
-            if row[1]:
-                name = Path(row[1]).name
+            blob, source = row[0], row[1]
+            data = _book_disk_path(source) or blob
+            if source:
+                name = Path(source).name
         if data and book.get('kind') in ('pdf', 'epub'):
             extracted = _store_toc_safe(conn, identifier, name, data)
             return extracted or []
@@ -524,7 +569,7 @@ def _set_sync_cursor(conn, base, kind, seq):
 
 
 def _sync_with_hub(hub_url):
-    """Push/pull memory deltas and reading state with a remote Lumbre hub."""
+    """Push/pull memory deltas, reading state, notebooks, and reading stats with a remote Lumbre hub."""
     base = (hub_url or '').strip().rstrip('/')
     if not base:
         return {'ok': False, 'reason': 'no_hub_url'}
@@ -532,8 +577,19 @@ def _sync_with_hub(hub_url):
         push_seq = _get_sync_cursor(conn, base, 'push_seq')
         pull_seq = _get_sync_cursor(conn, base, 'pull_seq')
         states = stats_mod.get_reading_states(conn)
+        stat_book_rows = conn.execute(
+            'SELECT book_key, book_id, title, authors, pages, current_page, percent_finished, '
+            'total_read_time, total_read_pages, last_open, last_device FROM reading_stats_books'
+        ).fetchall()
+        stat_event_rows = conn.execute(
+            'SELECT book_key, device, page, start_time, duration FROM reading_page_events'
+        ).fetchall()
     pushed_deltas = 0
     pulled_deltas = 0
+    pulled_states = 0
+    synced_nb_names = set()
+    notebooks_changed = False
+    pushed_stats = 0
     try:
         while True:
             with database() as conn:
@@ -613,6 +669,155 @@ def _sync_with_hub(hub_url):
                 status = getattr(resp, 'status', 200)
                 if not (200 <= status < 300):
                     raise RuntimeError(f'HTTP {status}')
+
+        # Pull remote reading states and merge with local (LWW UTC)
+        with urlopen(f'{base}/api/sync/state', timeout=10) as resp:
+            status = getattr(resp, 'status', 200)
+            if not (200 <= status < 300):
+                raise RuntimeError(f'HTTP {status}')
+            remote_state_payload = json.load(resp)
+        remote_states = remote_state_payload.get('states', [])
+        if isinstance(remote_states, list) and remote_states:
+            updated_progress = []
+            with database() as conn:
+                for item in remote_states:
+                    if not isinstance(item, dict):
+                        continue
+                    book_id = item.get('book_id') or item.get('id')
+                    if not isinstance(book_id, str) or not book_id.strip():
+                        continue
+                    dev_id = stats_mod.sanitize_device_name(item.get('device_id') or DEVICE_ID)
+                    before = conn.execute(
+                        'SELECT position, updated_at FROM sync_state WHERE book_id = ? AND device_id = ?',
+                        (book_id, dev_id),
+                    ).fetchone()
+                    res = stats_mod.sync_reading_state(
+                        conn,
+                        book_id,
+                        dev_id,
+                        item.get('position', 0),
+                        page=item.get('page', 1),
+                        percent=item.get('percent', 0.0),
+                        updated_at=item.get('updated_at'),
+                    )
+                    if before is None or res['position'] != before[0] or res['updated_at'] != before[1]:
+                        pulled_states += 1
+                        updated_progress.append((res['book_id'], res['position']))
+            for bid, pos in updated_progress:
+                _update_catalog_progress(bid, pos)
+
+        # Bidirectionally sync notebooks
+        local_notebooks = notebooks_mod.list_notebooks(NOTEBOOKS_DIR)
+        local_nb_names = {entry['name'] for entry in local_notebooks}
+        with urlopen(f'{base}/api/sync/notebooks', timeout=10) as resp:
+            status = getattr(resp, 'status', 200)
+            if not (200 <= status < 300):
+                raise RuntimeError(f'HTTP {status}')
+            remote_nb_payload = json.load(resp)
+        remote_nb_entries = remote_nb_payload.get('notebooks', [])
+        remote_contents = {}
+        if isinstance(remote_nb_entries, list):
+            for entry in remote_nb_entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw_name = entry.get('name', '')
+                try:
+                    safe_name = notebooks_mod.safe_notebook_name(raw_name)
+                except ValueError:
+                    continue
+                try:
+                    with urlopen(f'{base}/api/sync/notebooks/{quote(safe_name, safe="")}', timeout=10) as resp:
+                        status = getattr(resp, 'status', 200)
+                        if not (200 <= status < 300):
+                            raise RuntimeError(f'HTTP {status}')
+                        nb_data = json.load(resp)
+                except HTTPError as exc:
+                    code = exc.code
+                    exc.close()
+                    if code == 404:
+                        continue
+                    raise
+                remote_content = nb_data.get('content')
+                if not isinstance(remote_content, str):
+                    continue
+                remote_contents[safe_name] = remote_content
+                status_word = notebooks_mod.sync_notebook_content(NOTEBOOKS_DIR, safe_name, remote_content)
+                if status_word in ('added', 'updated'):
+                    synced_nb_names.add(safe_name)
+                    notebooks_changed = True
+        if notebooks_changed:
+            _invalidate_status_disk_cache()
+
+        for safe_name in sorted(local_nb_names):
+            try:
+                local_content = notebooks_mod.read_notebook(NOTEBOOKS_DIR, safe_name)
+            except (FileNotFoundError, ValueError, OSError):
+                continue
+            if safe_name in remote_contents and local_content == remote_contents[safe_name]:
+                continue
+            req = Request(
+                base + '/api/sync/notebooks',
+                json.dumps({'name': safe_name, 'content': local_content}, ensure_ascii=False).encode('utf-8'),
+                {'Content-Type': 'application/json'},
+            )
+            with urlopen(req, timeout=10) as resp:
+                status = getattr(resp, 'status', 200)
+                if not (200 <= status < 300):
+                    raise RuntimeError(f'HTTP {status}')
+                nb_res = json.load(resp)
+            if nb_res.get('status') in ('added', 'updated'):
+                synced_nb_names.add(safe_name)
+
+        # Push local reading_stats_books + reading_page_events grouped by device
+        stats_by_device = {}
+        for row in stat_book_rows:
+            dev = stats_mod.sanitize_device_name(row[10] or DEVICE_ID)
+            bucket = stats_by_device.setdefault(dev, {'books': [], 'page_events': []})
+            bucket['books'].append({
+                'book_key': row[0],
+                'book_id': row[1],
+                'title': row[2],
+                'authors': row[3],
+                'pages': int(row[4] or 0),
+                'current_page': int(row[5] or 0),
+                'percent_finished': float(row[6] or 0.0),
+                'total_read_time': int(row[7] or 0),
+                'total_read_pages': int(row[8] or 0),
+                'last_open': int(row[9] or 0),
+            })
+        for row in stat_event_rows:
+            dev = stats_mod.sanitize_device_name(row[1] or DEVICE_ID)
+            bucket = stats_by_device.setdefault(dev, {'books': [], 'page_events': []})
+            bucket['page_events'].append({
+                'book_key': row[0],
+                'page': int(row[2] or 0),
+                'start_time': int(row[3] or 0),
+                'duration': int(row[4] or 0),
+            })
+        for dev in sorted(stats_by_device):
+            books_list = stats_by_device[dev]['books']
+            events_list = stats_by_device[dev]['page_events']
+            max_books_chunk = 500
+            max_events_chunk = 5000
+            book_chunks = [books_list[i:i + max_books_chunk] for i in range(0, len(books_list), max_books_chunk)] or [[]]
+            event_chunks = [events_list[i:i + max_events_chunk] for i in range(0, len(events_list), max_events_chunk)] or [[]]
+            total_chunks = max(len(book_chunks), len(event_chunks))
+            for idx in range(total_chunks):
+                b_chunk = book_chunks[idx] if idx < len(book_chunks) else []
+                e_chunk = event_chunks[idx] if idx < len(event_chunks) else []
+                if not b_chunk and not e_chunk:
+                    continue
+                req = Request(
+                    base + '/api/sync/stats',
+                    json.dumps({'device': dev, 'books': b_chunk, 'page_events': e_chunk}, ensure_ascii=False).encode('utf-8'),
+                    {'Content-Type': 'application/json'},
+                )
+                with urlopen(req, timeout=10) as resp:
+                    status = getattr(resp, 'status', 200)
+                    if not (200 <= status < 300):
+                        raise RuntimeError(f'HTTP {status}')
+                    stat_res = json.load(resp)
+                pushed_stats += int(stat_res.get('books_upserted', 0)) + int(stat_res.get('events_added', 0))
     except Exception as exc:
         if isinstance(exc, HTTPError):
             exc.close()
@@ -622,6 +827,9 @@ def _sync_with_hub(hub_url):
         'hub': base,
         'pushed_deltas': pushed_deltas,
         'pulled_deltas': pulled_deltas,
+        'pulled_states': pulled_states,
+        'synced_notebooks': len(synced_nb_names),
+        'pushed_stats': pushed_stats,
         'push_seq': push_seq,
         'pull_seq': pull_seq,
     }
@@ -1044,7 +1252,13 @@ class Handler(BaseHTTPRequestHandler):
                 dev_id = q_get.group(1)
                 status_filter = (query.get('status', [''])[0] or '').strip() or None
                 with database() as conn:
-                    return self.output({'device_id': dev_id, 'queue': stats_mod.list_device_queue(conn, dev_id, status=status_filter)})
+                    queue_items = stats_mod.list_device_queue(conn, dev_id, status=status_filter)
+                    dl_urls = _queue_download_urls(conn, queue_items)
+                for item in queue_items:
+                    url = dl_urls.get(item.get('book_id'))
+                    if url:
+                        item['download_url'] = url
+                return self.output({'device_id': dev_id, 'queue': queue_items})
             if path == '/opds':
                 base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
                 return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url), 'application/atom+xml; charset=utf-8')
@@ -1062,7 +1276,7 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     return self.output({'error': 'Archivo no encontrado.'}, status=404)
                 mime = opds_mod.MIME_MAP.get(target.suffix.lower(), 'application/octet-stream')
-                return self.stream_file(target, mime, headers={'Content-Disposition': f'attachment; filename="{target.name}"'})
+                return self.stream_file(target, mime, headers={'Content-Disposition': _content_disposition_attachment(target.name)})
             cover_match = _RE_COVER.fullmatch(path)
             if cover_match:
                 rel = cover_match.group(1)
@@ -1148,7 +1362,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(
                     markdown.encode('utf-8'),
                     'text/markdown; charset=utf-8',
-                    headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+                    headers={'Content-Disposition': _content_disposition_attachment(filename)},
                 )
 
             match = _RE_BOOK.fullmatch(path)
@@ -1192,7 +1406,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 <= position < len(book['parts']):
                     raise ValueError('Posición de fragmento inválida.')
                 part = book['parts'][position]
-                location = book_fragment_location(book_pdf(identifier), part['page'], part['text'])
+                location = book_fragment_location(book_pdf_source(identifier), part['page'], part['text'], book_id=identifier)
                 if location is None:
                     return self.output({'locatable': False})
                 return self.output(dict(location, locatable=True))
@@ -1377,7 +1591,7 @@ class Handler(BaseHTTPRequestHandler):
             color = data.get('color', 'yellow')
             source = data.get('source', 'user')
             rect_json = data.get('rect_json')
-            pdf_bytes = _book_pdf_or_none(identifier) if book.get('kind') == 'pdf' and rect_json is None else None
+            pdf_bytes = _book_pdf_source_or_none(identifier) if book.get('kind') == 'pdf' and rect_json is None else None
             with database() as conn:
                 created = annotation_store.create_annotation(
                     conn,
@@ -1433,8 +1647,17 @@ class Handler(BaseHTTPRequestHandler):
             if type(index) is not int or not 0 <= index < len(book['parts']):
                 raise ValueError('Posición inválida.')
             if path == '/progress':
+                part = book['parts'][index]
                 with database() as conn:
                     conn.execute('UPDATE books SET position=? WHERE id=?', (index, identifier))
+                    stats_mod.sync_reading_state(
+                        conn,
+                        identifier,
+                        getattr(self.server, 'device_id', DEVICE_ID),
+                        index,
+                        page=part['page'],
+                        percent=_reading_percent(index, len(book['parts'])),
+                    )
                 _update_catalog_progress(identifier, index)
                 return self.output({'ok': True})
             question = data.get('question')
@@ -1492,8 +1715,9 @@ class Handler(BaseHTTPRequestHandler):
                     answer, act_list = raw_answer, []
 
             created_annotations = []
+            sync_acts = []
             if act_list:
-                pdf_bytes = _book_pdf_or_none(identifier) if book.get('kind') == 'pdf' else None
+                pdf_bytes = _book_pdf_source_or_none(identifier) if book.get('kind') == 'pdf' else None
                 with database() as conn:
                     for act in act_list:
                         kind = act['type']
@@ -1536,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
                             transport = _try_fallback_delivery(act['book_id'], act['title'], act['target'])
                             stats_mod.enqueue_book_for_device(conn, act['target'], act['book_id'], act['title'], transport=transport)
                         elif kind == 'sync_devices':
-                            _sync_with_hub(getattr(self.server, 'hub_url', HUB_URL))
+                            sync_acts.append(act)
                         elif kind == 'undo_last_action':
                             last = conn.execute(
                                 'SELECT id, book_id, action_type, undo_json FROM action_history ORDER BY id DESC LIMIT 1'
@@ -1570,6 +1794,22 @@ class Handler(BaseHTTPRequestHandler):
                                 answer = 'Última acción revertida.'
                             else:
                                 answer = 'No hay acciones recientes para deshacer.'
+                for act in sync_acts:
+                    sync_res = _sync_with_hub(getattr(self.server, 'hub_url', HUB_URL))
+                    act['result'] = sync_res
+                    if sync_res.get('ok'):
+                        answer = (
+                            f"Sincronización completa: "
+                            f"{sync_res.get('pushed_deltas', 0)} deltas enviados, "
+                            f"{sync_res.get('pulled_deltas', 0)} recibidos, "
+                            f"{sync_res.get('pulled_states', 0)} estados actualizados, "
+                            f"{sync_res.get('synced_notebooks', 0)} notebooks sincronizados, "
+                            f"{sync_res.get('pushed_stats', 0)} estadísticas enviadas."
+                        )
+                    elif sync_res.get('reason') == 'no_hub_url':
+                        answer = 'No hay hub remoto configurado para sincronizar.'
+                    else:
+                        answer = f"No se pudo sincronizar con el hub: {sync_res.get('error', 'error desconocido')}."
 
             return self.output(dict(
                 answer=answer[:4000],

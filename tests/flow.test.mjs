@@ -24,6 +24,12 @@ import {
   extendVisualSelection,
   getVisualRange,
   buildMultiFragmentQuote,
+  isBookmarkAnnotation,
+  filterNotesList,
+  createJumpHistory,
+  recordJump,
+  jumpBack,
+  jumpForward,
 } from '../web/flow.mjs';
 
 test('interrupts reading, answers follow-ups, and resumes the same sentence', () => {
@@ -353,4 +359,84 @@ test('visual selection helpers start, extend, sort and build capped multi-fragme
   assert.equal(capped.fragment_idx, 0);
   assert.equal(capped.page, 1);
   assert.equal(capped.quote.length, 4000);
+});
+
+test('filterNotesList separates highlights, notes, bookmarks (including legacy prefix) and colors', () => {
+  const sample = [
+    { id: 'h1', color: 'yellow', quote: 'Solo resaltado', note: '', source: 'user' },
+    { id: 'n1', color: 'pink', quote: 'Con nota', note: 'Idea importante', source: 'user' },
+    { id: 'b1', color: 'cyan', quote: 'Pasaje marcado', note: 'Repasar luego', source: 'bookmark' },
+    { id: 'b2', color: 'cyan', quote: 'Legado', note: 'Marcador · Pág. 4', source: 'user' },
+    { id: 'h2', color: 'green', quote: 'Otro resaltado', note: '   ', source: 'user' },
+  ];
+
+  assert.equal(isBookmarkAnnotation(sample[0]), false);
+  assert.equal(isBookmarkAnnotation(sample[1]), false);
+  assert.equal(isBookmarkAnnotation(sample[2]), true);
+  assert.equal(isBookmarkAnnotation(sample[3]), true);
+  assert.equal(isBookmarkAnnotation({ note: 'marcador clave' }), true);
+  assert.equal(isBookmarkAnnotation(null), false);
+
+  assert.deepEqual(filterNotesList(null, { kind: 'all' }), []);
+  assert.deepEqual(filterNotesList(sample, { kind: 'all' }).map(a => a.id), ['h1', 'n1', 'b1', 'b2', 'h2']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'highlights' }).map(a => a.id), ['h1', 'h2']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'notes' }).map(a => a.id), ['n1']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'bookmarks' }).map(a => a.id), ['b1', 'b2']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'all', color: 'cyan' }).map(a => a.id), ['b1', 'b2']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'notes', color: 'pink' }).map(a => a.id), ['n1']);
+  assert.deepEqual(filterNotesList(sample, { kind: 'highlights', color: 'pink' }), []);
+  assert.deepEqual(filterNotesList(sample, { kind: 'unknown', color: 'all' }).map(a => a.id), ['h1', 'n1', 'b1', 'b2', 'h2']);
+});
+
+test('jump history records, deduplicates, navigates back/forward and enforces cap of 50', () => {
+  let history = createJumpHistory();
+  assert.deepEqual(history, { back: [], forward: [], limit: 50 });
+
+  assert.deepEqual(jumpBack(history, 0), { history, position: null });
+  assert.deepEqual(jumpForward(history, 0), { history, position: null });
+
+  // Same-position jump is ignored
+  assert.equal(recordJump(history, 5, 5), history);
+  assert.equal(recordJump(history, -1, 5), history);
+
+  // Record explicit jumps
+  history = recordJump(history, 0, 10);
+  history = recordJump(history, 10, 25);
+  assert.deepEqual(history.back, [0, 10]);
+  assert.deepEqual(history.forward, []);
+
+  // Going back pushes current onto forward
+  const back1 = jumpBack(history, 25);
+  assert.equal(back1.position, 10);
+  assert.deepEqual(back1.history.back, [0]);
+  assert.deepEqual(back1.history.forward, [25]);
+
+  const back2 = jumpBack(back1.history, 10);
+  assert.equal(back2.position, 0);
+  assert.deepEqual(back2.history.back, []);
+  assert.deepEqual(back2.history.forward, [25, 10]);
+
+  assert.equal(jumpBack(back2.history, 0).position, null);
+
+  // Going forward returns to 10
+  const fwd1 = jumpForward(back2.history, 0);
+  assert.equal(fwd1.position, 10);
+  assert.deepEqual(fwd1.history.back, [0]);
+  assert.deepEqual(fwd1.history.forward, [25]);
+
+  // New jump clears forward and deduplicates consecutive identical `from`
+  const branched = recordJump(fwd1.history, 10, 40);
+  assert.deepEqual(branched.back, [0, 10]);
+  assert.deepEqual(branched.forward, []);
+  const duped = recordJump(branched, 10, 50);
+  assert.deepEqual(duped.back, [0, 10]);
+
+  // Cap at 50 entries
+  let capped = createJumpHistory();
+  for (let i = 0; i < 65; i++) {
+    capped = recordJump(capped, i, i + 1);
+  }
+  assert.equal(capped.back.length, 50);
+  assert.equal(capped.back[0], 15);
+  assert.equal(capped.back.at(-1), 64);
 });

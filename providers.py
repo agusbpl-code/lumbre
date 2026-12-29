@@ -144,7 +144,16 @@ class OllamaProvider:
             {'Content-Type': 'application/json'},
         )
         result = _read_json_response(request, timeout=60, provider_name='Ollama')
-        answer = ((result.get('message') or {}).get('content') or result.get('response') or '').strip()
+        message = result.get('message')
+        if message is not None and not isinstance(message, dict):
+            raise ValueError('Ollama devolvió un formato de respuesta inesperado.')
+        content = message.get('content') if isinstance(message, dict) else None
+        if content is not None and not isinstance(content, str):
+            raise ValueError('Ollama devolvió un formato de respuesta inesperado.')
+        raw_response = result.get('response')
+        if raw_response is not None and not isinstance(raw_response, str):
+            raise ValueError('Ollama devolvió un formato de respuesta inesperado.')
+        answer = (content or '').strip() or (raw_response or '').strip()
         if not answer:
             raise ValueError('Ollama no devolvió una respuesta de texto.')
         return answer
@@ -166,8 +175,30 @@ class OpenAIProvider:
         request = Request(API + '/responses', json.dumps(payload).encode(), {
             'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
         result = _read_json_response(request, timeout=35, provider_name='OpenAI')
-        answer = '\n'.join(part['text'] for item in result.get('output', [])
-                           for part in item.get('content', []) if part.get('type') == 'output_text').strip()
+        output = result.get('output')
+        if output is None:
+            output = []
+        elif not isinstance(output, list):
+            raise ValueError('OpenAI devolvió un formato de respuesta inesperado.')
+        chunks = []
+        for item in output:
+            if not isinstance(item, dict):
+                raise ValueError('OpenAI devolvió un formato de respuesta inesperado.')
+            content = item.get('content')
+            if content is None:
+                continue
+            if not isinstance(content, list):
+                raise ValueError('OpenAI devolvió un formato de respuesta inesperado.')
+            for part in content:
+                if not isinstance(part, dict):
+                    raise ValueError('OpenAI devolvió un formato de respuesta inesperado.')
+                if part.get('type') == 'output_text':
+                    text = part.get('text')
+                    if isinstance(text, str):
+                        chunks.append(text)
+                    elif text is not None:
+                        raise ValueError('OpenAI devolvió un formato de respuesta inesperado.')
+        answer = '\n'.join(chunks).strip()
         if not answer:
             raise ValueError('El modelo no devolvió una respuesta de texto.')
         return answer
