@@ -19,6 +19,7 @@ import {
   positionToScrubberRatio,
   computeChapterTicks,
   findChapterAtPosition,
+  buildDailyActivityBars,
 } from '../web/flow.mjs';
 
 test('interrupts reading, answers follow-ups, and resumes the same sentence', () => {
@@ -240,4 +241,61 @@ test('findChapterAtPosition resolves active chapter by page, fragment, or interp
   ];
   assert.equal(findChapterAtPosition(fragToc, 3, null)?.title, 'A');
   assert.equal(findChapterAtPosition(fragToc, 6, null)?.title, 'B');
+});
+
+test('buildDailyActivityBars pads, slices, normalizes heights and sanitizes values', () => {
+  const empty = buildDailyActivityBars([], 14);
+  assert.equal(empty.length, 14);
+  assert.equal(empty.every(b => b.seconds === 0 && b.heightPct === 0 && b.ratio === 0), true);
+  assert.equal(empty.at(-1).isToday, true);
+  assert.equal(empty[0].isToday, false);
+
+  const nullBars = buildDailyActivityBars(null, 5);
+  assert.equal(nullBars.length, 5);
+
+  const short = buildDailyActivityBars([
+    { date: '2026-12-28', seconds: 900, pages: 5 },
+    { date: '2026-12-29', seconds: 1800, pages: 12 },
+  ], 4);
+  assert.equal(short.length, 4);
+  assert.equal(short[0].date, '');
+  assert.equal(short[1].heightPct, 0);
+  assert.deepEqual(short[2], {
+    date: '2026-12-28',
+    label: '28/12',
+    seconds: 900,
+    minutes: 15,
+    pages: 5,
+    ratio: 0.5,
+    heightPct: 50,
+    isToday: false,
+  });
+  assert.deepEqual(short[3], {
+    date: '2026-12-29',
+    label: '29/12',
+    seconds: 1800,
+    minutes: 30,
+    pages: 12,
+    ratio: 1,
+    heightPct: 100,
+    isToday: true,
+  });
+
+  const many = Array.from({ length: 30 }, (_, i) => ({
+    date: `2026-12-${String(i + 1).padStart(2, '0')}`,
+    seconds: i === 29 ? 600 : (i === 0 ? 9999 : 300),
+    pages: i === 29 ? 4 : 2,
+  }));
+  const last14 = buildDailyActivityBars(many, 14);
+  assert.equal(last14.length, 14);
+  assert.equal(last14[0].date, '2026-12-17');
+  assert.equal(last14[13].date, '2026-12-30');
+  assert.equal(last14[13].heightPct, 100);
+  assert.equal(last14[0].heightPct, 50);
+
+  const sanitized = buildDailyActivityBars([
+    { date: '2026-12-28', seconds: -50, pages: -3 },
+    { date: '2026-12-29', seconds: NaN, pages: 'bad' },
+  ], 2);
+  assert.equal(sanitized.every(b => b.seconds === 0 && b.pages === 0 && b.heightPct === 0), true);
 });

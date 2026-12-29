@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -96,6 +97,7 @@ Controller::Controller(QObject *parent)
     m_playbackSpeed = qBound(0.75, savedSpeed, 2.0);
     m_einkMode = settings.value(QStringLiteral("einkMode"), false).toBool();
     m_autocrop = settings.value(QStringLiteral("autocrop"), false).toBool();
+    m_spreadMode = settings.value(QStringLiteral("spreadMode"), false).toBool();
     const QString savedTheme = settings.value(QStringLiteral("readingTheme"), QStringLiteral("dark")).toString();
     if (savedTheme == QStringLiteral("sepia") || savedTheme == QStringLiteral("paper") || savedTheme == QStringLiteral("dark"))
         m_readingTheme = savedTheme;
@@ -586,6 +588,9 @@ void Controller::openBook(const QString &id) {
     clearAudio();
     resetNarration();
     m_prefetchedPages.clear();
+    m_inflightPages.clear();
+    if (m_pageImageCache)
+        m_pageImageCache->clear();
     m_jumpStack.clear();
     emit jumpHistoryChanged();
     if (!m_annotations.isEmpty()) {
@@ -1903,13 +1908,25 @@ void Controller::setPageImageUrl(const QUrl &url) {
         prefetchAdjacentPages(page());
 }
 
-QUrl Controller::fastPageImageUrl() const {
-    if (m_imageProviderRegistered && m_format == QStringLiteral("pdf") && !m_bookId.isEmpty()) {
-        const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
-            .arg(m_bookId).arg(page()).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
+QString Controller::cacheKeyFor(int pageNum) const {
+    return QStringLiteral("%1/%2/%3/%4")
+        .arg(m_bookId).arg(pageNum).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
+}
+
+QUrl Controller::pageImageUrlFor(int pageNum) const {
+    if (pageNum < 1 || m_bookId.isEmpty())
+        return {};
+    if (m_imageProviderRegistered && m_format == QStringLiteral("pdf")) {
+        const QString cacheKey = cacheKeyFor(pageNum);
         if (m_pageImageCache && m_pageImageCache->contains(cacheKey))
             return QUrl(QStringLiteral("image://lumbrepage/") + cacheKey);
     }
+    return pageUrlFor(pageNum);
+}
+
+QUrl Controller::fastPageImageUrl() const {
+    if (m_format == QStringLiteral("pdf") && !m_bookId.isEmpty())
+        return pageImageUrlFor(page());
     return m_pageImageUrl;
 }
 
@@ -1925,13 +1942,44 @@ void Controller::clearAnswer() {
 }
 
 void Controller::nextPage() {
-    if (page() < m_pages)
-        goToPage(page() + 1);
+    const int cur = page();
+    if (cur >= m_pages)
+        return;
+    if (m_spreadMode && m_format == QStringLiteral("pdf") && !m_textView) {
+        if (cur <= 1) {
+            goToPage(2);
+            return;
+        }
+        const int spreadLeft = (cur % 2 == 0) ? cur : cur - 1;
+        const int target = spreadLeft + 2;
+        if (target <= m_pages)
+            goToPage(target);
+        return;
+    }
+    goToPage(cur + 1);
 }
 
 void Controller::previousPage() {
-    if (page() > 1)
-        goToPage(page() - 1);
+    const int cur = page();
+    if (cur <= 1)
+        return;
+    if (m_spreadMode && m_format == QStringLiteral("pdf") && !m_textView) {
+        const int spreadLeft = (cur % 2 == 0) ? cur : cur - 1;
+        const int target = (spreadLeft <= 2) ? 1 : spreadLeft - 2;
+        goToPage(target);
+        return;
+    }
+    goToPage(cur - 1);
+}
+
+void Controller::setSpreadMode(bool enabled) {
+    if (m_spreadMode == enabled)
+        return;
+    m_spreadMode = enabled;
+    readerSettings().setValue(QStringLiteral("spreadMode"), m_spreadMode);
+    emit spreadModeChanged();
+    if (m_spreadMode && m_ready && m_format == QStringLiteral("pdf") && !m_bookId.isEmpty())
+        prefetchAdjacentPages(page());
 }
 
 QUrl Controller::pageUrlFor(int pageNum) const {
@@ -1952,6 +2000,7 @@ void Controller::refreshCurrentPageUrl() {
     if (m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
         return;
     m_prefetchedPages.clear();
+    m_inflightPages.clear();
     if (m_pageImageCache)
         m_pageImageCache->clear();
     const QUrl url = pageUrlFor(page());
@@ -2175,30 +2224,57 @@ void Controller::searchMemory(const QString &query) {
 }
 
 void Controller::prefetchAdjacentPages(int currentPage) {
-    if (!m_ready || m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
+    if (!m_ready || m_format != QStringLiteral("pdf") || m_bookId.isEmpty() || !m_pageImageCache)
         return;
-    for (int target : {currentPage, currentPage + 1, currentPage + 2, currentPage - 1, currentPage - 2}) {
+    const QList<int> targets = m_spreadMode
+        ? QList<int>{currentPage, currentPage + 1, currentPage + 2, currentPage + 3, currentPage - 1, currentPage - 2}
+        : QList<int>{currentPage, currentPage + 1, currentPage + 2, currentPage - 1, currentPage - 2};
+    const quint64 gen = m_pageImageCache->currentGeneration();
+    for (int target : targets) {
         if (target < 1 || target > m_pages || m_prefetchedPages.contains(target))
             continue;
-        m_prefetchedPages.insert(target);
+        const QString cacheKey = cacheKeyFor(target);
+        if (m_inflightPages.contains(cacheKey) || m_pageImageCache->contains(cacheKey))
+            continue;
+        m_inflightPages.insert(cacheKey);
         const QUrl url = pageUrlFor(target);
-        const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
-            .arg(m_bookId).arg(target).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
         QNetworkRequest request(url);
         request.setPriority(QNetworkRequest::LowPriority);
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
         request.setTransferTimeout(15000);
         QNetworkReply *reply = m_network->get(request);
-        connect(reply, &QNetworkReply::finished, this, [reply, cacheKey, cache = m_pageImageCache] {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, cacheKey, cache = m_pageImageCache, gen, target] {
             reply->deleteLater();
-            if (reply->error() != QNetworkReply::NoError || !cache)
+            if (!cache || gen != cache->currentGeneration())
                 return;
+            if (reply->error() != QNetworkReply::NoError) {
+                m_inflightPages.remove(cacheKey);
+                return;
+            }
             const QByteArray bytes = reply->readAll();
-            (void)QtConcurrent::run([bytes, cacheKey, cache] {
-                QImage img;
-                if (img.loadFromData(bytes, "PNG"))
-                    cache->insert(cacheKey, img);
+            auto *watcher = new QFutureWatcher<bool>(this);
+            connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, cacheKey, cache, gen, target] {
+                const bool inserted = watcher->result();
+                watcher->deleteLater();
+                if (!cache || gen != cache->currentGeneration())
+                    return;
+                m_inflightPages.remove(cacheKey);
+                if (inserted) {
+                    m_prefetchedPages.insert(target);
+                    const int cur = page();
+                    const bool isSpreadSibling = m_spreadMode
+                        && ((cur >= 2 && cur % 2 == 0 && target == cur + 1)
+                            || (cur >= 3 && cur % 2 == 1 && target == cur - 1));
+                    if (target == cur || isSpreadSibling)
+                        emit pageImageUrlChanged();
+                }
             });
+            watcher->setFuture(QtConcurrent::run([bytes, cacheKey, cache, gen] {
+                QImage img;
+                if (!img.loadFromData(bytes, "PNG"))
+                    return false;
+                return cache->insertForGeneration(cacheKey, img, gen);
+            }));
         });
     }
 }
@@ -2357,6 +2433,76 @@ void Controller::addAnnotation(const QString &note, const QString &color) {
             return;
         if (reply->error() != QNetworkReply::NoError) {
             setError(tr("No se pudo guardar la nota."));
+            return;
+        }
+        refreshAnnotations();
+    });
+}
+
+void Controller::updateAnnotation(const QString &id, const QString &note, const QString &color) {
+    if (!m_ready || m_bookId.isEmpty() || id.isEmpty())
+        return;
+    const QString book = m_bookId;
+    const QString trimmedNote = note.trimmed();
+    const QString safeColor = color.isEmpty() ? QStringLiteral("yellow") : color;
+    const QVariantList previous = m_annotations;
+    QVariantList updated;
+    updated.reserve(m_annotations.size());
+    bool found = false;
+    for (const QVariant &entry : m_annotations) {
+        QVariantMap map = entry.toMap();
+        if (map.value(QStringLiteral("id")).toString() == id) {
+            map.insert(QStringLiteral("note"), trimmedNote);
+            map.insert(QStringLiteral("color"), safeColor);
+            found = true;
+        }
+        updated.append(map);
+    }
+    if (found) {
+        m_annotations = updated;
+        emit annotationsChanged();
+    }
+    const QString path = QStringLiteral("/books/%1/annotations/%2")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)),
+             QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QByteArray payload = QJsonDocument(QJsonObject{
+        {QStringLiteral("note"), trimmedNote},
+        {QStringLiteral("color"), safeColor}
+    }).toJson(QJsonDocument::Compact);
+    QNetworkReply *reply = m_network->sendCustomRequest(request, QByteArrayLiteral("PATCH"), payload);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, id, previous, found] {
+        reply->deleteLater();
+        if (!m_ready || book != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            if (found) {
+                m_annotations = previous;
+                emit annotationsChanged();
+            }
+            setError(tr("No se pudo actualizar la nota."));
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+        if (obj.contains(QStringLiteral("id"))) {
+            QVariantList merged;
+            merged.reserve(m_annotations.size());
+            bool replaced = false;
+            for (const QVariant &entry : m_annotations) {
+                if (entry.toMap().value(QStringLiteral("id")).toString() == id) {
+                    merged.append(obj.toVariantMap());
+                    replaced = true;
+                } else {
+                    merged.append(entry);
+                }
+            }
+            if (replaced && merged != m_annotations) {
+                m_annotations = merged;
+                emit annotationsChanged();
+            }
             return;
         }
         refreshAnnotations();

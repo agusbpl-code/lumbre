@@ -161,7 +161,12 @@ public:
     QList<int> requestedPages;
     int nextAnnotationId = 1;
     int annotationsPosts = 0;
+    int annotationsPatches = 0;
     int annotationsDeletes = 0;
+    bool rejectAnnotationPatch = false;
+    QByteArray lastAnnotationPatchBody;
+    QByteArray lastAnnotationPatchPath;
+    QByteArray statsGetPayload = R"({"streak_days":0,"today_seconds":0,"total_books":0,"daily":[]})";
     int statsPosts = 0;
     QJsonObject lastStatsPayload;
     int importPosts = 0;
@@ -231,6 +236,34 @@ private:
                 annotationsList.append(item);
                 payload = QJsonDocument(item).toJson(QJsonDocument::Compact);
                 status = "201 Created";
+            } else if (method == "PATCH") {
+                ++annotationsPatches;
+                lastAnnotationPatchPath = path;
+                lastAnnotationPatchBody = body;
+                if (rejectAnnotationPatch) {
+                    payload = R"({"error":"patch failed"})";
+                    status = "500 Internal Server Error";
+                } else {
+                    const QString patchId = QString::fromUtf8(path.split('/').last());
+                    const QJsonObject patch = QJsonDocument::fromJson(body).object();
+                    QJsonObject updatedObj;
+                    QJsonArray replaced;
+                    for (const QJsonValue &v : annotationsList) {
+                        QJsonObject obj = v.toObject();
+                        if (obj.value(QStringLiteral("id")).toString() == patchId) {
+                            if (patch.contains(QStringLiteral("note")))
+                                obj.insert(QStringLiteral("note"), patch.value(QStringLiteral("note")));
+                            if (patch.contains(QStringLiteral("color")))
+                                obj.insert(QStringLiteral("color"), patch.value(QStringLiteral("color")));
+                            if (patch.contains(QStringLiteral("quote")))
+                                obj.insert(QStringLiteral("quote"), patch.value(QStringLiteral("quote")));
+                            updatedObj = obj;
+                        }
+                        replaced.append(obj);
+                    }
+                    annotationsList = replaced;
+                    payload = QJsonDocument(updatedObj).toJson(QJsonDocument::Compact);
+                }
             } else if (method == "DELETE") {
                 ++annotationsDeletes;
                 const QString delId = QString::fromUtf8(path.split('/').last());
@@ -317,10 +350,14 @@ private:
             payload = QJsonDocument(QJsonObject{
                 {QStringLiteral("results"), memoryHits}
             }).toJson(QJsonDocument::Compact);
-        } else if (path == "/api/sync/stats") {
-            ++statsPosts;
-            lastStatsPayload = QJsonDocument::fromJson(body).object();
-            payload = R"({"device":"pc-qt6","books_upserted":1,"events_added":0})";
+        } else if (path.startsWith("/api/sync/stats")) {
+            if (method == "POST") {
+                ++statsPosts;
+                lastStatsPayload = QJsonDocument::fromJson(body).object();
+                payload = R"({"device":"pc-qt6","books_upserted":1,"events_added":0})";
+            } else {
+                payload = statsGetPayload;
+            }
         } else if (path == "/import") {
             ++importPosts;
             lastImportName = header(head, "x-book-name");
@@ -2696,6 +2733,205 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
         QTRY_VERIFY_WITH_TIMEOUT(question->hasActiveFocus(), 3000);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void pageImageCacheRejectsStaleGenerationAfterClear() {
+        PageImageCache cache(1024 * 1024);
+        QImage img(16, 16, QImage::Format_ARGB32);
+        img.fill(Qt::red);
+
+        const quint64 gen0 = cache.currentGeneration();
+        QVERIFY(cache.insertForGeneration(QStringLiteral("b1/1/0/0"), img, gen0));
+        QVERIFY(cache.contains(QStringLiteral("b1/1/0/0")));
+
+        // Verify provider fast path returns exact size without scaling.
+        PageImageProvider provider(&cache);
+        QSize outSize;
+        const QImage hit = provider.requestImage(QStringLiteral("b1/1/0/0"), &outSize, QSize(16, 16));
+        QCOMPARE(outSize, QSize(16, 16));
+        QCOMPARE(hit.size(), QSize(16, 16));
+        QCOMPARE(hit.cacheKey(), img.cacheKey());
+
+        cache.clear();
+        QVERIFY(cache.currentGeneration() > gen0);
+        QCOMPARE(cache.count(), 0);
+
+        // Stale generation insert must be rejected.
+        QVERIFY(!cache.insertForGeneration(QStringLiteral("b1/2/0/0"), img, gen0));
+        QVERIFY(!cache.contains(QStringLiteral("b1/2/0/0")));
+        QCOMPARE(cache.count(), 0);
+
+        // Current generation insert must succeed.
+        const quint64 gen1 = cache.currentGeneration();
+        QVERIFY(cache.insertForGeneration(QStringLiteral("b2/1/0/0"), img, gen1));
+        QVERIFY(cache.contains(QStringLiteral("b2/1/0/0")));
+        QCOMPARE(cache.count(), 1);
+    }
+
+    void spreadModePersistsStepsWithCoverOffsetAndRendersTwoPages() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.book = QJsonDocument(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Libro PDF")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 6},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Portada")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Página 2")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Página 3")}},
+                QJsonObject{{QStringLiteral("page"), 4}, {QStringLiteral("text"), QStringLiteral("Página 4")}},
+                QJsonObject{{QStringLiteral("page"), 5}, {QStringLiteral("text"), QStringLiteral("Página 5")}},
+                QJsonObject{{QStringLiteral("page"), 6}, {QStringLiteral("text"), QStringLiteral("Página 6")}},
+            }}
+        }).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1000, 700);
+        QTRY_COMPARE(window->width(), 1000);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 6, 3000);
+        QVERIFY(!controller.spreadMode());
+
+        // Toggle via 'S' shortcut.
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.spreadMode(), 3000);
+
+        // Cover offset: page 1 shown alone (right frame hidden).
+        auto *rightFrame = item(window->contentItem(), QStringLiteral("pageFrameRight"));
+        QVERIFY(rightFrame);
+        QVERIFY(!rightFrame->isVisible());
+
+        // Prefetch includes page+1..page+3 (2, 3, 4).
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(2), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(3), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(4), 3000);
+
+        // Cover-offset stepping forward: 1 -> 2 -> 4 -> 6 -> (stay at 6).
+        controller.nextPage();
+        QCOMPARE(controller.page(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(rightFrame->isVisible(), 3000);
+        QVERIFY(controller.pageImageUrlFor(2).toString().contains(QStringLiteral("/page/2")));
+        QVERIFY(controller.pageImageUrlFor(3).toString().contains(QStringLiteral("/page/3")));
+
+        controller.nextPage();
+        QCOMPARE(controller.page(), 4);
+        controller.nextPage();
+        QCOMPARE(controller.page(), 6);
+        QTRY_VERIFY_WITH_TIMEOUT(!rightFrame->isVisible(), 3000);
+        controller.nextPage();
+        QCOMPARE(controller.page(), 6);
+
+        // Stepping backward: 6 -> 4 -> 2 -> 1 -> (stay at 1).
+        controller.previousPage();
+        QCOMPARE(controller.page(), 4);
+        controller.previousPage();
+        QCOMPARE(controller.page(), 2);
+        controller.previousPage();
+        QCOMPARE(controller.page(), 1);
+        controller.previousPage();
+        QCOMPARE(controller.page(), 1);
+
+        // Verify persistence in QSettings.
+        {
+            Controller restored;
+            QVERIFY(restored.spreadMode());
+            restored.setSpreadMode(false);
+            QVERIFY(!restored.spreadMode());
+        }
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void updateAnnotationPatchesAndRollsBackOnError() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.annotationsList = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("ann-1")},
+                        {QStringLiteral("fragment_idx"), 0},
+                        {QStringLiteral("page"), 1},
+                        {QStringLiteral("quote"), QStringLiteral("Primera frase de prueba.")},
+                        {QStringLiteral("note"), QStringLiteral("Original")},
+                        {QStringLiteral("color"), QStringLiteral("yellow")}}
+        };
+        service.statsGetPayload = QJsonDocument(QJsonObject{
+            {QStringLiteral("streak_days"), 4},
+            {QStringLiteral("today_seconds"), 600},
+            {QStringLiteral("total_books"), 2},
+            {QStringLiteral("daily"), QJsonArray{
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-23")}, {QStringLiteral("seconds"), 0}, {QStringLiteral("pages"), 0}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-24")}, {QStringLiteral("seconds"), 300}, {QStringLiteral("pages"), 2}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-25")}, {QStringLiteral("seconds"), 120}, {QStringLiteral("pages"), 1}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-26")}, {QStringLiteral("seconds"), 420}, {QStringLiteral("pages"), 3}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-27")}, {QStringLiteral("seconds"), 900}, {QStringLiteral("pages"), 6}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-28")}, {QStringLiteral("seconds"), 180}, {QStringLiteral("pages"), 1}},
+                QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-12-29")}, {QStringLiteral("seconds"), 600}, {QStringLiteral("pages"), 4}},
+            }}
+        }).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+
+        // Optimistic PATCH succeeds and updates note + orange color.
+        controller.updateAnnotation(QStringLiteral("ann-1"), QStringLiteral("Editada"), QStringLiteral("orange"));
+        QCOMPARE(controller.annotations().at(0).toMap().value(QStringLiteral("note")).toString(),
+                 QStringLiteral("Editada"));
+        QCOMPARE(controller.annotations().at(0).toMap().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("orange"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPatches, 1, 3000);
+        QCOMPARE(service.lastAnnotationPatchPath, QByteArray("/books/demo/annotations/ann-1"));
+        const QJsonObject patchObj = QJsonDocument::fromJson(service.lastAnnotationPatchBody).object();
+        QCOMPARE(patchObj.value(QStringLiteral("note")).toString(), QStringLiteral("Editada"));
+        QCOMPARE(patchObj.value(QStringLiteral("color")).toString(), QStringLiteral("orange"));
+
+        // Failing PATCH rolls back optimistic change and sets error.
+        service.rejectAnnotationPatch = true;
+        controller.updateAnnotation(QStringLiteral("ann-1"), QStringLiteral("Mal cambio"), QStringLiteral("pink"));
+        QCOMPARE(controller.annotations().at(0).toMap().value(QStringLiteral("note")).toString(),
+                 QStringLiteral("Mal cambio"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPatches, 2, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            controller.annotations().at(0).toMap().value(QStringLiteral("note")).toString(),
+            QStringLiteral("Editada"), 3000);
+        QCOMPARE(controller.annotations().at(0).toMap().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("orange"));
+        QVERIFY(!controller.error().isEmpty());
+
+        // Verify Sync tab 7-day streak bar renders all 7 days.
+        window->setProperty("studyOpen", true);
+        window->setProperty("studyTab", 3);
+        controller.refreshSyncPanel();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.readingStats().value(QStringLiteral("daily")).toList().size(), 7, 3000);
+        auto *streakBar = item(window->contentItem(), QStringLiteral("streakBar"));
+        QVERIFY(streakBar);
+        QTRY_VERIFY_WITH_TIMEOUT(streakBar->isVisible(), 3000);
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();

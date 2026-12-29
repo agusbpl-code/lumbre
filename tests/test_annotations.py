@@ -136,6 +136,53 @@ class AnnotationsTests(unittest.TestCase):
         self.assertIn('**Nota:** Idea central', md)
         self.assertIn('`#2` · Cian #cian · #agente', md)
 
+    def test_update_annotation_and_validation(self):
+        book_id = 'c' * 64
+        created = annotations.create_annotation(
+            self.conn, book_id, fragment_idx=0, page=2,
+            quote='Cita original.', note='Nota inicial', color='yellow', source='user',
+        )
+        self.conn.commit()
+
+        # Partial update: note and color (Spanish alias), quote untouched
+        updated = annotations.update_annotation(
+            self.conn, book_id, created['id'],
+            note='  Nota editada  ', color='verde',
+        )
+        self.conn.commit()
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated['note'], 'Nota editada')
+        self.assertEqual(updated['color'], 'green')
+        self.assertEqual(updated['quote'], 'Cita original.')
+
+        # Quote trimming and 4000-char bound; unknown color preserves existing color
+        long_note = 'n' * 5000
+        long_quote = 'q' * 5000
+        bounded = annotations.update_annotation(
+            self.conn, book_id, created['id'],
+            note=long_note, quote=long_quote, color='color-inexistente',
+        )
+        self.conn.commit()
+        self.assertEqual(len(bounded['note']), 4000)
+        self.assertEqual(len(bounded['quote']), 4000)
+        self.assertEqual(bounded['color'], 'green')
+
+        # Missing or wrong book_id returns None
+        self.assertIsNone(annotations.update_annotation(self.conn, 'd' * 64, created['id'], note='x'))
+        self.assertIsNone(annotations.update_annotation(self.conn, book_id, '0' * 32, note='x'))
+
+        # Non-string note/quote raises ValueError
+        with self.assertRaises(ValueError):
+            annotations.update_annotation(self.conn, book_id, created['id'], note=123)
+        with self.assertRaises(ValueError):
+            annotations.update_annotation(self.conn, book_id, created['id'], quote=['no'])
+
+        # If schema includes updated_at column, it gets populated and returned
+        self.conn.execute('ALTER TABLE annotations ADD COLUMN updated_at TEXT')
+        with_ts = annotations.update_annotation(self.conn, book_id, created['id'], note='con ts')
+        self.assertIn('updated_at', with_ts)
+        self.assertTrue(with_ts['updated_at'])
+
 
 if __name__ == '__main__':
     unittest.main()

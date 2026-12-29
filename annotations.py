@@ -34,7 +34,7 @@ def _row_to_dict(row):
             rect = json.loads(rect_json)
         except (TypeError, ValueError):
             rect = None
-    return {
+    item = {
         'id': row['id'],
         'book_id': row['book_id'],
         'fragment_idx': row['fragment_idx'],
@@ -47,6 +47,14 @@ def _row_to_dict(row):
         'source': row['source'],
         'created_at': row['created_at'],
     }
+    if 'updated_at' in row.keys():
+        item['updated_at'] = row['updated_at']
+    return item
+
+
+def _has_updated_at_column(conn):
+    cols = conn.execute('PRAGMA table_info(annotations)').fetchall()
+    return any(col[1] == 'updated_at' for col in cols)
 
 
 def list_annotations(conn, book_id):
@@ -135,6 +143,63 @@ def create_annotation(
         (annotation_id,),
     ).fetchone()
     return _row_to_dict(row)
+
+
+def update_annotation(conn, book_id, annotation_id, *, note=None, color=None, quote=None):
+    """Update note, color, and/or quote for an existing annotation. Returns updated dict or None."""
+    if not isinstance(book_id, str) or not book_id.strip():
+        return None
+    if not isinstance(annotation_id, str) or not annotation_id.strip():
+        return None
+
+    has_updated_at = _has_updated_at_column(conn)
+    select_cols = 'id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at'
+    if has_updated_at:
+        select_cols += ', updated_at'
+
+    existing = conn.execute(
+        f'SELECT {select_cols} FROM annotations WHERE id = ? AND book_id = ?',
+        (annotation_id, book_id),
+    ).fetchone()
+    if existing is None:
+        return None
+
+    updates = []
+    params = []
+
+    if note is not None:
+        if not isinstance(note, str):
+            raise ValueError('La nota debe ser texto.')
+        updates.append('note = ?')
+        params.append(note.strip()[:4000])
+
+    if color is not None:
+        normalized_color = normalize_color(color, default=existing['color'])
+        updates.append('color = ?')
+        params.append(normalized_color)
+
+    if quote is not None:
+        if not isinstance(quote, str):
+            raise ValueError('La cita debe ser texto.')
+        updates.append('quote = ?')
+        params.append(quote.strip()[:4000])
+
+    if updates:
+        if has_updated_at:
+            updated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            updates.append('updated_at = ?')
+            params.append(updated_at)
+        params.extend((annotation_id, book_id))
+        conn.execute(
+            f"UPDATE annotations SET {', '.join(updates)} WHERE id = ? AND book_id = ?",
+            params,
+        )
+
+    row = conn.execute(
+        f'SELECT {select_cols} FROM annotations WHERE id = ? AND book_id = ?',
+        (annotation_id, book_id),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
 
 
 def delete_annotation(conn, book_id, annotation_id):

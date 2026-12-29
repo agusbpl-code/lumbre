@@ -22,7 +22,7 @@ class LauncherTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = sock.getsockname()[1]
-        for name in ('actions.py', 'annotations.py', 'books.py', 'chatgpt.py', 'db.py', 'memory.py', 'narration.py', 'notebooks.py', 'opds.py', 'providers.py', 'shelf.py', 'stats.py', 'voice.py'):
+        for name in ('actions.py', 'annotations.py', 'backup.py', 'books.py', 'chatgpt.py', 'db.py', 'memory.py', 'narration.py', 'notebooks.py', 'opds.py', 'providers.py', 'shelf.py', 'stats.py', 'voice.py'):
             shutil.copy2(ROOT / name, self.root)
         for name in ('app.py', 'lector'):
             (self.root / name).write_text((ROOT / name).read_text().replace('8765', str(self.port)))

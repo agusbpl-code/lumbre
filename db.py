@@ -1,4 +1,5 @@
 """Thread-safe SQLite WAL connection pool, schema migrations, and FTS5 search."""
+import itertools
 import json
 import re
 import sqlite3
@@ -342,26 +343,36 @@ def _fts_query(raw_query):
     return ' AND '.join(parts)
 
 
-def index_book_fragments(conn, book_id, fragments):
+def index_book_fragments(conn, book_id, fragments, *, batch_size=500):
     """Replace FTS5 index entries for `book_id` with `fragments`.
 
     `fragments` is an iterable of dicts with `text` and optional `page` keys
     (matching `books.extract(...)['parts']`).
     """
-    rows = []
-    for idx, part in enumerate(fragments or ()):
-        text = part.get('text', '') if isinstance(part, dict) else str(part)
-        if not text:
-            continue
-        page = part.get('page') if isinstance(part, dict) else None
-        rows.append((book_id, idx, page, text))
-    conn.execute('DELETE FROM fragments_fts WHERE book_id = ?', (book_id,))
-    if rows:
+    if is_book_indexed(conn, book_id):
+        conn.execute('DELETE FROM fragments_fts WHERE book_id = ?', (book_id,))
+
+    def _iter_rows():
+        for idx, part in enumerate(fragments or ()):
+            text = part.get('text', '') if isinstance(part, dict) else str(part)
+            if not text:
+                continue
+            page = part.get('page') if isinstance(part, dict) else None
+            yield (book_id, idx, page, text)
+
+    chunk_size = max(1, int(batch_size or 500))
+    rows_iter = _iter_rows()
+    total = 0
+    while True:
+        batch = list(itertools.islice(rows_iter, chunk_size))
+        if not batch:
+            break
         conn.executemany(
             'INSERT INTO fragments_fts (book_id, fragment_idx, page, text) VALUES (?, ?, ?, ?)',
-            rows,
+            batch,
         )
-    return len(rows)
+        total += len(batch)
+    return total
 
 
 def is_book_indexed(conn, book_id):

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -26,6 +27,7 @@ from urllib.request import Request, urlopen
 
 import actions as action_router
 import annotations as annotation_store
+import backup as backup_mod
 import books as books_mod
 import db as db_mod
 import memory as memory_mod
@@ -146,6 +148,10 @@ _CATALOG_CACHE = {}
 _CATALOG_CACHE_LOCK = threading.Lock()
 _STATUS_DISK_CACHE = {}
 _STATUS_DISK_TTL = 5.0
+_PAGE_ETAG_CACHE = OrderedDict()
+_PAGE_ETAG_CACHE_LOCK = threading.Lock()
+_PAGE_ETAG_CACHE_MAX = 512
+_MAX_RESTORE_BYTES = 256 * 1024 * 1024
 
 
 def _reading_percent(position, parts_count):
@@ -197,16 +203,61 @@ def _status_disk_counts():
     return books_disk, notebooks_count
 
 
+def _normalize_etag(token):
+    t = (token or '').strip()
+    if t.startswith('W/'):
+        t = t[2:].strip()
+    return t
+
+
+def _etag_matches(header, etag):
+    if not header or not etag:
+        return False
+    target = _normalize_etag(etag)
+    if not target:
+        return False
+    for part in header.split(','):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        if candidate == '*':
+            return True
+        if _normalize_etag(candidate) == target:
+            return True
+    return False
+
+
+def _get_page_etag(cache_key, png):
+    with _PAGE_ETAG_CACHE_LOCK:
+        etag = _PAGE_ETAG_CACHE.get(cache_key)
+        if etag is not None:
+            _PAGE_ETAG_CACHE.move_to_end(cache_key)
+            return etag
+    etag = f'"{hashlib.sha256(png).hexdigest()[:16]}"'
+    with _PAGE_ETAG_CACHE_LOCK:
+        _PAGE_ETAG_CACHE[cache_key] = etag
+        _PAGE_ETAG_CACHE.move_to_end(cache_key)
+        while len(_PAGE_ETAG_CACHE) > _PAGE_ETAG_CACHE_MAX:
+            _PAGE_ETAG_CACHE.popitem(last=False)
+    return etag
+
+
+def _clear_page_etag_cache():
+    with _PAGE_ETAG_CACHE_LOCK:
+        _PAGE_ETAG_CACHE.clear()
+
+
 def _read_static_cached(file: Path):
     key = str(file)
     st = file.stat()
     cached = _STATIC_CACHE.get(key)
     if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2], cached[3]
+        return cached[2], cached[3], cached[4]
     raw = file.read_bytes()
+    raw_gzip = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
     etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    _STATIC_CACHE[key] = (st.st_mtime_ns, st.st_size, raw, etag)
-    return raw, etag
+    _STATIC_CACHE[key] = (st.st_mtime_ns, st.st_size, raw, raw_gzip, etag)
+    return raw, raw_gzip, etag
 
 
 def _schedule_fts_index(identifier, parts):
@@ -560,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
         data, mime = cover
         etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
         cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
-        if self.headers.get('If-None-Match') == etag:
+        if _etag_matches(self.headers.get('If-None-Match'), etag):
             return self.output(b'', mime, status=304, headers=cache_headers)
         return self.output(data, mime, headers=cache_headers)
 
@@ -582,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
             or base_mime.startswith('text/')
         )
         accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
-        if status != 304 and len(body) >= 1024 and compressible and 'gzip' in accept_encoding:
+        if status != 304 and 'Content-Encoding' not in extra and len(body) >= 1024 and compressible and 'gzip' in accept_encoding:
             body = gzip.compress(body, compresslevel=5)
             extra['Content-Encoding'] = 'gzip'
             extra['Vary'] = 'Accept-Encoding'
@@ -648,6 +699,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.dispatch('POST')
 
+    def do_PATCH(self):
+        self.dispatch('PATCH')
+
     def do_DELETE(self):
         self.dispatch('DELETE')
 
@@ -688,12 +742,12 @@ class Handler(BaseHTTPRequestHandler):
             if hub_mode:
                 if not host:
                     return self.output({'error': 'Host inválido.'}, status=403)
-                if method in ('POST', 'DELETE') and req_origin is not None and req_origin != f'http://{host}':
+                if method in ('POST', 'PATCH', 'DELETE') and req_origin is not None and req_origin != f'http://{host}':
                     return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
             else:
                 if host != expected_origin.removeprefix('http://'):
                     return self.output({'error': 'Servidor local.'}, status=403)
-                if method in ('POST', 'DELETE'):
+                if method in ('POST', 'PATCH', 'DELETE'):
                     if is_sync_or_opds and req_origin is None:
                         pass
                     elif req_origin != expected_origin:
@@ -710,6 +764,52 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, path, method):
         query = parse_qs(urlsplit(self.path).query)
+
+        # ---- PATCH routes ----
+        if method == 'PATCH':
+            patch_match = _RE_ANN_ITEM.fullmatch(path)
+            if patch_match:
+                identifier, aid = patch_match.groups()
+                data = self.read_json()
+                note = data['note'] if 'note' in data else None
+                color = data['color'] if 'color' in data else None
+                quote = data['quote'] if 'quote' in data else None
+                with database() as conn:
+                    prev = conn.execute(
+                        'SELECT note, color, quote FROM annotations WHERE id = ? AND book_id = ?',
+                        (aid, identifier),
+                    ).fetchone()
+                    if not prev:
+                        return self.output({'error': 'No se encontró la anotación.'}, status=404)
+                    updated = annotation_store.update_annotation(
+                        conn,
+                        identifier,
+                        aid,
+                        note=note,
+                        color=color,
+                        quote=quote,
+                    )
+                    if updated is None:
+                        return self.output({'error': 'No se encontró la anotación.'}, status=404)
+                    _record_undo(
+                        conn,
+                        identifier,
+                        'update_annotation',
+                        {
+                            'annotation_id': aid,
+                            'prev': {
+                                'note': prev['note'],
+                                'color': prev['color'],
+                                'quote': prev['quote'],
+                            },
+                        },
+                    )
+                    try:
+                        _sync_book_notebook_safe(conn, identifier, read_book(identifier).get('title', identifier))
+                    except ValueError:
+                        pass
+                return self.output(updated, status=200)
+            return self.output({'error': 'Ruta desconocida.'}, status=404)
 
         # ---- DELETE routes ----
         if method == 'DELETE':
@@ -740,19 +840,45 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'GET':
             if path in STATIC:
                 file = WEB / STATIC[path]
-                raw, etag = _read_static_cached(file)
+                raw, raw_gzip, etag = _read_static_cached(file)
                 mime = mimetypes.guess_type(file.name)[0] or 'text/javascript'
                 cache_headers = {'ETag': etag, 'Cache-Control': 'private, no-cache'}
-                if self.headers.get('If-None-Match') == etag:
+                if _etag_matches(self.headers.get('If-None-Match'), etag):
                     return self.output(b'', mime, status=304, headers=cache_headers)
+                accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
+                if raw_gzip is not None and 'gzip' in accept_encoding:
+                    cache_headers['Content-Encoding'] = 'gzip'
+                    cache_headers['Vary'] = 'Accept-Encoding'
+                    return self.output(raw_gzip, mime, headers=cache_headers)
                 return self.output(raw, mime, headers=cache_headers)
             if path == '/config':
                 return self.output(self._config_payload())
+            if path == '/api/backup':
+                inc_raw = (query.get('include_books', ['0'])[0] or '0').strip().lower()
+                include_books = inc_raw in ('1', 'true', 'yes', 'si')
+                zip_path = backup_mod.create_backup_zip(
+                    DB_PATH,
+                    MEMORY_DIR,
+                    NOTEBOOKS_DIR,
+                    LIBRARY,
+                    include_books=include_books,
+                )
+                try:
+                    return self.stream_file(
+                        zip_path,
+                        'application/zip',
+                        headers={'Content-Disposition': 'attachment; filename="lumbre-backup.zip"'},
+                    )
+                finally:
+                    try:
+                        zip_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if path == '/api/status':
                 books_disk, notebooks_count = _status_disk_counts()
                 with database() as conn:
                     mem_count = conn.execute('SELECT COUNT(*) FROM memory_entries').fetchone()[0]
-                    dev_count = len(stats_mod.list_devices(conn))
+                    dev_count = conn.execute('SELECT COUNT(*) FROM sync_devices').fetchone()[0]
                     latest_mem_seq = memory_mod.latest_seq(conn)
                 return self.output({
                     'ok': True,
@@ -948,10 +1074,10 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         scale = 1500
                     png = render_pdf(identifier, page_num, dpi=scale, fmt=fmt, crop=crop)
-                    etag = f'"{hashlib.sha256(png).hexdigest()[:16]}"'
+                    etag = _get_page_etag((identifier, page_num, scale, fmt, crop), png)
                     cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
                     _prefetch_adjacent_pages(identifier, page_num, book['pages'], dpi=scale, fmt=fmt, crop=crop)
-                    if self.headers.get('If-None-Match') == etag:
+                    if _etag_matches(self.headers.get('If-None-Match'), etag):
                         return self.output(b'', 'image/png', status=304, headers=cache_headers)
                     return self.output(png, 'image/png', headers=cache_headers)
                 with database() as conn:
@@ -985,6 +1111,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.output(dict(url=self.server.auth.start(f'http://127.0.0.1:{self.server.server_port}/auth/callback')))
         if path == '/auth/logout':
             return self.output(dict(revoked=self.server.auth.logout()))
+        if path == '/api/restore':
+            content_type = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if content_type not in ('', 'application/zip', 'application/x-zip-compressed'):
+                raise ValueError('Se esperaba Content-Type: application/zip.')
+            raw_zip = self.body(_MAX_RESTORE_BYTES)
+            db_mod.close_all(DB_PATH)
+            result = backup_mod.restore_backup_zip(raw_zip, DB_PATH, MEMORY_DIR, NOTEBOOKS_DIR, LIBRARY)
+            db_mod.initialize(DB_PATH)
+            with database() as conn:
+                memory_mod.sync_from_disk(conn, MEMORY_DIR)
+            _invalidate_catalog_cache()
+            _invalidate_status_disk_cache()
+            read_book.cache_clear()
+            book_pdf.cache_clear()
+            _clear_page_etag_cache()
+            return self.output(result, status=200)
         if path == '/import':
             data = self.body(50 * 1024 * 1024)
             name = unquote(self.headers.get('X-Book-Name', ''))
@@ -1284,10 +1426,29 @@ class Handler(BaseHTTPRequestHandler):
                                 'SELECT id, book_id, action_type, undo_json FROM action_history ORDER BY id DESC LIMIT 1'
                             ).fetchone()
                             if last:
+                                target_bid, act_type = last[1], last[2]
                                 payload = json.loads(last[3] or '{}')
-                                if last[2] == 'create_annotation' and payload.get('annotation_id'):
-                                    annotation_store.delete_annotation(conn, last[1], payload['annotation_id'])
-                                elif last[2] == 'set_speed' and 'rate' in payload:
+                                if act_type == 'create_annotation' and payload.get('annotation_id'):
+                                    annotation_store.delete_annotation(conn, target_bid, payload['annotation_id'])
+                                    try:
+                                        _sync_book_notebook_safe(conn, target_bid, read_book(target_bid).get('title', target_bid))
+                                    except ValueError:
+                                        pass
+                                elif act_type == 'update_annotation' and payload.get('annotation_id'):
+                                    prev = payload.get('prev') or {}
+                                    annotation_store.update_annotation(
+                                        conn,
+                                        target_bid,
+                                        payload['annotation_id'],
+                                        note=prev.get('note'),
+                                        color=prev.get('color'),
+                                        quote=prev.get('quote'),
+                                    )
+                                    try:
+                                        _sync_book_notebook_safe(conn, target_bid, read_book(target_bid).get('title', target_bid))
+                                    except ValueError:
+                                        pass
+                                elif act_type == 'set_speed' and 'rate' in payload:
                                     _set_playback_speed(conn, payload['rate'])
                                 conn.execute('DELETE FROM action_history WHERE id = ?', (last[0],))
                                 answer = 'Última acción revertida.'

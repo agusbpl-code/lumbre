@@ -59,8 +59,35 @@ def command(args, data=None, timeout=40):
     return result.stdout
 
 
-def epub_sections(data):
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+def _is_pdf_source(source):
+    """Return True if `source` (Path, str, or bytes) starts with a `%PDF-` header."""
+    if isinstance(source, (str, Path)):
+        try:
+            with open(source, 'rb') as fh:
+                head = fh.read(1024)
+                while head and not head.lstrip():
+                    head = fh.read(1024)
+            return head.lstrip().startswith(b'%PDF-')
+        except OSError:
+            return False
+    return bool(source) and source.lstrip().startswith(b'%PDF-')
+
+
+def _sha256_source(source):
+    """Compute SHA-256 hex digest of a Path/str (streaming) or bytes."""
+    digest = hashlib.sha256()
+    if isinstance(source, (str, Path)):
+        with open(source, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                digest.update(chunk)
+        return digest.hexdigest()
+    digest.update(source)
+    return digest.hexdigest()
+
+
+def epub_sections(source):
+    zip_target = source if isinstance(source, (str, Path)) else io.BytesIO(source)
+    with zipfile.ZipFile(zip_target) as archive:
         entries = archive.infolist()
         if len(entries) > 10000 or sum(e.file_size for e in entries) > 200_000_000:
             raise ValueError('El EPUB supera los límites de descompresión.')
@@ -113,22 +140,27 @@ def fragments(sections, *, visual_pages=False):
     return result
 
 
-def extract(name, data):
+def extract(name, source, *, book_id=None):
     kind = name.rsplit('.', 1)[-1].lower()
-    if kind == 'pdf' and data.lstrip().startswith(b'%PDF-'):
+    is_path = isinstance(source, (str, Path))
+    if kind == 'pdf' and _is_pdf_source(source):
         title = name.rsplit('.', 1)[0]
-        raw = command(['pdftotext', '-enc', 'UTF-8', '-', '-'], data)
+        if is_path:
+            raw = command(['pdftotext', '-enc', 'UTF-8', str(source), '-'])
+        else:
+            raw = command(['pdftotext', '-enc', 'UTF-8', '-', '-'], source)
         if len(raw) > 8_000_000:
             raise ValueError('El texto extraído supera 8 MB.')
         sections = raw.decode().removesuffix('\f').split('\f')
     elif kind == 'epub':
         try:
-            title, sections = epub_sections(data)
-        except (KeyError, ET.ParseError, zipfile.BadZipFile, RuntimeError) as exc:
+            title, sections = epub_sections(source)
+        except (KeyError, ET.ParseError, zipfile.BadZipFile, RuntimeError, OSError) as exc:
             raise ValueError('No se pudo abrir el EPUB.') from exc
     else:
         raise ValueError('Elegí un PDF o EPUB válido.')
-    return dict(id=hashlib.sha256(data).hexdigest(), title=title or name, kind=kind,
+    digest = book_id if book_id is not None else _sha256_source(source)
+    return dict(id=digest, title=title or name, kind=kind,
                 parts=fragments(sections, visual_pages=kind == 'pdf'), pages=len(sections))
 
 
@@ -366,17 +398,22 @@ def _parse_outline_element(element, level=0, out=None):
     return out
 
 
-def _extract_pdf_toc(data):
+def _extract_pdf_toc(source):
     """Extract PDF bookmarks/outline as [{title, page, level}] using pdftohtml."""
-    if not data or not data.lstrip().startswith(b'%PDF-'):
+    if not _is_pdf_source(source):
         return []
+    is_path = isinstance(source, (str, Path))
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tf:
-            tf.write(data)
-            tmp_path = tf.name
+        if is_path:
+            pdf_path = str(source)
+        else:
+            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tf:
+                tf.write(source)
+                tmp_path = tf.name
+            pdf_path = tmp_path
         raw = command(
-            ['pdftohtml', '-xml', '-i', '-f', '1', '-l', '1', '-stdout', tmp_path],
+            ['pdftohtml', '-xml', '-i', '-f', '1', '-l', '1', '-stdout', pdf_path],
             timeout=20,
         )
     except (ValueError, OSError):
@@ -454,10 +491,11 @@ class _NavTOCParser(HTMLParser):
             self.current_text.append(data)
 
 
-def _extract_epub_toc(data):
+def _extract_epub_toc(source):
     """Extract EPUB3 nav or EPUB2 NCX table of contents as [{title, page, level}]."""
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        zip_target = source if isinstance(source, (str, Path)) else io.BytesIO(source)
+        with zipfile.ZipFile(zip_target) as archive:
             names = set(archive.namelist())
             if 'META-INF/container.xml' not in names:
                 return []
@@ -543,17 +581,19 @@ def _extract_epub_toc(data):
     return []
 
 
-def extract_toc(name, data):
+def extract_toc(name, source):
     """Extract table of contents for a PDF or EPUB as [{title, page, level}].
 
     Returns an empty list gracefully when the document has no outline/TOC or
     cannot be parsed.
     """
     kind = (name or '').rsplit('.', 1)[-1].lower()
-    if kind == 'pdf' or (data and data.lstrip().startswith(b'%PDF-')):
-        return _extract_pdf_toc(data)
+    if kind == 'pdf':
+        return _extract_pdf_toc(source)
     if kind == 'epub':
-        return _extract_epub_toc(data)
+        return _extract_epub_toc(source)
+    if _is_pdf_source(source):
+        return _extract_pdf_toc(source)
     return []
 
 

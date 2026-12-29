@@ -47,15 +47,12 @@ QImage PageImageCache::get(const QString &key) {
     return it.value()->image;
 }
 
-bool PageImageCache::insert(const QString &key, const QImage &image) {
-    if (key.isEmpty() || image.isNull()) {
-        return false;
-    }
-    const qsizetype bytes = image.sizeInBytes();
-    if (bytes <= 0) {
-        return false;
-    }
+quint64 PageImageCache::currentGeneration() const {
     QMutexLocker locker(&m_mutex);
+    return m_generation;
+}
+
+bool PageImageCache::insertLocked(const QString &key, const QImage &image, qsizetype bytes) {
     // Reject single images larger than half the cache budget.
     if (bytes > qMax<qsizetype>(1, m_maxBytes / 2)) {
         return false;
@@ -80,11 +77,39 @@ bool PageImageCache::insert(const QString &key, const QImage &image) {
     return true;
 }
 
+bool PageImageCache::insert(const QString &key, const QImage &image) {
+    if (key.isEmpty() || image.isNull()) {
+        return false;
+    }
+    const qsizetype bytes = image.sizeInBytes();
+    if (bytes <= 0) {
+        return false;
+    }
+    QMutexLocker locker(&m_mutex);
+    return insertLocked(key, image, bytes);
+}
+
+bool PageImageCache::insertForGeneration(const QString &key, const QImage &image, quint64 generation) {
+    if (key.isEmpty() || image.isNull()) {
+        return false;
+    }
+    const qsizetype bytes = image.sizeInBytes();
+    if (bytes <= 0) {
+        return false;
+    }
+    QMutexLocker locker(&m_mutex);
+    if (generation != m_generation) {
+        return false;
+    }
+    return insertLocked(key, image, bytes);
+}
+
 void PageImageCache::clear() {
     QMutexLocker locker(&m_mutex);
     m_items.clear();
     m_index.clear();
     m_bytesUsed = 0;
+    ++m_generation;
 }
 
 PageImageProvider::PageImageProvider(PageImageCache *cache)
@@ -92,7 +117,7 @@ PageImageProvider::PageImageProvider(PageImageCache *cache)
 
 QImage PageImageProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     QImage img = m_cache ? m_cache->get(id) : QImage();
-    if (!img.isNull() && requestedSize.isValid() && !requestedSize.isEmpty()) {
+    if (!img.isNull() && requestedSize.isValid() && !requestedSize.isEmpty() && requestedSize != img.size()) {
         img = img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
     if (size) {

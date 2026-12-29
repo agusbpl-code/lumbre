@@ -192,6 +192,119 @@ class FtsAndTocTests(unittest.TestCase):
             # PDF without outline returns []
             self.assertEqual(books_mod.extract_toc('simple.pdf', pdf()), [])
 
+    def test_path_and_bytes_extraction_and_toc_parity(self):
+        tmp = Path(self.tmpdir.name)
+
+        # EPUB3 nav: extract & extract_toc parity for bytes, Path, str
+        epub3_bytes = _epub3_with_nav()
+        epub3_path = tmp / 'libro3.epub'
+        epub3_path.write_bytes(epub3_bytes)
+        self.assertEqual(
+            books_mod.extract('libro3.epub', epub3_bytes),
+            books_mod.extract('libro3.epub', epub3_path),
+        )
+        self.assertEqual(
+            books_mod.extract('libro3.epub', epub3_bytes),
+            books_mod.extract('libro3.epub', str(epub3_path)),
+        )
+        self.assertEqual(
+            books_mod.extract_toc('libro3.epub', epub3_bytes),
+            books_mod.extract_toc('libro3.epub', epub3_path),
+        )
+        self.assertEqual(
+            books_mod.extract_toc('libro3.epub', epub3_bytes),
+            books_mod.extract_toc('libro3.epub', str(epub3_path)),
+        )
+        # Passing book_id skips redundant SHA-256 hashing on Path
+        with patch.object(books_mod, '_sha256_source', side_effect=AssertionError('should skip sha256')):
+            book_with_id = books_mod.extract('libro3.epub', epub3_path, book_id='preset-id')
+        self.assertEqual(book_with_id['id'], 'preset-id')
+
+        # EPUB2 NCX: extract_toc parity
+        epub2_bytes = _epub2_with_ncx()
+        epub2_path = tmp / 'libro2.epub'
+        epub2_path.write_bytes(epub2_bytes)
+        self.assertEqual(
+            books_mod.extract_toc('libro2.epub', epub2_bytes),
+            books_mod.extract_toc('libro2.epub', epub2_path),
+        )
+
+        # PDF: extract & extract_toc parity for bytes, Path, str (zero temp file for Path)
+        if shutil.which('pdftotext'):
+            pdf_bytes = _pdf_with_outline()
+            pdf_path = tmp / 'outline.pdf'
+            pdf_path.write_bytes(pdf_bytes)
+            self.assertEqual(
+                books_mod.extract('outline.pdf', pdf_bytes),
+                books_mod.extract('outline.pdf', pdf_path),
+            )
+            self.assertEqual(
+                books_mod.extract('outline.pdf', pdf_bytes),
+                books_mod.extract('outline.pdf', str(pdf_path)),
+            )
+            with patch.object(books_mod, '_sha256_source', side_effect=AssertionError('should skip sha256')):
+                pdf_with_id = books_mod.extract('outline.pdf', pdf_path, book_id='pdf-preset-id')
+            self.assertEqual(pdf_with_id['id'], 'pdf-preset-id')
+
+        if shutil.which('pdftohtml'):
+            pdf_bytes = _pdf_with_outline()
+            pdf_path = tmp / 'outline.pdf'
+            pdf_path.write_bytes(pdf_bytes)
+            expected_toc = books_mod.extract_toc('outline.pdf', pdf_bytes)
+            with patch.object(books_mod.tempfile, 'NamedTemporaryFile', side_effect=AssertionError('no temp file for Path')):
+                path_toc = books_mod.extract_toc('outline.pdf', pdf_path)
+                str_toc = books_mod.extract_toc('outline.pdf', str(pdf_path))
+            self.assertEqual(path_toc, expected_toc)
+            self.assertEqual(str_toc, expected_toc)
+
+    def test_index_book_fragments_chunked_and_skips_delete_for_new_book(self):
+        book_id = 'f' * 64
+        gen = (
+            {'page': (i // 3) + 1, 'text': '' if i == 5 else f'Fragmento número {i} sobre lectura.'}
+            for i in range(12)
+        )
+        # First index should succeed with small batch_size and return non-empty count.
+        count = db_mod.index_book_fragments(self.conn, book_id, gen, batch_size=4)
+        self.assertEqual(count, 11)
+        self.assertTrue(db_mod.is_book_indexed(self.conn, book_id))
+        self.assertEqual(
+            self.conn.execute('SELECT COUNT(*) FROM fragments_fts WHERE book_id = ?', (book_id,)).fetchone()[0],
+            11,
+        )
+
+        # Re-indexing replaces previous rows (including shrinking to 2 rows).
+        new_count = db_mod.index_book_fragments(
+            self.conn,
+            book_id,
+            [{'page': 1, 'text': 'Único fragmento actualizado.'}, {'page': 2, 'text': 'Segundo fragmento.'}],
+            batch_size=1,
+        )
+        self.assertEqual(new_count, 2)
+        self.assertEqual(
+            self.conn.execute('SELECT COUNT(*) FROM fragments_fts WHERE book_id = ?', (book_id,)).fetchone()[0],
+            2,
+        )
+        self.assertEqual(len(db_mod.search_fts(self.conn, 'actualizado', book_id=book_id)), 1)
+        self.assertEqual(db_mod.search_fts(self.conn, 'lectura', book_id=book_id), [])
+
+        # Confirm DELETE is skipped for brand-new book IDs.
+        class SpyConn:
+            def __init__(self, real):
+                self._real = real
+                self.sql = []
+
+            def execute(self, sql, params=()):
+                self.sql.append(sql)
+                return self._real.execute(sql, params)
+
+            def executemany(self, sql, params):
+                self.sql.append(sql)
+                return self._real.executemany(sql, params)
+
+        spy = SpyConn(self.conn)
+        db_mod.index_book_fragments(spy, 'e' * 64, [{'page': 1, 'text': 'Nuevo libro.'}], batch_size=2)
+        self.assertFalse(any(s.lstrip().upper().startswith('DELETE') for s in spy.sql), spy.sql)
+
     def test_stat_cached_library_sync(self):
         shelf.clear_stat_cache()
         lib_dir = Path(self.tmpdir.name) / 'library'

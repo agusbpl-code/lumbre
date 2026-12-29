@@ -34,6 +34,7 @@
           <button type="button" class="swatch swatch-cyan" data-color="cyan" aria-pressed="false" title="Cian"></button>
           <button type="button" class="swatch swatch-pink" data-color="pink" aria-pressed="false" title="Rosa"></button>
           <button type="button" class="swatch swatch-green" data-color="green" aria-pressed="false" title="Verde"></button>
+          <button type="button" class="swatch swatch-orange" data-color="orange" aria-pressed="false" title="Naranja"></button>
         </div>
         <textarea id="note-text" rows="2" maxlength="600" placeholder="Nota opcional para el pasaje actual…"></textarea>
         <div class="controls">
@@ -70,6 +71,27 @@
         <button type="button" id="sync-now" class="primary">Sincronizar</button>
       </div>
       <p id="sync-stats" class="empty">Racha: 0 d · Hoy: 0 min · Libros: 0</p>
+      <div class="goal-widget" aria-label="Meta diaria y actividad">
+        <div class="goal-head">
+          <label for="daily-goal">Meta diaria</label>
+          <select id="daily-goal" aria-label="Meta diaria de lectura">
+            <option value="10">10 min</option>
+            <option value="15" selected>15 min</option>
+            <option value="30">30 min</option>
+            <option value="45">45 min</option>
+            <option value="60">60 min</option>
+          </select>
+        </div>
+        <div id="goal-progress" class="goal-progress" role="progressbar" aria-label="Progreso de meta diaria" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <span id="goal-bar-fill" class="goal-progress-fill"></span>
+        </div>
+        <p id="goal-summary" class="goal-summary">Hoy: 0 / 15 min (0%)</p>
+        <div class="activity-head">
+          <span>Últimos 14 días</span>
+          <span id="activity-streak" class="activity-streak">0 d</span>
+        </div>
+        <div id="activity-chart" class="activity-chart" role="img" aria-label="Actividad de lectura de los últimos 14 días"></div>
+      </div>
       <p id="sync-status" class="empty" hidden></p>
       <form id="memory-form" class="search-form">
         <label for="memory-input">Memoria SSOT</label>
@@ -86,6 +108,62 @@
     <header class="docbar">
       <div><small id="format"></small><h1 id="title">Abriendo biblioteca…</h1></div>
       <div class="navigation">
+        <div class="typo-anchor">
+          <button type="button" id="typo-toggle" class="secondary" aria-expanded="false" aria-controls="typo-popover" title="Tipografía y maquetación">Aa</button>
+          <div id="typo-popover" class="typo-popover" role="region" aria-label="Tipografía y lectura" hidden>
+            <div class="typo-row">
+              <span class="typo-label">Tema</span>
+              <div class="typo-segmented" role="group" aria-label="Tema de lectura">
+                <button type="button" data-pref="theme" data-value="dark" aria-pressed="true">Oscuro</button>
+                <button type="button" data-pref="theme" data-value="sepia" aria-pressed="false">Sepia</button>
+                <button type="button" data-pref="theme" data-value="paper" aria-pressed="false">Papel</button>
+              </div>
+            </div>
+            <div class="typo-row">
+              <label class="typo-label" for="typo-font-size">Tamaño</label>
+              <select id="typo-font-size">
+                <option value="16">16 px</option>
+                <option value="18" selected>18 px</option>
+                <option value="20">20 px</option>
+                <option value="22">22 px</option>
+                <option value="24">24 px</option>
+                <option value="26">26 px</option>
+              </select>
+            </div>
+            <div class="typo-row">
+              <label class="typo-label" for="typo-line-height">Interlineado</label>
+              <select id="typo-line-height">
+                <option value="1.4">1.4</option>
+                <option value="1.6">1.6</option>
+                <option value="1.85" selected>1.85</option>
+                <option value="2.05">2.05</option>
+              </select>
+            </div>
+            <div class="typo-row">
+              <span class="typo-label">Fuente</span>
+              <div class="typo-segmented" role="group" aria-label="Familia tipográfica">
+                <button type="button" data-pref="fontFamily" data-value="serif" aria-pressed="true">Serif</button>
+                <button type="button" data-pref="fontFamily" data-value="sans" aria-pressed="false">Sans</button>
+                <button type="button" data-pref="fontFamily" data-value="mono" aria-pressed="false">Mono</button>
+              </div>
+            </div>
+            <div class="typo-row">
+              <span class="typo-label">Ancho</span>
+              <div class="typo-segmented" role="group" aria-label="Ancho de lectura">
+                <button type="button" data-pref="width" data-value="54ch" aria-pressed="false">54ch</button>
+                <button type="button" data-pref="width" data-value="64ch" aria-pressed="true">64ch</button>
+                <button type="button" data-pref="width" data-value="78ch" aria-pressed="false">78ch</button>
+              </div>
+            </div>
+            <div class="typo-row">
+              <span class="typo-label">Alineación</span>
+              <div class="typo-segmented" role="group" aria-label="Alineación de texto">
+                <button type="button" data-pref="align" data-value="left" aria-pressed="true">Izquierda</button>
+                <button type="button" data-pref="align" data-value="justify" aria-pressed="false">Justificado</button>
+              </div>
+            </div>
+          </div>
+        </div>
         <button id="eink-toggle" class="secondary" aria-pressed="false" title="Vista E-Ink 4-bit (E)">E-Ink</button>
         <button id="crop-toggle" class="secondary" aria-pressed="false" title="Autocrop de márgenes (C)">Recorte</button>
         <button id="view" title="Alternar entre la página y el texto extraído" hidden>Ver texto</button>
@@ -175,7 +253,28 @@
     <option value="1.85" selected>1.85</option>
     <option value="2.05">2.05</option>
   </select>
-  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>Ctrl+L</kbd> abre la biblioteca, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>Ctrl+Shift+F</kbd> busca en toda la biblioteca, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cierra el panel o diálogo abierto.</p>
+  <div class="pref-section">
+    <h3>Copia de seguridad</h3>
+    <label class="pref-check"><input type="checkbox" id="backup-include-books"> Incluir archivos de libros en el backup</label>
+    <div class="controls">
+      <button type="button" id="backup-download" class="secondary">Descargar backup (.zip)</button>
+      <label class="button secondary import">Restaurar backup <input id="backup-restore" type="file" accept=".zip,application/zip"></label>
+    </div>
+    <p id="backup-status" class="empty" hidden></p>
+  </div>
+  <p>Atajos dentro del lector: <kbd>Espacio</kbd> reproduce o pausa, <kbd>Q</kbd> pregunta, <kbd>[</kbd>/<kbd>]</kbd> ajusta velocidad, <kbd>Ctrl+G</kbd> ir a página, <kbd>Ctrl+L</kbd> abre la biblioteca, <kbd>Ctrl+F</kbd> / <kbd>Ctrl+K</kbd> / <kbd>/</kbd> busca en el libro, <kbd>Ctrl+Shift+F</kbd> busca en toda la biblioteca, <kbd>E</kbd> alterna E-Ink, <kbd>C</kbd> recorta márgenes, <kbd>M</kbd> crea marcador, <kbd>Shift+H</kbd> resalta el pasaje, <kbd>J</kbd>/<kbd>K</kbd> desplaza el documento y <kbd>Esc</kbd> cierra el panel o diálogo abierto.</p>
+</dialog>
+<dialog id="goto-page-modal" class="goto-modal" aria-label="Ir a página">
+  <form id="goto-page-form">
+    <div class="playhead"><h2>Ir a página</h2><button type="button" id="close-goto-page" aria-label="Cerrar">✕</button></div>
+    <label for="goto-page-input" id="goto-page-label">Número de página</label>
+    <input id="goto-page-input" type="number" min="1" step="1" inputmode="numeric" required>
+    <p id="goto-page-error" class="goto-error" role="alert" hidden></p>
+    <div class="controls">
+      <button type="submit" class="primary">Ir</button>
+      <button type="button" id="cancel-goto-page" class="secondary">Cancelar</button>
+    </div>
+  </form>
 </dialog>
 <dialog id="library-modal" class="library-modal" aria-label="Biblioteca">
   <div class="playhead library-modal-head">

@@ -498,6 +498,51 @@ class ShelfUnitTests(unittest.TestCase):
         with shelf._STAT_CACHE_LOCK:
             self.assertNotIn(unvisited_stat, shelf._STAT_CACHE)
 
+    def test_sync_abort_does_not_mark_trailing_uninserted_files_seen(self):
+        orig_seen = dict(shelf._SEEN)
+        orig_failed = dict(shelf._FAILED)
+        with shelf._STAT_CACHE_LOCK:
+            orig_stat = dict(shelf._STAT_CACHE)
+
+        def restore():
+            shelf._SEEN.clear()
+            shelf._SEEN.update(orig_seen)
+            shelf._FAILED.clear()
+            shelf._FAILED.update(orig_failed)
+            with shelf._STAT_CACHE_LOCK:
+                shelf._STAT_CACHE.clear()
+                shelf._STAT_CACHE.update(orig_stat)
+
+        self.addCleanup(restore)
+
+        shelf._SEEN.clear()
+        shelf._FAILED.clear()
+        shelf.clear_stat_cache()
+
+        files = []
+        for label in ('a', 'b', 'c'):
+            path = self.library / f'{label}.epub'
+            path.write_bytes(make_epub(f'Libro {label.upper()}', [f'Contenido {label.upper()}.']))
+            aged(path)
+            files.append(path)
+
+        inserted = []
+
+        def flaky_insert(_book, source):
+            if source == str(files[1]):
+                raise RuntimeError('db busy')
+            inserted.append(source)
+
+        with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('sync should pass Path, not read_bytes')):
+            with mock.patch.object(shelf, 'candidates', return_value=files):
+                added = shelf.sync(self.library, lambda _digest: False, flaky_insert)
+
+        self.assertEqual(added, 1)
+        self.assertEqual(inserted, [str(files[0])])
+        self.assertIn(str(files[0]), shelf._SEEN)
+        self.assertNotIn(str(files[1]), shelf._SEEN)
+        self.assertNotIn(str(files[2]), shelf._SEEN)
+
 
 if __name__ == '__main__':
     unittest.main()

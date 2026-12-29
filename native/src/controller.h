@@ -92,6 +92,7 @@ class Controller : public QObject {
     Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
     Q_PROPERTY(bool einkMode READ einkMode NOTIFY renderOptionsChanged)
     Q_PROPERTY(bool autocrop READ autocrop NOTIFY renderOptionsChanged)
+    Q_PROPERTY(bool spreadMode READ spreadMode WRITE setSpreadMode NOTIFY spreadModeChanged)
     Q_PROPERTY(QString readingTheme READ readingTheme NOTIFY readingStyleChanged)
     Q_PROPERTY(int readingFontSize READ readingFontSize NOTIFY readingStyleChanged)
     Q_PROPERTY(double readingLineHeight READ readingLineHeight NOTIFY readingStyleChanged)
@@ -161,8 +162,11 @@ public:
     bool searchAllBooks() const { return m_searchAllBooks; }
     double playbackSpeed() const { return m_playbackSpeed; }
     QString exportedMarkdown() const { return m_exportedMarkdown; }
+    Q_INVOKABLE QUrl pageImageUrlFor(int pageNum) const;
     bool einkMode() const { return m_einkMode; }
     bool autocrop() const { return m_autocrop; }
+    bool spreadMode() const { return m_spreadMode; }
+    Q_INVOKABLE void setSpreadMode(bool enabled);
     QString readingTheme() const { return m_readingTheme; }
     int readingFontSize() const { return m_readingFontSize; }
     double readingLineHeight() const { return m_readingLineHeight; }
@@ -196,6 +200,7 @@ public:
     Q_INVOKABLE void toggleSaveNarration();
     Q_INVOKABLE void refreshAnnotations();
     Q_INVOKABLE void addAnnotation(const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void updateAnnotation(const QString &id, const QString &note, const QString &color);
     Q_INVOKABLE void deleteAnnotation(const QString &id);
     Q_INVOKABLE void exportAnnotationsMarkdown();
     Q_INVOKABLE void refreshToc();
@@ -287,6 +292,7 @@ signals:
     void exportedMarkdownChanged();
     void searchRequested(const QString &query);
     void renderOptionsChanged();
+    void spreadModeChanged();
     void readingStyleChanged();
     void jumpHistoryChanged();
     void syncPanelChanged();
@@ -301,6 +307,7 @@ private:
     void sendStatsHeartbeat();
     void executeSearchBook(const QString &query);
     void prefetchAdjacentPages(int currentPage);
+    QString cacheKeyFor(int pageNum) const;
     QUrl pageUrlFor(int pageNum) const;
     void refreshCurrentPageUrl();
     void executeActions(const QJsonArray &actions);
@@ -423,10 +430,12 @@ private:
     qint64 m_pageEnteredEpoch = 0;
     int m_lastStatsPage = 0;
     QSet<int> m_prefetchedPages;
+    QSet<QString> m_inflightPages;
     std::shared_ptr<PageImageCache> m_pageImageCache;
     bool m_imageProviderRegistered = false;
     bool m_einkMode = false;
     bool m_autocrop = false;
+    bool m_spreadMode = false;
     QString m_readingTheme = QStringLiteral("dark");
     int m_readingFontSize = 26;
     double m_readingLineHeight = 1.35;

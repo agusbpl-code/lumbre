@@ -329,6 +329,39 @@ export function findChapterAtPosition(tocItems, position, page, totalFragments =
   return bestByFrag || bestByPage || null;
 }
 
+export function buildDailyActivityBars(daily, days = 14) {
+  const count = Math.max(1, Math.min(90, Number.parseInt(days, 10) || 14));
+  const rawList = Array.isArray(daily) ? daily.filter(item => item && typeof item === 'object') : [];
+  const slice = rawList.slice(-count).map(item => {
+    const date = typeof item.date === 'string' ? item.date.trim() : '';
+    const m = date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const label = m ? `${m[3]}/${m[2]}` : date;
+    const rawSec = Number(item.seconds);
+    const seconds = Number.isFinite(rawSec) && rawSec > 0 ? Math.round(rawSec) : 0;
+    const rawPages = Number(item.pages);
+    const pages = Number.isFinite(rawPages) && rawPages > 0 ? Math.round(rawPages) : 0;
+    return { date, label, seconds, minutes: Math.round(seconds / 60), pages };
+  });
+
+  const padCount = Math.max(0, count - slice.length);
+  const padded = [];
+  for (let i = 0; i < padCount; i++) {
+    padded.push({ date: '', label: '', seconds: 0, minutes: 0, pages: 0 });
+  }
+  const combined = padded.concat(slice);
+  const maxSeconds = combined.reduce((max, item) => Math.max(max, item.seconds), 0);
+
+  return combined.map((item, idx) => {
+    const ratio = maxSeconds > 0 ? clamp01(item.seconds / maxSeconds) : 0;
+    return {
+      ...item,
+      ratio,
+      heightPct: Math.round(ratio * 100),
+      isToday: idx === count - 1,
+    };
+  });
+}
+
 export function describeAction(action) {
   switch (action?.type) {
     case 'go_to_page': return `Ir a pág. ${action.page}`;

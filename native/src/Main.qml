@@ -25,6 +25,9 @@ ApplicationWindow {
     property bool studyOpen: false
     property int studyTab: 0
     property string selectedNoteColor: "yellow"
+    property string editingNoteId: ""
+    property string editingNoteText: ""
+    property string editingNoteColor: "yellow"
     property var annotationOverlaysModel: []
     property Item priorFocusItem: null
     property bool commandStealsFocus: false
@@ -32,6 +35,7 @@ ApplicationWindow {
     property bool barControlsAvailable: false
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
+                                        || win.editingNoteId.length > 0
                                         || library.popup.visible || goToPageDialog.opened
                                         || commandPaletteDialog.opened || libraryDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
@@ -188,18 +192,51 @@ ApplicationWindow {
         return value ? String(value).replace(/<\/?mark>/g, "") : "";
     }
 
+    function lastSevenDays() {
+        const raw = (backend.readingStats && backend.readingStats.daily) ? backend.readingStats.daily : [];
+        const slice = raw.length > 7 ? raw.slice(raw.length - 7) : raw;
+        let maxSec = 0;
+        for (let i = 0; i < slice.length; ++i) {
+            const s = (slice[i] && slice[i].seconds) ? Number(slice[i].seconds) : 0;
+            if (s > maxSec) maxSec = s;
+        }
+        const out = [];
+        for (let i = 0; i < slice.length; ++i) {
+            const entry = slice[i] || {};
+            const sec = Number(entry.seconds || 0);
+            const dStr = String(entry.date || "");
+            const dayLabel = dStr.length >= 10 ? dStr.slice(8, 10) : dStr;
+            out.push({
+                date: dStr,
+                dayLabel: dayLabel,
+                seconds: sec,
+                pages: Number(entry.pages || 0),
+                ratio: maxSec > 0 ? Math.max(0.08, sec / maxSec) : 0
+            });
+        }
+        return out;
+    }
+
     function refreshAnnotationOverlays() {
         if (!view.showingPdf || pageImage.sourceSize.width <= 0 || pageImage.width <= 0) {
             annotationOverlaysModel = [];
             return;
         }
         const items = backend.annotations || [];
-        const currentPage = backend.page;
+        const spreadActive = view.showingSpread && view.spreadRightPage > 0;
+        const leftPage = spreadActive ? view.spreadLeftPage : backend.page;
+        const rightPage = spreadActive ? view.spreadRightPage : 0;
         const readingX = (view.contentWidth - reading.width) / 2;
         const result = [];
         for (let i = 0; i < items.length; ++i) {
             const ann = items[i];
-            if (!ann || (ann.page && ann.page !== currentPage))
+            if (!ann)
+                continue;
+            const annPage = ann.page || leftPage;
+            let onRight = false;
+            if (spreadActive && annPage === rightPage)
+                onRight = true;
+            else if (annPage !== leftPage)
                 continue;
             const rawRect = ann.rect || ann.rect_json;
             if (!rawRect)
@@ -212,9 +249,13 @@ ApplicationWindow {
             }
             if (!rect || rect.locatable === false || rect.imageWidth <= 0)
                 continue;
-            const scale = pageImage.width / rect.imageWidth;
+            const targetImg = onRight ? pageImageRight : pageImage;
+            if (targetImg.width <= 0)
+                continue;
+            const offsetX = onRight ? pageFrameRight.x : 0;
+            const scale = targetImg.width / rect.imageWidth;
             result.push({
-                x: readingX + rect.x * scale,
+                x: readingX + offsetX + rect.x * scale,
                 y: view.pageMargin + rect.y * scale,
                 width: rect.width * scale,
                 height: rect.height * scale,
@@ -232,15 +273,18 @@ ApplicationWindow {
             return;
         }
         const rect = h;
-        if (rect.imageWidth <= 0 || pageImage.sourceSize.width <= 0) {
+        const onRight = view.showingSpread && view.spreadRightPage > 0 && backend.page === view.spreadRightPage;
+        const targetImg = onRight ? pageImageRight : pageImage;
+        if (rect.imageWidth <= 0 || targetImg.sourceSize.width <= 0 || targetImg.width <= 0) {
             highlightOverlay.visible = false;
             return;
         }
-        const scale = pageImage.width / rect.imageWidth;
+        const scale = targetImg.width / rect.imageWidth;
         const rx = rect.x * scale, ry = rect.y * scale;
         const rw = rect.width * scale, rh = rect.height * scale;
         const readingX = (view.contentWidth - reading.width) / 2;
-        highlightOverlay.x = readingX + rx;
+        const offsetX = onRight ? pageFrameRight.x : 0;
+        highlightOverlay.x = readingX + offsetX + rx;
         highlightOverlay.y = view.pageMargin + ry;
         highlightOverlay.width = rw;
         highlightOverlay.height = rh;
@@ -255,12 +299,15 @@ ApplicationWindow {
         const h = parsedHighlight();
         if (!h || !h.locatable || !view.showingPdf) return;
         const rect = h;
-        if (rect.imageWidth <= 0 || pageImage.sourceSize.width <= 0) return;
-        const scale = pageImage.width / rect.imageWidth;
+        const onRight = view.showingSpread && view.spreadRightPage > 0 && backend.page === view.spreadRightPage;
+        const targetImg = onRight ? pageImageRight : pageImage;
+        if (rect.imageWidth <= 0 || targetImg.sourceSize.width <= 0 || targetImg.width <= 0) return;
+        const scale = targetImg.width / rect.imageWidth;
         const rx = rect.x * scale, ry = rect.y * scale;
         const rw = rect.width * scale, rh = rect.height * scale;
         const readingX = (view.contentWidth - reading.width) / 2;
-        const cx = readingX + rx;
+        const offsetX = onRight ? pageFrameRight.x : 0;
+        const cx = readingX + offsetX + rx;
         const cy = view.pageMargin + ry;
         let tx = cx + rw / 2 - view.width / 2;
         let ty = cy + rh / 2 - view.height / 2;
@@ -326,6 +373,7 @@ ApplicationWindow {
             { label: qsTr("Tema Papel"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("paper"); } },
             { label: qsTr("Alternar E-Ink"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleEinkMode(); } },
             { label: qsTr("Alternar Recorte"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleAutocrop(); } },
+            { label: backend.spreadMode ? qsTr("Desactivar doble página") : qsTr("Activar doble página"), hint: "S", kind: "action", run: function() { backend.spreadMode = !backend.spreadMode; } },
             { label: qsTr("Modo foco"), hint: "Z", kind: "action", run: function() { win.focusMode = !win.focusMode; } },
             { label: qsTr("Enviar a Tablet"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("tablet"); } },
             { label: qsTr("Enviar a Kindle"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("kindle"); } },
@@ -486,6 +534,12 @@ ApplicationWindow {
         onActivated: backend.toggleFollowReader()
     }
     Shortcut {
+        sequence: "S"
+        enabled: win.readerShortcuts && backend.format === "pdf" && !backend.textView
+        autoRepeat: false
+        onActivated: backend.spreadMode = !backend.spreadMode
+    }
+    Shortcut {
         sequence: "M"
         enabled: win.readerShortcuts
         autoRepeat: false
@@ -623,6 +677,40 @@ ApplicationWindow {
                 }
 
                 IconButton {
+                    objectName: "spreadMode"
+                    glyph: "page"
+                    text: backend.spreadMode ? qsTr("Vista de una página (S)") : qsTr("Vista de dos páginas (S)")
+                    visible: backend.format === "pdf" && backend.size > 0 && !backend.textView && win.width >= 900
+                    followed: backend.spreadMode
+                    enabled: backend.ready && backend.pages > 1
+                    onClicked: backend.spreadMode = !backend.spreadMode
+                    contentItem: Item {
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 2
+                            Rectangle {
+                                width: 8
+                                height: 14
+                                radius: 1.5
+                                color: "transparent"
+                                border.width: 1.5
+                                border.color: backend.spreadMode ? theme.accentForeground : theme.foreground
+                            }
+                            Rectangle {
+                                width: 8
+                                height: 14
+                                radius: 1.5
+                                color: "transparent"
+                                border.width: 1.5
+                                border.color: backend.spreadMode ? theme.accentForeground : theme.foreground
+                            }
+                        }
+                    }
+                }
+
+                IconButton {
                     objectName: "zoomOut"
                     glyph: "zoom-out"
                     text: qsTr("Alejar (-)")
@@ -675,7 +763,9 @@ ApplicationWindow {
                 Label {
                     objectName: "pageIndicator"
                     visible: backend.pages > 1 && win.width >= 680
-                    text: qsTr("%1/%2").arg(backend.page).arg(backend.pages)
+                    text: (view.showingSpread && view.spreadRightPage > 0)
+                          ? qsTr("%1–%2/%3").arg(view.spreadLeftPage).arg(view.spreadRightPage).arg(backend.pages)
+                          : qsTr("%1/%2").arg(backend.page).arg(backend.pages)
                     font.pixelSize: 12
                     color: pageIndicatorMouse.containsMouse ? theme.accent : (theme.colors.muted || theme.foreground)
                     opacity: pageIndicatorMouse.containsMouse ? 1.0 : 0.85
@@ -897,6 +987,19 @@ ApplicationWindow {
             anchors.fill: parent
 
             readonly property bool showingPdf: backend.format === "pdf" && !backend.textView
+            readonly property bool showingSpread: showingPdf && backend.spreadMode && win.width >= 900 && backend.pages > 1
+            readonly property int spreadLeftPage: {
+                const p = backend.page;
+                if (p <= 1) return 1;
+                return (p % 2 === 0) ? p : p - 1;
+            }
+            readonly property int spreadRightPage: {
+                if (!showingSpread) return 0;
+                const p = backend.page;
+                if (p <= 1) return 0;
+                const right = spreadLeftPage + 1;
+                return right <= backend.pages ? right : 0;
+            }
             readonly property real pageMargin: Math.min(32, width * 0.05)
             readonly property int minimumZoom: -3
             readonly property int maximumZoom: 6
@@ -971,10 +1074,16 @@ ApplicationWindow {
 
             ColumnLayout {
                 id: reading
+                readonly property real spreadGap: 12
+                readonly property real singleFrameWidth: (view.showingSpread && view.spreadRightPage > 0)
+                                                         ? Math.max(100, (width - spreadGap) / 2)
+                                                         : width
                 x: (view.contentWidth - width) / 2
                 y: view.pageMargin
                 width: view.showingPdf
-                       ? Math.min(760, view.width - 2 * y) * view.zoom
+                       ? ((view.showingSpread && view.spreadRightPage > 0)
+                          ? Math.min(1360, view.width - 2 * y) * view.zoom
+                          : Math.min(760, view.width - 2 * y) * view.zoom)
                        : Math.min(720, view.width - 2 * y)
                 spacing: 20
 
@@ -991,41 +1100,92 @@ ApplicationWindow {
                          : (backend.readingTheme === "paper" ? "#1f1f1d" : theme.foreground)
                 }
 
-                Rectangle {
-                    id: pageFrame
-                    objectName: "pageFrame"
+                RowLayout {
+                    id: pageSpreadRow
+                    objectName: "pageSpreadRow"
                     Layout.fillWidth: true
-                    Layout.preferredHeight: reading.width * pageImage.lastAspectRatio
                     visible: view.showingPdf
-                    radius: 4
-                    color: backend.readingTheme === "sepia" ? "#f4ecd8" : "#faf9f5"
-                    border.color: backend.readingTheme === "sepia" ? "#d4c4a4"
-                                : (backend.readingTheme === "paper" ? "#d8d6ce" : theme.colors.selection)
-                    border.width: 1
+                    spacing: reading.spreadGap
 
-                    Image {
-                        id: pageImage
-                        objectName: "pageImage"
-                        property real lastAspectRatio: 1.414
-                        anchors.fill: parent
+                    Rectangle {
+                        id: pageFrame
+                        objectName: "pageFrame"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: reading.singleFrameWidth * pageImage.lastAspectRatio
                         visible: view.showingPdf
-                        asynchronous: true
-                        cache: true
-                        smooth: true
-                        mipmap: true
-                        source: view.showingPdf ? backend.fastPageImageUrl : ""
-                        onSourceChanged: {
-                            view.contentY = 0
-                            win.refreshHighlightGeometry()
-                            if (backend.followReader) win.centerHighlight()
+                        radius: 4
+                        color: backend.readingTheme === "sepia" ? "#f4ecd8" : "#faf9f5"
+                        border.color: backend.readingTheme === "sepia" ? "#d4c4a4"
+                                    : (backend.readingTheme === "paper" ? "#d8d6ce" : theme.colors.selection)
+                        border.width: 1
+
+                        Image {
+                            id: pageImage
+                            objectName: "pageImage"
+                            property real lastAspectRatio: 1.414
+                            anchors.fill: parent
+                            visible: view.showingPdf
+                            asynchronous: true
+                            cache: true
+                            smooth: true
+                            mipmap: true
+                            source: {
+                                const _rev = backend.pageImageUrl;
+                                if (!view.showingPdf) return "";
+                                if (view.showingSpread && view.spreadRightPage > 0)
+                                    return backend.pageImageUrlFor(view.spreadLeftPage);
+                                return backend.fastPageImageUrl;
+                            }
+                            onSourceChanged: {
+                                view.contentY = 0
+                                win.refreshHighlightGeometry()
+                                if (backend.followReader) win.centerHighlight()
+                            }
+                            onSourceSizeChanged: {
+                                if (sourceSize.width > 0 && sourceSize.height > 0)
+                                    lastAspectRatio = sourceSize.height / sourceSize.width
+                                win.refreshHighlightGeometry()
+                            }
+                            onWidthChanged: win.refreshHighlightGeometry()
+                            fillMode: Image.PreserveAspectFit
                         }
-                        onSourceSizeChanged: {
-                            if (sourceSize.width > 0 && sourceSize.height > 0)
-                                lastAspectRatio = sourceSize.height / sourceSize.width
-                            win.refreshHighlightGeometry()
+                    }
+
+                    Rectangle {
+                        id: pageFrameRight
+                        objectName: "pageFrameRight"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: reading.singleFrameWidth * pageImageRight.lastAspectRatio
+                        visible: view.showingSpread && view.spreadRightPage > 0
+                        radius: 4
+                        color: backend.readingTheme === "sepia" ? "#f4ecd8" : "#faf9f5"
+                        border.color: backend.readingTheme === "sepia" ? "#d4c4a4"
+                                    : (backend.readingTheme === "paper" ? "#d8d6ce" : theme.colors.selection)
+                        border.width: 1
+
+                        Image {
+                            id: pageImageRight
+                            objectName: "pageImageRight"
+                            property real lastAspectRatio: 1.414
+                            anchors.fill: parent
+                            visible: view.showingSpread && view.spreadRightPage > 0
+                            asynchronous: true
+                            cache: true
+                            smooth: true
+                            mipmap: true
+                            source: {
+                                const _rev = backend.pageImageUrl;
+                                if (!view.showingSpread || view.spreadRightPage <= 0) return "";
+                                return backend.pageImageUrlFor(view.spreadRightPage);
+                            }
+                            onSourceSizeChanged: {
+                                if (sourceSize.width > 0 && sourceSize.height > 0)
+                                    lastAspectRatio = sourceSize.height / sourceSize.width
+                                win.refreshHighlightGeometry()
+                            }
+                            onWidthChanged: win.refreshHighlightGeometry()
+                            fillMode: Image.PreserveAspectFit
                         }
-                        onWidthChanged: win.refreshHighlightGeometry()
-                        fillMode: Image.PreserveAspectFit
                     }
                 }
 
@@ -1161,7 +1321,7 @@ ApplicationWindow {
                                 spacing: 4
 
                                 Repeater {
-                                    model: ["yellow", "cyan", "pink", "green"]
+                                    model: ["yellow", "cyan", "pink", "green", "orange"]
                                     delegate: Rectangle {
                                         required property string modelData
                                         width: 20
@@ -1245,48 +1405,54 @@ ApplicationWindow {
                                     font.pixelSize: 12
                                 }
                                 delegate: Rectangle {
+                                    id: noteCard
                                     required property var modelData
+                                    readonly property bool isEditing: win.editingNoteId.length > 0 && win.editingNoteId === (modelData.id || "")
                                     width: ListView.view.width
-                                    implicitHeight: noteRow.implicitHeight + 12
+                                    implicitHeight: (isEditing ? editNoteCol.implicitHeight : noteRow.implicitHeight) + 12
                                     radius: 4
-                                    color: win.annotationColor(modelData.color || "yellow", 0.14)
-                                    border.color: noteMouse.containsMouse ? theme.accent : win.annotationColor(modelData.color || "yellow", 0.45)
+                                    color: win.annotationColor((isEditing ? win.editingNoteColor : modelData.color) || "yellow", 0.14)
+                                    border.color: (isEditing || noteMouse.containsMouse)
+                                                  ? theme.accent
+                                                  : win.annotationColor(modelData.color || "yellow", 0.45)
                                     border.width: 1
 
                                     MouseArea {
                                         id: noteMouse
                                         anchors.fill: parent
+                                        visible: !noteCard.isEditing
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (modelData.fragment_idx !== undefined)
-                                                       backend.seek(modelData.fragment_idx)
+                                        onClicked: if (noteCard.modelData.fragment_idx !== undefined)
+                                                       backend.seek(noteCard.modelData.fragment_idx)
                                     }
 
                                     RowLayout {
                                         id: noteRow
+                                        visible: !noteCard.isEditing
                                         anchors.fill: parent
                                         anchors.margins: 6
-                                        spacing: 6
+                                        spacing: 4
 
                                         ColumnLayout {
                                             Layout.fillWidth: true
                                             spacing: 2
                                             Label {
                                                 Layout.fillWidth: true
-                                                text: qsTr("Pág. %1 · #%2").arg(modelData.page || 1).arg((modelData.fragment_idx || 0) + 1)
+                                                text: qsTr("Pág. %1 · #%2").arg(noteCard.modelData.page || 1).arg((noteCard.modelData.fragment_idx || 0) + 1)
                                                 font.pixelSize: 11
                                                 color: theme.colors.muted || theme.foreground
                                             }
                                             Label {
                                                 Layout.fillWidth: true
-                                                visible: (modelData.note || "").length > 0
-                                                text: modelData.note || ""
+                                                visible: (noteCard.modelData.note || "").length > 0
+                                                text: noteCard.modelData.note || ""
                                                 wrapMode: Text.Wrap
                                                 font.bold: true
                                             }
                                             Label {
                                                 Layout.fillWidth: true
-                                                text: modelData.quote || ""
+                                                text: noteCard.modelData.quote || ""
                                                 maximumLineCount: 2
                                                 elide: Text.ElideRight
                                                 wrapMode: Text.Wrap
@@ -1295,9 +1461,117 @@ ApplicationWindow {
                                         }
 
                                         ToolButton {
+                                            objectName: "editNoteBtn"
+                                            text: "✎"
+                                            implicitWidth: 28
+                                            implicitHeight: 28
+                                            Accessible.name: qsTr("Editar nota")
+                                            onClicked: {
+                                                win.editingNoteId = noteCard.modelData.id || "";
+                                                win.editingNoteText = noteCard.modelData.note || "";
+                                                win.editingNoteColor = noteCard.modelData.color || "yellow";
+                                                editNoteInput.forceActiveFocus();
+                                            }
+                                        }
+
+                                        ToolButton {
                                             text: "×"
+                                            implicitWidth: 28
+                                            implicitHeight: 28
                                             Accessible.name: qsTr("Eliminar nota")
-                                            onClicked: backend.deleteAnnotation(modelData.id)
+                                            onClicked: {
+                                                if (win.editingNoteId === (noteCard.modelData.id || ""))
+                                                    win.editingNoteId = "";
+                                                backend.deleteAnnotation(noteCard.modelData.id);
+                                            }
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        id: editNoteCol
+                                        visible: noteCard.isEditing
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 6
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            Repeater {
+                                                model: ["yellow", "cyan", "pink", "green", "orange"]
+                                                delegate: Rectangle {
+                                                    required property string modelData
+                                                    width: 18
+                                                    height: 18
+                                                    radius: 9
+                                                    color: win.annotationColor(modelData, 0.85)
+                                                    border.width: win.editingNoteColor === modelData ? 2 : 0
+                                                    border.color: theme.foreground
+                                                    Accessible.role: Accessible.Button
+                                                    Accessible.name: qsTr("Color: %1").arg(modelData)
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: win.editingNoteColor = modelData
+                                                    }
+                                                }
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        TextField {
+                                            id: editNoteInput
+                                            objectName: "editNoteInput"
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            topInset: 4
+                                            bottomInset: 4
+                                            topPadding: 8
+                                            bottomPadding: 8
+                                            text: noteCard.isEditing ? win.editingNoteText : ""
+                                            placeholderText: qsTr("Editar nota…")
+                                            onTextEdited: if (noteCard.isEditing) win.editingNoteText = text
+                                            onAccepted: {
+                                                backend.updateAnnotation(noteCard.modelData.id, text, win.editingNoteColor);
+                                                win.editingNoteId = "";
+                                            }
+                                            Keys.onEscapePressed: function(event) {
+                                                win.editingNoteId = "";
+                                                event.accepted = true;
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            Item { Layout.fillWidth: true }
+
+                                            Button {
+                                                objectName: "cancelEditNoteBtn"
+                                                text: qsTr("Cancelar")
+                                                implicitHeight: 28
+                                                topPadding: 2
+                                                bottomPadding: 2
+                                                font.pixelSize: 11
+                                                onClicked: win.editingNoteId = ""
+                                            }
+
+                                            Button {
+                                                objectName: "saveEditNoteBtn"
+                                                text: qsTr("Guardar")
+                                                highlighted: true
+                                                implicitHeight: 28
+                                                topPadding: 2
+                                                bottomPadding: 2
+                                                font.pixelSize: 11
+                                                onClicked: {
+                                                    backend.updateAnnotation(noteCard.modelData.id, editNoteInput.text, win.editingNoteColor);
+                                                    win.editingNoteId = "";
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1610,6 +1884,73 @@ ApplicationWindow {
                                     .arg(backend.readingStats.total_books || 0)
                             }
 
+                            Item {
+                                id: streakBar
+                                objectName: "streakBar"
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 40
+                                readonly property var days: win.lastSevenDays()
+                                visible: days.length > 0
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    spacing: 4
+
+                                    Repeater {
+                                        model: streakBar.days
+                                        delegate: Item {
+                                            required property var modelData
+                                            objectName: "streakBarDay"
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            ToolTip.visible: barMouse.containsMouse
+                                            ToolTip.delay: 250
+                                            ToolTip.text: qsTr("%1 · %2 min · %3 pág.")
+                                                .arg(modelData.date)
+                                                .arg(Math.round(modelData.seconds / 60))
+                                                .arg(modelData.pages)
+
+                                            ColumnLayout {
+                                                anchors.fill: parent
+                                                spacing: 2
+
+                                                Item {
+                                                    Layout.fillWidth: true
+                                                    Layout.fillHeight: true
+
+                                                    Rectangle {
+                                                        anchors.bottom: parent.bottom
+                                                        anchors.horizontalCenter: parent.horizontalCenter
+                                                        width: Math.max(6, parent.width - 4)
+                                                        height: modelData.seconds > 0
+                                                            ? Math.max(3, Math.round(parent.height * modelData.ratio))
+                                                            : 2
+                                                        radius: 2
+                                                        color: modelData.seconds > 0 ? theme.accent : (theme.colors.selection || "#33ffffff")
+                                                        opacity: modelData.seconds > 0 ? 0.9 : 0.45
+                                                    }
+                                                }
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    horizontalAlignment: Text.AlignHCenter
+                                                    text: modelData.dayLabel
+                                                    font.pixelSize: 9
+                                                    color: theme.colors.muted || theme.foreground
+                                                    opacity: 0.75
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: barMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             TextField {
                                 id: memoryInput
                                 objectName: "memoryInput"
@@ -1812,10 +2153,28 @@ ApplicationWindow {
                         if (backend.followReader) win.centerHighlight()
                     }
                     function onAnnotationsChanged() {
+                        if (win.editingNoteId.length > 0) {
+                            const items = backend.annotations || [];
+                            let exists = false;
+                            for (let i = 0; i < items.length; ++i) {
+                                if (items[i] && items[i].id === win.editingNoteId) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) win.editingNoteId = "";
+                        }
                         win.refreshAnnotationOverlays()
+                    }
+                    function onBookIdChanged() {
+                        win.editingNoteId = ""
                     }
                     function onPageChanged() {
                         win.refreshAnnotationOverlays()
+                    }
+                    function onSpreadModeChanged() {
+                        win.refreshHighlightGeometry()
+                        if (commandPaletteDialog.opened) win.rebuildCommandCache()
                     }
                     function onSearchRequested(query) {
                         win.studyOpen = true
@@ -2631,6 +2990,7 @@ ApplicationWindow {
                         { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
                         { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
                         { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
+                        { keys: "S", action: qsTr("Alternar vista de doble página") },
                         { keys: "M", action: qsTr("Marcar la página actual") },
                         { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
                         { keys: "Ctrl+L", action: qsTr("Abrir biblioteca visual") },

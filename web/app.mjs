@@ -4,6 +4,8 @@ import {
   initial,
   transition,
   clampSpeed,
+  SPEED_OPTIONS,
+  ANNOTATION_COLORS,
   estimateReadingMinutes,
   normalizeColor,
   getPrefetchPages,
@@ -16,6 +18,7 @@ import {
   positionToScrubberRatio,
   computeChapterTicks,
   findChapterAtPosition,
+  buildDailyActivityBars,
 } from './flow.mjs';
 
 const $ = id => document.getElementById(id);
@@ -50,12 +53,39 @@ let autocrop = localStorage.getItem('autocrop') === '1';
 const readingThemes = ['dark', 'sepia', 'paper'];
 const readingFontSizes = ['16', '18', '20', '22', '24', '26'];
 const readingLineHeights = ['1.4', '1.6', '1.85', '2.05'];
+const readingFontFamilies = {
+  serif: 'Georgia, serif',
+  sans: 'system-ui, -apple-system, sans-serif',
+  mono: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+};
+const readingWidths = ['54ch', '64ch', '78ch'];
+const readingAligns = ['left', 'justify'];
+const dailyGoalOptions = [10, 15, 30, 45, 60];
+const colorLabels = {
+  yellow: 'Amarillo',
+  cyan: 'Cian',
+  pink: 'Rosa',
+  green: 'Verde',
+  orange: 'Naranja',
+};
 let readingTheme = localStorage.getItem('readingTheme') || 'dark';
 if (!readingThemes.includes(readingTheme)) readingTheme = 'dark';
 let readingFontSize = localStorage.getItem('readingFontSize') || '18';
 if (!readingFontSizes.includes(readingFontSize)) readingFontSize = '18';
 let readingLineHeight = localStorage.getItem('readingLineHeight') || '1.85';
 if (!readingLineHeights.includes(readingLineHeight)) readingLineHeight = '1.85';
+let readingFontFamily = localStorage.getItem('readingFontFamily') || 'serif';
+if (!Object.hasOwn(readingFontFamilies, readingFontFamily)) readingFontFamily = 'serif';
+let readingWidth = localStorage.getItem('readingWidth') || '64ch';
+if (!readingWidths.includes(readingWidth)) readingWidth = '64ch';
+let readingAlign = localStorage.getItem('readingAlign') || 'left';
+if (!readingAligns.includes(readingAlign)) readingAlign = 'left';
+let dailyGoalMinutes = Number.parseInt(localStorage.getItem('dailyGoalMinutes') || '15', 10);
+if (!dailyGoalOptions.includes(dailyGoalMinutes)) dailyGoalMinutes = 15;
+let lastStatsRes = null;
+let editingAnnotationId = null;
+let typoPopoverOpen = false;
+let lastFocusBeforeGoto = null;
 
 let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
@@ -99,6 +129,11 @@ async function request(path, options = {}) {
 const get = async (path, options) => (await request(path, options)).json();
 const post = (path, data) => request(path, {
   method: 'POST',
+  body: JSON.stringify(data),
+  headers: { 'Content-Type': 'application/json' },
+});
+const patch = (path, data) => request(path, {
+  method: 'PATCH',
   body: JSON.stringify(data),
   headers: { 'Content-Type': 'application/json' },
 });
@@ -513,9 +548,109 @@ function applyReadingPrefs() {
   root.dataset.readingTheme = readingTheme;
   root.style.setProperty('--paper-size', `${readingFontSize}px`);
   root.style.setProperty('--paper-leading', readingLineHeight);
+  root.style.setProperty('--paper-font', readingFontFamilies[readingFontFamily]);
+  root.style.setProperty('--paper-width', readingWidth);
+  root.style.setProperty('--paper-align', readingAlign);
   if ($('reading-theme')) $('reading-theme').value = readingTheme;
   if ($('reading-font-size')) $('reading-font-size').value = readingFontSize;
   if ($('reading-line-height')) $('reading-line-height').value = readingLineHeight;
+  if ($('typo-font-size')) $('typo-font-size').value = readingFontSize;
+  if ($('typo-line-height')) $('typo-line-height').value = readingLineHeight;
+  const prefValues = {
+    theme: readingTheme,
+    fontFamily: readingFontFamily,
+    width: readingWidth,
+    align: readingAlign,
+  };
+  document.querySelectorAll('#typo-popover [data-pref]').forEach(btn => {
+    const key = btn.dataset.pref;
+    btn.setAttribute('aria-pressed', String(btn.dataset.value === prefValues[key]));
+  });
+}
+
+function setTypoPopoverOpen(open, { restoreFocus = false } = {}) {
+  const pop = $('typo-popover');
+  const toggleBtn = $('typo-toggle');
+  if (!pop || !toggleBtn) return;
+  const wasInside = pop.contains(document.activeElement);
+  typoPopoverOpen = Boolean(open);
+  pop.hidden = !typoPopoverOpen;
+  toggleBtn.setAttribute('aria-expanded', String(typoPopoverOpen));
+  if (!typoPopoverOpen && (restoreFocus || wasInside)) {
+    toggleBtn.focus();
+  }
+}
+
+function setReadingPref(key, value) {
+  if (key === 'theme') {
+    readingTheme = readingThemes.includes(value) ? value : 'dark';
+    localStorage.setItem('readingTheme', readingTheme);
+  } else if (key === 'fontSize') {
+    readingFontSize = readingFontSizes.includes(value) ? value : '18';
+    localStorage.setItem('readingFontSize', readingFontSize);
+  } else if (key === 'lineHeight') {
+    readingLineHeight = readingLineHeights.includes(value) ? value : '1.85';
+    localStorage.setItem('readingLineHeight', readingLineHeight);
+  } else if (key === 'fontFamily') {
+    readingFontFamily = Object.hasOwn(readingFontFamilies, value) ? value : 'serif';
+    localStorage.setItem('readingFontFamily', readingFontFamily);
+  } else if (key === 'width') {
+    readingWidth = readingWidths.includes(value) ? value : '64ch';
+    localStorage.setItem('readingWidth', readingWidth);
+  } else if (key === 'align') {
+    readingAlign = readingAligns.includes(value) ? value : 'left';
+    localStorage.setItem('readingAlign', readingAlign);
+  }
+  applyReadingPrefs();
+}
+
+function renderGoalWidget(stats) {
+  const goalSelect = $('daily-goal');
+  if (goalSelect) goalSelect.value = String(dailyGoalMinutes);
+  const goalSeconds = dailyGoalMinutes * 60;
+  const todaySeconds = Math.max(0, Number(stats?.today_seconds) || 0);
+  const todayMins = Math.round(todaySeconds / 60);
+  const pct = goalSeconds > 0 ? Math.min(100, Math.round((todaySeconds / goalSeconds) * 100)) : 0;
+
+  const prog = $('goal-progress');
+  const fill = $('goal-bar-fill');
+  if (prog) {
+    prog.setAttribute('aria-valuenow', String(pct));
+    prog.classList.toggle('is-complete', todaySeconds >= goalSeconds);
+  }
+  if (fill) fill.style.width = `${pct}%`;
+
+  const summary = $('goal-summary');
+  if (summary) {
+    summary.textContent = todaySeconds >= goalSeconds
+      ? `Hoy: ${todayMins} / ${dailyGoalMinutes} min · ¡Meta cumplida!`
+      : `Hoy: ${todayMins} / ${dailyGoalMinutes} min (${pct}%)`;
+  }
+
+  const streakEl = $('activity-streak');
+  if (streakEl) streakEl.textContent = `${stats?.streak_days || 0} d`;
+
+  const chart = $('activity-chart');
+  if (!chart) return;
+  chart.replaceChildren();
+  const bars = buildDailyActivityBars(stats?.daily, 14);
+  for (const bar of bars) {
+    const col = document.createElement('div');
+    col.className = 'activity-bar';
+    if (bar.seconds > 0) col.classList.add('has-activity');
+    if (bar.seconds >= goalSeconds) col.classList.add('meets-goal');
+    if (bar.isToday) col.classList.add('is-today');
+    const titleParts = [];
+    if (bar.label) titleParts.push(bar.label);
+    titleParts.push(`${bar.minutes} min`);
+    if (bar.pages > 0) titleParts.push(`${bar.pages} págs.`);
+    col.title = titleParts.join(' · ');
+    const barFill = document.createElement('span');
+    barFill.className = 'activity-bar-fill';
+    if (bar.seconds > 0) barFill.style.height = `${bar.heightPct}%`;
+    col.append(barFill);
+    chart.append(col);
+  }
 }
 
 function setSyncStatus(text) {
@@ -562,11 +697,13 @@ async function refreshSyncPanel() {
       get('/api/devices'),
       get('/api/sync/stats'),
     ]);
+    lastStatsRes = statsRes || null;
     const statsEl = $('sync-stats');
     if (statsEl && statsRes) {
       const mins = Math.round((statsRes.today_seconds || 0) / 60);
       statsEl.textContent = `Racha: ${statsRes.streak_days || 0} d · Hoy: ${mins} min · Libros: ${statsRes.total_books || 0}`;
     }
+    renderGoalWidget(lastStatsRes);
     renderSyncItems(devRes && devRes.devices ? devRes.devices : [], 'devices');
   } catch (err) {
     setSyncStatus(err.message || 'No se pudo cargar el estado de sync.');
@@ -628,7 +765,7 @@ async function searchMemory(query) {
 }
 
 function drawColorPicker() {
-  document.querySelectorAll('.swatch').forEach(btn => {
+  document.querySelectorAll('.note-composer .swatch').forEach(btn => {
     btn.setAttribute('aria-pressed', String(btn.dataset.color === selectedColor));
   });
 }
@@ -643,14 +780,31 @@ function drawNotes() {
     list.append(empty);
     return;
   }
+  let focusTextarea = null;
   for (const item of annotations) {
     const card = document.createElement('article');
     card.className = 'study-item';
+    const isEditing = editingAnnotationId === item.id;
 
     const head = document.createElement('div');
     head.className = 'study-item-head';
     const meta = document.createElement('span');
     meta.textContent = `Pág. ${item.page ?? '—'} · Frag. ${(item.fragment_idx ?? 0) + 1}`;
+    const actions = document.createElement('div');
+    actions.className = 'study-item-actions';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'study-edit';
+    editBtn.textContent = '✎';
+    editBtn.title = 'Editar anotación';
+    editBtn.setAttribute('aria-label', 'Editar anotación');
+    editBtn.setAttribute('aria-expanded', String(isEditing));
+    editBtn.onclick = () => {
+      editingAnnotationId = isEditing ? null : item.id;
+      drawNotes();
+    };
+
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'study-del';
@@ -658,7 +812,9 @@ function drawNotes() {
     delBtn.title = 'Eliminar anotación';
     delBtn.setAttribute('aria-label', 'Eliminar anotación');
     delBtn.onclick = () => deleteAnnotation(item.id);
-    head.append(meta, delBtn);
+
+    actions.append(editBtn, delBtn);
+    head.append(meta, actions);
 
     const jump = document.createElement('button');
     jump.type = 'button';
@@ -673,7 +829,72 @@ function drawNotes() {
     jump.append(quote);
 
     card.append(head, jump);
-    if (item.note) {
+
+    if (isEditing) {
+      let draftColor = normalizeColor(item.color);
+      const editForm = document.createElement('form');
+      editForm.className = 'note-edit-form';
+
+      const colorRow = document.createElement('div');
+      colorRow.className = 'color-picker note-edit-colors';
+      colorRow.setAttribute('role', 'group');
+      colorRow.setAttribute('aria-label', 'Color de la anotación');
+      const swatchBtns = [];
+      for (const color of ANNOTATION_COLORS) {
+        const sw = document.createElement('button');
+        sw.type = 'button';
+        sw.className = `swatch swatch-${color}`;
+        sw.dataset.color = color;
+        sw.title = colorLabels[color] || color;
+        sw.setAttribute('aria-pressed', String(color === draftColor));
+        sw.onclick = () => {
+          draftColor = color;
+          quote.className = `study-item-quote color-${draftColor}`;
+          for (const b of swatchBtns) b.setAttribute('aria-pressed', String(b.dataset.color === draftColor));
+        };
+        swatchBtns.push(sw);
+        colorRow.append(sw);
+      }
+
+      const textarea = document.createElement('textarea');
+      textarea.rows = 2;
+      textarea.maxLength = 600;
+      textarea.value = item.note || '';
+      textarea.placeholder = 'Nota opcional…';
+      textarea.setAttribute('aria-label', 'Texto de la nota');
+      textarea.onkeydown = event => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          editingAnnotationId = null;
+          drawNotes();
+        }
+      };
+
+      const controls = document.createElement('div');
+      controls.className = 'controls';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'submit';
+      saveBtn.className = 'primary';
+      saveBtn.textContent = 'Guardar';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Cancelar';
+      cancelBtn.onclick = () => {
+        editingAnnotationId = null;
+        drawNotes();
+      };
+      controls.append(saveBtn, cancelBtn);
+
+      editForm.onsubmit = event => {
+        event.preventDefault();
+        updateAnnotation(item.id, { note: textarea.value.trim(), color: draftColor });
+      };
+
+      editForm.append(colorRow, textarea, controls);
+      card.append(editForm);
+      focusTextarea = textarea;
+    } else if (item.note) {
       const note = document.createElement('p');
       note.className = 'study-item-note';
       note.textContent = item.note;
@@ -681,6 +902,7 @@ function drawNotes() {
     }
     list.append(card);
   }
+  if (focusTextarea) focusTextarea.focus();
 }
 
 function drawToc() {
@@ -855,9 +1077,43 @@ async function createAnnotation({ fragment_idx, page, quote, note, color } = {})
   }
 }
 
+async function updateAnnotation(id, changes) {
+  if (!book || !id) return null;
+  const idx = annotations.findIndex(item => item.id === id);
+  if (idx < 0) return null;
+  const payload = {};
+  if ('note' in changes) payload.note = String(changes.note ?? '').trim();
+  if ('color' in changes) payload.color = normalizeColor(changes.color);
+  if ('quote' in changes) payload.quote = String(changes.quote ?? '');
+
+  const previous = annotations;
+  const optimistic = { ...annotations[idx], ...payload };
+  annotations = annotations.map(item => (item.id === id ? optimistic : item));
+  editingAnnotationId = null;
+  drawNotes();
+  if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+  try {
+    const res = await patch(`/books/${book.id}/annotations/${encodeURIComponent(id)}`, payload);
+    const updated = await res.json();
+    if (updated && typeof updated === 'object') {
+      annotations = annotations.map(item => (item.id === id ? { ...item, ...updated } : item));
+      drawNotes();
+      if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+    }
+    return updated;
+  } catch (error) {
+    annotations = previous;
+    drawNotes();
+    if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
+    message(error.message);
+    return null;
+  }
+}
+
 async function deleteAnnotation(id) {
   if (!book || !id) return;
   const previous = annotations;
+  if (editingAnnotationId === id) editingAnnotationId = null;
   annotations = annotations.filter(item => item.id !== id);
   drawNotes();
   if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
@@ -1053,6 +1309,7 @@ async function load(id) {
   sessionStartMs = !document.hidden ? Date.now() : null;
   textView = false;
   annotations = [];
+  editingAnnotationId = null;
   tocItems = [];
   searchResults = [];
   followCache.clear();
@@ -1401,24 +1658,158 @@ $('provider').onchange = event => {
   localStorage.setItem('provider', provider);
   draw();
 };
-$('reading-theme').onchange = event => {
-  const value = event.target.value;
-  readingTheme = readingThemes.includes(value) ? value : 'dark';
-  localStorage.setItem('readingTheme', readingTheme);
-  applyReadingPrefs();
-};
-$('reading-font-size').onchange = event => {
-  const value = event.target.value;
-  readingFontSize = readingFontSizes.includes(value) ? value : '18';
-  localStorage.setItem('readingFontSize', readingFontSize);
-  applyReadingPrefs();
-};
-$('reading-line-height').onchange = event => {
-  const value = event.target.value;
-  readingLineHeight = readingLineHeights.includes(value) ? value : '1.85';
-  localStorage.setItem('readingLineHeight', readingLineHeight);
-  applyReadingPrefs();
-};
+function hasOpenDialog() {
+  return Boolean($('preferences')?.open || $('library-modal')?.open || $('goto-page-modal')?.open);
+}
+
+function stepPlaybackSpeed(direction) {
+  const current = clampSpeed(playbackSpeed);
+  if (direction > 0) {
+    const next = SPEED_OPTIONS.find(rate => rate > current + 0.001);
+    setSpeed(next ?? SPEED_OPTIONS.at(-1), true);
+  } else {
+    const next = [...SPEED_OPTIONS].reverse().find(rate => rate < current - 0.001);
+    setSpeed(next ?? SPEED_OPTIONS[0], true);
+  }
+}
+
+function openGotoPageModal() {
+  const modal = $('goto-page-modal');
+  const input = $('goto-page-input');
+  const label = $('goto-page-label');
+  const err = $('goto-page-error');
+  if (!modal || !input || !book) return;
+  const part = book.parts[state.position] || book.parts[0];
+  const maxPage = Math.max(1, Number(book.pages) || book.parts.at(-1)?.page || 1);
+  if (label) label.textContent = `Número de página (1 – ${maxPage})`;
+  input.min = '1';
+  input.max = String(maxPage);
+  input.value = String(part?.page ?? 1);
+  if (err) { err.textContent = ''; err.hidden = true; }
+  if (!modal.open) {
+    const active = document.activeElement;
+    lastFocusBeforeGoto = isFocusableVisible(active) && !modal.contains(active) ? active : $('document');
+    modal.showModal();
+  }
+  input.focus();
+  input.select();
+}
+
+function closeGotoPageModal() {
+  const modal = $('goto-page-modal');
+  if (modal?.open) modal.close();
+}
+
+function setBackupStatus(text) {
+  const el = $('backup-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
+async function downloadBackup() {
+  const btn = $('backup-download');
+  const includeBooks = Boolean($('backup-include-books')?.checked);
+  if (btn) btn.disabled = true;
+  setBackupStatus('Preparando copia de seguridad…');
+  try {
+    const res = await request(`/api/backup?include_books=${includeBooks ? '1' : '0'}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.download = `lumbre-backup-${stamp}.zip`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBackupStatus('Backup descargado.');
+  } catch (error) {
+    setBackupStatus(error.message || 'No se pudo descargar el backup.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function restoreBackupFile(file) {
+  if (!file) return;
+  setBackupStatus('Restaurando backup…');
+  try {
+    const bytes = await file.arrayBuffer();
+    await request('/api/restore', {
+      method: 'POST',
+      body: bytes,
+      headers: { 'Content-Type': 'application/zip' },
+    });
+    setBackupStatus('Backup restaurado. Actualizando biblioteca…');
+    await Promise.allSettled([
+      listBooks(book?.id),
+      refreshConfig(),
+      refreshSyncPanel(),
+    ]);
+    setBackupStatus('Backup restaurado correctamente.');
+  } catch (error) {
+    setBackupStatus(error.message || 'No se pudo restaurar el backup.');
+  }
+}
+
+$('reading-theme').onchange = event => setReadingPref('theme', event.target.value);
+$('reading-font-size').onchange = event => setReadingPref('fontSize', event.target.value);
+$('reading-line-height').onchange = event => setReadingPref('lineHeight', event.target.value);
+$('typo-font-size')?.addEventListener('change', event => setReadingPref('fontSize', event.target.value));
+$('typo-line-height')?.addEventListener('change', event => setReadingPref('lineHeight', event.target.value));
+document.querySelectorAll('#typo-popover [data-pref]').forEach(btn => {
+  btn.onclick = () => setReadingPref(btn.dataset.pref, btn.dataset.value);
+});
+$('typo-toggle')?.addEventListener('click', event => {
+  event.stopPropagation();
+  setTypoPopoverOpen(!typoPopoverOpen);
+});
+document.addEventListener('click', event => {
+  if (!typoPopoverOpen) return;
+  if (!event.target.closest?.('.typo-anchor')) setTypoPopoverOpen(false);
+});
+$('daily-goal')?.addEventListener('change', event => {
+  const val = Number.parseInt(event.target.value, 10);
+  dailyGoalMinutes = dailyGoalOptions.includes(val) ? val : 15;
+  localStorage.setItem('dailyGoalMinutes', String(dailyGoalMinutes));
+  renderGoalWidget(lastStatsRes);
+});
+$('backup-download')?.addEventListener('click', downloadBackup);
+$('backup-restore')?.addEventListener('change', async event => {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (file) await restoreBackupFile(file);
+});
+$('goto-page-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const input = $('goto-page-input');
+  const err = $('goto-page-error');
+  const page = Number.parseInt(input?.value || '', 10);
+  if (!Number.isInteger(page) || page < 1 || !jumpToPage(page)) {
+    if (err) {
+      err.textContent = Number.isInteger(page) ? `No se encontró la página ${page}.` : 'Ingresá un número válido.';
+      err.hidden = false;
+    }
+    return;
+  }
+  closeGotoPageModal();
+});
+$('close-goto-page')?.addEventListener('click', closeGotoPageModal);
+$('cancel-goto-page')?.addEventListener('click', closeGotoPageModal);
+$('goto-page-modal')?.addEventListener('click', event => {
+  if (event.target === $('goto-page-modal')) closeGotoPageModal();
+});
+$('goto-page-modal')?.addEventListener('close', () => {
+  const candidates = [lastFocusBeforeGoto, $('document'), $('play')];
+  for (const el of candidates) {
+    if (el && !$('goto-page-modal').contains(el) && isFocusableVisible(el)) {
+      el.focus();
+      break;
+    }
+  }
+});
 $('settings').onclick = () => {
   $('preferences').showModal();
   refreshConfig().catch(error => { $('account').textContent = error.message; });
@@ -1436,7 +1827,7 @@ $('toggle-study').onclick = () => setStudyOpen(!studyOpen);
 document.querySelectorAll('.study-tabs button').forEach(btn => {
   btn.onclick = () => setStudyTab(btn.dataset.tab);
 });
-document.querySelectorAll('.swatch').forEach(btn => {
+document.querySelectorAll('.note-composer .swatch').forEach(btn => {
   btn.onclick = () => {
     selectedColor = normalizeColor(btn.dataset.color);
     localStorage.setItem('highlightColor', selectedColor);
@@ -1605,7 +1996,7 @@ document.addEventListener('keydown', event => {
   const key = event.key.toLowerCase();
   const mod = event.ctrlKey || event.metaKey;
   if (mod && event.shiftKey && key === 'f') {
-    if (isEditableTarget(event.target) || $('preferences').open || $('library-modal').open) return;
+    if (isEditableTarget(event.target) || hasOpenDialog()) return;
     event.preventDefault();
     setStudyOpen(true);
     setStudyTab('search');
@@ -1614,14 +2005,22 @@ document.addEventListener('keydown', event => {
     $('search-input').select();
     return;
   }
-  if (mod && !event.shiftKey && !event.altKey && key === 'l') {
-    if (isEditableTarget(event.target) || $('preferences').open) return;
+  if (mod && !event.shiftKey && !event.altKey && key === 'g') {
+    if (isEditableTarget(event.target) || hasOpenDialog() || !book) return;
     event.preventDefault();
+    setTypoPopoverOpen(false);
+    openGotoPageModal();
+    return;
+  }
+  if (mod && !event.shiftKey && !event.altKey && key === 'l') {
+    if (isEditableTarget(event.target) || $('preferences').open || $('goto-page-modal')?.open) return;
+    event.preventDefault();
+    setTypoPopoverOpen(false);
     openLibraryModal();
     return;
   }
   if (mod && !event.shiftKey && ['f', 'k'].includes(key)) {
-    if ($('library-modal').open) return;
+    if ($('library-modal').open || $('goto-page-modal')?.open) return;
     event.preventDefault();
     setStudyOpen(true);
     setStudyTab('search');
@@ -1631,14 +2030,20 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape') {
-    if ($('library-modal').open) return;
-    if (studyOpen && !$('preferences').open) {
+    if (hasOpenDialog()) return;
+    if (typoPopoverOpen) {
+      setTypoPopoverOpen(false, { restoreFocus: true });
+      return;
+    }
+    if (studyOpen) {
       setStudyOpen(false, { restoreFocus: true });
       return;
     }
   }
-  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || $('preferences').open ||
-      $('library-modal').open || isEditableTarget(event.target)) return;
+  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || hasOpenDialog() ||
+      isEditableTarget(event.target)) return;
+  if (event.key === '[') { event.preventDefault(); stepPlaybackSpeed(-1); return; }
+  if (event.key === ']') { event.preventDefault(); stepPlaybackSpeed(1); return; }
   if (event.code === 'Space' && !event.target.closest('button, a')) { event.preventDefault(); toggle(); }
   if (event.code === 'KeyQ') { event.preventDefault(); interrupt(); }
   if (event.key === '/') {
@@ -1681,6 +2086,7 @@ document.addEventListener('keydown', event => {
 });
 
 applyReadingPrefs();
+renderGoalWidget(null);
 drawRenderToggles();
 setStudyOpen(studyOpen);
 setStudyTab(activeTab);
