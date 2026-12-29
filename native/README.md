@@ -12,7 +12,7 @@ native/bin/test
 ./native/build/lector_native
 ```
 
-`bin/test` runs the Qt test suite offscreen (`100% passed`, `0` compiler warnings).
+`bin/test` runs the Qt test suite offscreen (`69 passed, 1 skipped`, `0` compiler warnings).
 The binary starts the service itself: `.venv/bin/python app.py --desktop` from
 the project root, falling back to `python3` when the virtual environment is
 absent. Readiness is the first stdout line, accepted only when it is exactly
@@ -56,11 +56,15 @@ absent. Readiness is the first stdout line, accepted only when it is exactly
 - Keyboard-first reading craft:
   - `Space`: play or pause narration; arrow keys move one fragment
   - `Ctrl+K`: Command Palette
-  - `Ctrl+G`: jump to page / fragment
+  - `Ctrl+L`: visual library cover grid
+  - `Ctrl+G`: jump to page / fragment (plus interactive chapter scrubber)
   - `Ctrl+PgUp` / `Ctrl+PgDn`: previous / next page or section
-  - `M`: toggle bookmark; `Shift+H`: highlight current fragment
-  - `Ctrl+J` / `Alt+Left`: Smart Jump to references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) and back through the jump stack
-  - `Ctrl+F`: in-book search; `Ctrl+B`: toggle sidebar
+  - `S`: dual-page PDF spread mode
+  - `M`: toggle bookmark; `Shift+H`: highlight current fragment (including `orange` and `PATCH` editing)
+  - `V` / `J` / `K` / `Y`: visual selection mode to highlight fragment ranges
+  - `Ctrl+J` / `Alt+←` / `Alt+→`: Smart Jump v2 to references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) with back/forward jump stack
+  - `Ctrl+F`: in-book search; `Ctrl+Shift+F`: global multi-book search; `Ctrl+B`: toggle sidebar
+  - `Ctrl+,`: Settings and ZIP backup/restore (`/api/backup`)
   - `Z` / `Esc`: focus mode toggle and exit
   - `Ctrl+Shift+V`: toggle voice conversation; `?`: shortcuts; `Q`: quit
 
@@ -90,11 +94,14 @@ the same start. One run is one measurement, not a speed comparison.
 
 `OMARCHY_LOOK_*` headless QA flags (`OMARCHY_LOOK_SCREENSHOT`,
 `OMARCHY_LOOK_KEYS`, and related look controls) are honoured for automated
-screenshots and `omarchy agent look app` verification.
+screenshots and `omarchy agent look app` verification. Run `native/bin/look-qa`
+to capture all 13 isolated QA screenshots (including cover grid, spread mode,
+visual mode, settings/backup, and global search).
 
-## Performance and unified capabilities (Rondas 3–17)
+## Performance and unified capabilities (Rondas 3–23)
 
-- **`lumbre_pdf_worker`** (`src/pdf_worker.cpp`): persistent 2-worker C++ pool over `poppler-cpp` + `libpng` (built automatically by CMake when both are present) with input/bounds safety, margin autocrop, and E-Ink 4-bit/8-bit quantization.
-- **`PageImageCache` + `PageImageProvider`** (`src/pageimageprovider.h/.cpp`): thread-safe `QImage` LRU cache strictly bounded in bytes (rejects single images > 50% of budget) with async `page±2` prefetching.
-- **Smart Jump**: `Ctrl+J` jumps to explicit references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`); `Alt+Left` returns through the jump stack.
-- **`Sync` sidebar tab**: `E-Ink` and `Recorte` toggles, direct `→ Tablet` / `→ Kindle` send, hub sync trigger, reading stats summary (streak/today/books), and SSOT memory search.
+- **`lumbre_pdf_worker`** (`src/pdf_worker.cpp`): persistent 2-worker C++ pool over `poppler-cpp` + `libpng` (built automatically by CMake when both are present) with input/bounds safety, margin autocrop, zero-RAM `/locate`, and E-Ink 4-bit/8-bit quantization.
+- **`PageImageCache` + `PageImageProvider`** (`src/pageimageprovider.h/.cpp`): thread-safe `QImage` LRU cache strictly bounded in bytes (rejects single images > 50% of budget) with async `page±2` prefetching and dual-page spread mode (`S`).
+- **Smart Jump v2**: `Ctrl+J` jumps to explicit references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`); `Alt+←` / `Alt+→` navigate back and forward through the jump stack.
+- **Visual library, search & editing**: `Ctrl+L` cover grid, `Ctrl+Shift+F` global multi-book FTS5 search, `V`/`J`/`K`/`Y` visual highlight mode, interactive chapter scrubber, `PATCH` annotation editing (incl. `orange`), and ZIP backup/restore in Settings (`Ctrl+,`).
+- **`Sync` sidebar tab**: `E-Ink` and `Recorte` toggles, direct `→ Tablet` / `→ Kindle` send, hub sync trigger (persistent delta cursors + batch `/api/sync/state` + full `_sync_with_hub()`), reading stats summary (14-day/7-day streak/today/books), managed notebook markers (`<!-- lumbre:annotations:start/end -->`), MCP `0.3.0`, and SSOT memory search.

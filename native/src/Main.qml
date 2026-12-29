@@ -79,6 +79,36 @@ ApplicationWindow {
         return Math.max(win.visualAnchor, win.visualEnd);
     }
 
+    function visualSnippet(text, fromEnd, maxLen) {
+        const clean = (text || "").replace(/\s+/g, " ").trim();
+        if (!clean.length)
+            return "";
+        if (clean.length <= maxLen)
+            return clean;
+        if (fromEnd)
+            return "…" + clean.slice(clean.length - (maxLen - 1)).trim();
+        return clean.slice(0, maxLen - 1).trim() + "…";
+    }
+
+    function visualPreviewText() {
+        if (backend.size <= 0)
+            return "";
+        const start = win.visualRangeStart();
+        const end = win.visualRangeEnd();
+        const count = end - start + 1;
+        if (start === end) {
+            const single = win.visualSnippet(backend.rangeText(start, start), false, 48);
+            if (!single.length)
+                return qsTr("1 fragmento");
+            return qsTr("1 fragmento · «%1»").arg(single);
+        }
+        const first = win.visualSnippet(backend.rangeText(start, start), false, 28);
+        const last = win.visualSnippet(backend.rangeText(end, end), true, 28);
+        if (!first.length && !last.length)
+            return qsTr("%1 fragmentos").arg(count);
+        return qsTr("%1 fragmentos · «%2» → «%3»").arg(count).arg(first).arg(last);
+    }
+
     function toggleVisualMode() {
         if (backend.size <= 0)
             return;
@@ -1337,22 +1367,46 @@ ApplicationWindow {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.topMargin: 10
                 z: 10
-                radius: 999
+                radius: 12
                 color: theme.colors.selection || theme.background
                 border.color: theme.accent
                 border.width: 1
-                implicitWidth: visualModeLabel.implicitWidth + 24
-                implicitHeight: visualModeLabel.implicitHeight + 12
+                readonly property int maxBannerWidth: Math.max(120, parent.width - 24)
+                implicitWidth: Math.min(maxBannerWidth, Math.max(visualModeLabel.implicitWidth, visualModePreview.implicitWidth) + 24)
+                implicitHeight: visualModeCol.implicitHeight + 12
+                width: implicitWidth
 
-                Label {
-                    id: visualModeLabel
+                ColumnLayout {
+                    id: visualModeCol
                     anchors.centerIn: parent
-                    text: qsTr("Selección #%1–#%2 · Y guardar · Esc cancelar")
-                          .arg(win.visualRangeStart() + 1)
-                          .arg(win.visualRangeEnd() + 1)
-                    color: theme.accent
-                    font.bold: true
-                    font.pixelSize: 12
+                    width: Math.max(0, parent.width - 24)
+                    spacing: 2
+
+                    Label {
+                        id: visualModeLabel
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideRight
+                        text: qsTr("Selección #%1–#%2 · Y guardar · Esc cancelar")
+                              .arg(win.visualRangeStart() + 1)
+                              .arg(win.visualRangeEnd() + 1)
+                        color: theme.accent
+                        font.bold: true
+                        font.pixelSize: 12
+                    }
+
+                    Label {
+                        id: visualModePreview
+                        objectName: "visualModePreview"
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideMiddle
+                        visible: text.length > 0
+                        text: win.visualMode ? win.visualPreviewText() : ""
+                        color: theme.foreground
+                        opacity: 0.88
+                        font.pixelSize: 11
+                    }
                 }
             }
         }
@@ -2726,7 +2780,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         text: qsTr("Restaurar respaldo")
                         enabled: backend.ready && !backend.backupBusy
-                        onClicked: backend.restoreBackup(backupPathInput.text)
+                        onClicked: restoreConfirmDialog.open()
                     }
                 }
 
@@ -2739,6 +2793,52 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                     font.pixelSize: 12
                     color: backend.backupError ? (theme.colors.red || "#f7768e") : theme.accent
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: restoreConfirmDialog
+        objectName: "restoreConfirmDialog"
+        title: qsTr("Confirmar restauración")
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(380, win.width - 48)
+        modal: true
+        focus: true
+        topPadding: 16
+        bottomPadding: 12
+        leftPadding: 20
+        rightPadding: 20
+        Material.elevation: 8
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            border.width: 1
+            radius: theme.radius
+        }
+        Overlay.modal: Rectangle { color: "#80000000" }
+        contentItem: Label {
+            text: qsTr("Restaurar este respaldo sobrescribirá la base de datos local, la memoria y los cuadernos. ¿Querés continuar?")
+            wrapMode: Text.Wrap
+            color: theme.foreground
+            font.pixelSize: 13
+        }
+        footer: DialogButtonBox {
+            background: Item {}
+            Button {
+                objectName: "restoreCancelBtn"
+                text: qsTr("Cancelar")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                onClicked: restoreConfirmDialog.close()
+            }
+            Button {
+                objectName: "restoreConfirmBtn"
+                text: qsTr("Restaurar")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: {
+                    restoreConfirmDialog.close();
+                    backend.restoreBackup(backupPathInput.text);
                 }
             }
         }

@@ -552,7 +552,11 @@ int main(int argc, char **argv) {
     if (strcmp(argv[2], "queue") == 0) {
         return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL, NULL) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[2], "pull") == 0 && argc >= 4) {
+    if (strcmp(argv[2], "pull") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "Uso: %s <http://hub:8788> pull <book_id>\n", argv[0]);
+            return 2;
+        }
         char path[256];
         if (build_pull_path(path, sizeof(path), argv[3]) != 0) {
             fprintf(stderr, "book_id inválido: %s\n", argv[3]);
@@ -560,7 +564,11 @@ int main(int argc, char **argv) {
         }
         return http_exchange(&hub, "GET", path, NULL, NULL) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[2], "ack") == 0 && argc >= 5) {
+    if (strcmp(argv[2], "ack") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Uso: %s <http://hub:8788> ack <item_id> <delivered|downloaded|failed|cancelled>\n", argv[0]);
+            return 2;
+        }
         char body[256];
         if (build_ack_body(body, sizeof(body), argv[3], argv[4]) < 0) {
             fprintf(stderr, "item_id o status inválido: %s %s\n", argv[3], argv[4]);
@@ -568,7 +576,11 @@ int main(int argc, char **argv) {
         }
         return http_exchange(&hub, "POST", "/api/devices/kindle/queue", body, NULL) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[2], "sync") == 0 && argc >= 5) {
+    if (strcmp(argv[2], "sync") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Uso: %s <http://hub:8788> sync <book_id> <page> [position]\n", argv[0]);
+            return 2;
+        }
         long page = 0;
         long position = 0;
         if (parse_strict_long(argv[4], 0, INT_MAX, &page) != 0) {
@@ -586,7 +598,11 @@ int main(int argc, char **argv) {
         }
         return http_exchange(&hub, "POST", "/api/sync/state", body, NULL) == 0 ? 0 : 1;
     }
-    if (strcmp(argv[2], "page") == 0 && argc >= 5) {
+    if (strcmp(argv[2], "page") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Uso: %s <http://hub:8788> page <book_id> <page> [scale] [out_file]\n", argv[0]);
+            return 2;
+        }
         long page = 0;
         long scale = 800;
         if (parse_strict_long(argv[4], 1, INT_MAX, &page) != 0) {

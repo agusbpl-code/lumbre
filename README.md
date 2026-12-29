@@ -115,21 +115,26 @@ Tanto la ventana nativa Qt6 como la versión web incluyen herramientas de lectur
 - **Importación directa**: arrastrar y soltar archivos PDF/EPUB sobre la ventana o usar **Importar** / copiar a la carpeta de la biblioteca.
 - **Atajos clave**:
   - `Ctrl+K`: Paleta de comandos (*Command Palette*)
-  - `Ctrl+G`: Ir a página / fragmento
+  - `Ctrl+L`: Biblioteca visual (*cover grid*)
+  - `Ctrl+G`: Ir a página / fragmento (más barra interactiva de capítulos / *scrubber*)
   - `Ctrl+PgUp` / `Ctrl+PgDn`: Cambiar de página o capítulo
   - `Ctrl+F`: Buscar en el libro (FTS5)
+  - `Ctrl+Shift+F`: Búsqueda global en toda la biblioteca (multi-libro)
   - `Ctrl+B`: Alternar barra lateral
+  - `Ctrl+,`: Configuración y respaldo/restauración ZIP (`/api/backup`)
+  - `S`: Modo doble página (*spread mode*) en PDF
   - `M`: Agregar / quitar marcador
-  - `Shift+H`: Resaltar fragmento actual
-  - `Ctrl+J` / `Alt+Left`: *Smart Jump* a referencias (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) y volver por el historial
+  - `Shift+H`: Resaltar fragmento actual (colores incl. `orange`, edición `PATCH`)
+  - `V` / `J` / `K` / `Y`: Modo selección visual para resaltar rangos de fragmentos
+  - `Ctrl+J` / `Alt+←` / `Alt+→`: *Smart Jump v2* a referencias (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) con historial atrás/adelante
   - `Z` / `Esc`: Modo foco (ocultar controles) y salir
 
 ## Pruebas
 
 ```sh
-python3 -m unittest discover -s tests -v     # 117 passed, 4 skipped
-node --test tests/flow.test.mjs              # 11/11 passed
-./native/bin/build && ./native/bin/test      # Qt6: 100% passed, 0 warnings
+python3 -m unittest discover -s tests -v     # 158 passed, 4 skipped
+node --test tests/flow.test.mjs              # 18/18 passed
+./native/bin/build && ./native/bin/test      # Qt6: 69 passed, 1 skipped, 0 warnings
 cc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lumbre_kindle && /tmp/lumbre_kindle --selftest
 npm install --no-save playwright
 PYTHON=.venv/bin/python node tests/browser.cjs
@@ -162,24 +167,25 @@ Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin
 | `device` | `LUMBRE_HUB_URL=http://<hub>:8788 ./lector` | Cliente offline-first con sincronización de deltas |
 | `mcp` | `./lector --mcp` | Servidor MCP built-in (JSON-RPC 2.0 sobre `stdio`, stdlib pura) |
 
-### Capacidades built-in (Rondas 1–17)
+### Capacidades built-in (Rondas 1–23)
 - **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), escrituras atómicas con `mkstemp`, indexados en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
-- **Notebooks Markdown (`notebooks.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con escrituras atómicas (`mkstemp`), sincronizados automáticamente con las anotaciones SQLite (con validación YAML en `annotations.py`).
-- **Sync nativo + OPDS 1.2 (`stats.py`, `opds.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (LWW por `updated_at`), `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW + upsert de duración), `/api/devices`, `/api/devices/<id>/queue`, `/opds`, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
-- **Servidor MCP `0.2.0` (`mcp_server.py`)**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `get_reading_state`, `add_annotation`, búsqueda FTS5, memoria SSOT y envío a dispositivos.
+- **Notebooks Markdown (`notebooks.py`, `annotations.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con bloques gestionados (`<!-- lumbre:annotations:start -->` / `<!-- lumbre:annotations:end -->`), escrituras atómicas (`mkstemp`), validación YAML, edición `PATCH` con color `orange` y marcas `annotations.updated_at` sincronizadas bidireccionalmente con SQLite.
+- **Sync nativo, respaldo + OPDS 1.2 (`stats.py`, `opds.py`, `app.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (batch + LWW por `updated_at`), cursores de delta persistentes con `_sync_with_hub()` completo, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW, racha de 14/7 días y upsert de duración), respaldo/restauración ZIP (`/api/backup`), `/api/devices`, `/api/devices/<id>/queue`, `/opds` con paridad de 8 extensiones (`.epub`, `.pdf`, `.azw3`, `.mobi`, `.fb2`, `.djvu`, `.cbz`, `.cbr`) y caché LRU en RAM, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
+- **Servidor MCP `0.3.0` (`mcp_server.py`)**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://memory/*`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `get_reading_state`, `add_annotation`, `update_annotation`, `delete_annotation`, `export_study_pack`, búsqueda FTS5, memoria SSOT y envío a dispositivos.
 - **Clientes multi-dispositivo**:
-  - **Android (`android/src/ReaderActivity.java`)**: sincronización bidireccional offline-first con parseo `org.json`, replay de cola local `dirty.<bookId>`, pull desde `/api/sync/state` con resolución LWW por `updated_at` y diálogo de cola pendiente.
-  - **Kindle 4 (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`) con subcomandos `status`, `queue`, `sync`, `page <book_id> <page> [scale] [out_file]` y `--selftest`.
+  - **Android (`android/src/ReaderActivity.java`)**: sincronización bidireccional offline-first con parseo `org.json`, replay de cola local `dirty.<bookId>`, pull desde `/api/sync/state` con resolución LWW por `updated_at`, descarga interactiva desde la cola del dispositivo y sincronización de estadísticas (`stats.pending_events`).
+  - **Kindle 4 (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`) con `TCP_NODELAY`, subcomandos `status`, `queue`, `sync` (con `updated_at`), `pull`, `ack`, `page <book_id> <page> [scale] [out_file]` y `--selftest`.
 - **Agente omnipotente (`actions.py`, `providers.py`)**: comandos compuestos en español rioplatense con ordinales (*"andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave"*), `send_to_device`, `sync_devices`, `undo_last_action`, proveedor local `OllamaProvider`, lecturas HTTP JSON acotadas y validación de URLs.
-- **Renderizado C++ y endurecimiento (`native/src/pdf_worker.cpp`, `books.py`, `narration.py`, `db.py`, `shelf.py`, `voice.py`)**: pool persistente de 2 workers `poppler-cpp` + `libpng` con protección en `pdf_worker`, autocrop de márgenes y cuantización E-Ink 4-bit/8-bit (`?format=eink&crop=1`), narración RAM-first con *inflight coalescing*, recolección de conexiones SQLite de hilos terminados, aborto seguro en `shelf.py` y validación PCM en `voice.py`.
+- **Renderizado C++, narración y lectura (`native/src/pdf_worker.cpp`, `books.py`, `narration.py`, `db.py`, `shelf.py`, `voice.py`)**: pool persistente de 2 workers `poppler-cpp` + `libpng`, autocrop de márgenes y cuantización E-Ink 4-bit/8-bit (`?format=eink&crop=1`), `/locate` zero-RAM, `shelf.sync` en paralelo, caché RAM de narración acotada por bytes con prioridad a Piper, *warmup* e *inflight coalescing*, recolección de conexiones SQLite de hilos terminados, aborto seguro en `shelf.py` y validación PCM en `voice.py`.
 
 ### Benchmarks verificados (`python3 tests/bench_perf.py`)
 
 | Operación | Resultado | Notas |
 | --- | --- | --- |
-| FTS5 (2000 frags, 200 queries) | `p50=0.51 ms` · `p99=0.70 ms` | SQLite FTS5 `unicode61` |
-| `shelf.sync` | cold `176 ms` · warm `0.19 ms` | stat-cache |
-| PDF render (`cpp-worker` pool) | cold `37.8 ms` · LRU `0.001 ms` | `poppler-cpp` (2 workers) + presupuesto en MB |
+| FTS5 (2000 frags, 200 queries) | `p50=0.53 ms` · `p99=0.71 ms` | SQLite FTS5 `unicode61` |
+| `shelf.sync` | cold `54.9 ms` · warm `0.20 ms` | stat-cache + escaneo paralelo |
+| `/locate` | cold `30.2 ms` · warm `0.020 ms` | zero-RAM |
+| PDF render (`cpp-worker` pool) | cold `41.8 ms` · LRU `0.001 ms` | `poppler-cpp` (2 workers) + presupuesto en MB |
 | Ahorro E-Ink 4-bit + autocrop | **66.1% menos peso** | `?format=eink&crop=1` |
-| Narración prefetch hit | `0.007 ms` | RAM-first + *inflight coalescing* |
-| Estrés HTTP 16 clientes (256 reqs) | `p50=41.9 ms` · `err=0` | `peak_py=4.5 MB` · `RSS=40.2 MB` |
+| Narración prefetch hit | `0.009 ms` | RAM acotada por bytes + Piper priority + *warmup* |
+| Estrés HTTP 16 clientes (256 reqs) | `p50=19.9 ms` · `err=0` | `peak_py=4.5 MB` · `RSS=40.7 MB` |

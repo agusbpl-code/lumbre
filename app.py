@@ -5,18 +5,22 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,8 +76,64 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
+_RESTORE_LOCK = threading.Lock()
+_DB_GATE_COND = threading.Condition(threading.Lock())
+_DB_GATE_LOCAL = threading.local()
+_DB_GATE_READERS = 0
+_DB_GATE_WRITER_ACTIVE = False
+_DB_GATE_WRITERS_WAITING = 0
+
+
+@contextmanager
+def _db_read_gate():
+    global _DB_GATE_READERS
+    depth = getattr(_DB_GATE_LOCAL, 'depth', 0)
+    if depth > 0:
+        _DB_GATE_LOCAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _DB_GATE_LOCAL.depth = depth
+        return
+    with _DB_GATE_COND:
+        while _DB_GATE_WRITER_ACTIVE or _DB_GATE_WRITERS_WAITING > 0:
+            _DB_GATE_COND.wait()
+        _DB_GATE_READERS += 1
+    _DB_GATE_LOCAL.depth = 1
+    try:
+        yield
+    finally:
+        _DB_GATE_LOCAL.depth = 0
+        with _DB_GATE_COND:
+            _DB_GATE_READERS -= 1
+            if _DB_GATE_READERS == 0:
+                _DB_GATE_COND.notify_all()
+
+
+@contextmanager
+def _db_write_gate():
+    global _DB_GATE_WRITER_ACTIVE, _DB_GATE_WRITERS_WAITING
+    with _DB_GATE_COND:
+        _DB_GATE_WRITERS_WAITING += 1
+        try:
+            while _DB_GATE_WRITER_ACTIVE or _DB_GATE_READERS > 0:
+                _DB_GATE_COND.wait()
+            _DB_GATE_WRITER_ACTIVE = True
+        finally:
+            _DB_GATE_WRITERS_WAITING -= 1
+    try:
+        yield
+    finally:
+        with _DB_GATE_COND:
+            _DB_GATE_WRITER_ACTIVE = False
+            _DB_GATE_COND.notify_all()
+
+
+@contextmanager
 def database():
-    return db_mod.connection(DB_PATH)
+    with _db_read_gate():
+        with db_mod.connection(DB_PATH) as conn:
+            yield conn
 
 
 def _get_playback_speed(conn):
@@ -285,6 +345,55 @@ def _get_page_etag(cache_key, png):
 def _clear_page_etag_cache():
     with _PAGE_ETAG_CACHE_LOCK:
         _PAGE_ETAG_CACHE.clear()
+
+
+def _clear_page_cache():
+    cache = getattr(books_mod, 'DEFAULT_PAGE_CACHE', None)
+    if cache is None:
+        return
+    clear_fn = getattr(cache, 'clear', None)
+    if callable(clear_fn):
+        clear_fn()
+    cache_dir = getattr(cache, 'cache_dir', None)
+    if cache_dir is not None:
+        cache_path = Path(cache_dir)
+        if cache_path.is_dir():
+            for child in list(cache_path.iterdir()):
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _validate_restore_zip(raw_zip):
+    if not raw_zip:
+        raise ValueError('El archivo ZIP de respaldo está vacío.')
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip), mode='r') as zf:
+            infos = zf.infolist()
+            if not infos:
+                raise ValueError('El archivo ZIP de respaldo está vacío.')
+            manifest_info = next((i for i in infos if i.filename == backup_mod.MANIFEST_NAME), None)
+            if manifest_info is None:
+                raise ValueError('El respaldo no incluye manifest.json.')
+            if manifest_info.flag_bits & 0x1:
+                raise ValueError('No se admiten archivos ZIP cifrados.')
+            if manifest_info.file_size > 16 * 1024 * 1024:
+                raise ValueError('manifest.json excede el tamaño máximo permitido.')
+            with zf.open(manifest_info, 'r') as mfh:
+                raw_manifest = mfh.read(16 * 1024 * 1024 + 1)
+            if len(raw_manifest) > 16 * 1024 * 1024:
+                raise ValueError('manifest.json excede el tamaño máximo permitido.')
+            manifest = json.loads(raw_manifest.decode('utf-8'))
+            if not isinstance(manifest, dict):
+                raise ValueError('manifest.json debe ser un objeto JSON.')
+    except ValueError:
+        raise
+    except (zipfile.BadZipFile, OSError, RuntimeError, zipfile.LargeZipFile, UnicodeDecodeError) as exc:
+        raise ValueError('El archivo ZIP de respaldo está dañado o no es válido.') from exc
 
 
 def _read_static_cached(file: Path):
@@ -1261,14 +1370,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output({'device_id': dev_id, 'queue': queue_items})
             if path == '/opds':
                 base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
-                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url), 'application/atom+xml; charset=utf-8')
+                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url, cover_cache_dir=DATA / 'covers'), 'application/atom+xml; charset=utf-8')
             if path == '/opds/opensearch.xml':
                 base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
                 return self.output(opds_mod.build_opensearch_xml(base_url=base_url), 'application/opensearchdescription+xml; charset=utf-8')
             if path == '/opds/search':
                 q = (query.get('q', [''])[0] or '').strip()
                 base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
-                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url, title=f'Lumbre: {q}', query=q), 'application/atom+xml; charset=utf-8')
+                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url, title=f'Lumbre: {q}', query=q, cover_cache_dir=DATA / 'covers'), 'application/atom+xml; charset=utf-8')
             if path.startswith('/download/'):
                 rel = path.removeprefix('/download/')
                 try:
@@ -1423,16 +1532,23 @@ class Handler(BaseHTTPRequestHandler):
             if content_type not in ('', 'application/zip', 'application/x-zip-compressed'):
                 raise ValueError('Se esperaba Content-Type: application/zip.')
             raw_zip = self.body(_MAX_RESTORE_BYTES)
-            db_mod.close_all(DB_PATH)
-            result = backup_mod.restore_backup_zip(raw_zip, DB_PATH, MEMORY_DIR, NOTEBOOKS_DIR, LIBRARY)
-            db_mod.initialize(DB_PATH)
-            with database() as conn:
-                memory_mod.sync_from_disk(conn, MEMORY_DIR)
-            _invalidate_catalog_cache()
-            _invalidate_status_disk_cache()
-            read_book.cache_clear()
-            book_pdf.cache_clear()
-            _clear_page_etag_cache()
+            _validate_restore_zip(raw_zip)
+            with _RESTORE_LOCK:
+                with _db_write_gate():
+                    try:
+                        db_mod.close_all(DB_PATH)
+                        result = backup_mod.restore_backup_zip(raw_zip, DB_PATH, MEMORY_DIR, NOTEBOOKS_DIR, LIBRARY)
+                    finally:
+                        db_mod.initialize(DB_PATH)
+                with database() as conn:
+                    memory_mod.sync_from_disk(conn, MEMORY_DIR)
+                _invalidate_catalog_cache()
+                _invalidate_status_disk_cache()
+                read_book.cache_clear()
+                book_pdf.cache_clear()
+                _clear_page_etag_cache()
+                opds_mod.clear_caches()
+                _clear_page_cache()
             return self.output(result, status=200)
         if path == '/import':
             data = self.body(50 * 1024 * 1024)

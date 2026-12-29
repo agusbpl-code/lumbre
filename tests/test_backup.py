@@ -16,9 +16,11 @@ from urllib.request import Request, urlopen
 import annotations as annotations_mod
 import app
 import backup as backup_mod
+import books as books_mod
 import db as db_mod
 import memory as memory_mod
 import notebooks as notebooks_mod
+import opds as opds_mod
 
 
 class _DummyAuth:
@@ -60,6 +62,8 @@ class BackupAndCacheTests(unittest.TestCase):
         app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR = self._orig
         app._STATIC_CACHE.clear()
         app._clear_page_etag_cache()
+        opds_mod.clear_caches()
+        books_mod.DEFAULT_PAGE_CACHE.clear()
         self.tmp.cleanup()
 
     def _req(self, path, method='GET', body=None, headers=None):
@@ -290,6 +294,179 @@ class BackupAndCacheTests(unittest.TestCase):
             st = json.loads(resp.read().decode('utf-8'))
         self.assertTrue(st['ok'])
         self.assertEqual(st['devices'], 0)
+
+    def test_bad_zip_and_restore_failure_leave_db_initialized(self):
+        with app.database() as conn:
+            created = annotations_mod.create_annotation(
+                conn, 'demo', 0, 1, 'Conservar siempre', note='ok', color='yellow', source='user',
+            )
+
+        # 1. Garbage non-ZIP payload is rejected before closing live DB connections
+        with mock.patch.object(db_mod, 'close_all', wraps=db_mod.close_all) as close_spy:
+            with self.assertRaises(HTTPError) as ctx:
+                self._req('/api/restore', method='POST', body=b'not-a-zip',
+                          headers={'Content-Type': 'application/zip'})
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+            self.assertEqual(close_spy.call_count, 0)
+
+        # 2. ZIP missing manifest.json is rejected before closing live DB connections
+        no_manifest_buf = io.BytesIO()
+        with zipfile.ZipFile(no_manifest_buf, 'w') as zf:
+            zf.writestr('only.txt', b'hello')
+        with mock.patch.object(db_mod, 'close_all', wraps=db_mod.close_all) as close_spy:
+            with self.assertRaises(HTTPError) as ctx:
+                self._req('/api/restore', method='POST', body=no_manifest_buf.getvalue(),
+                          headers={'Content-Type': 'application/zip'})
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+            self.assertEqual(close_spy.call_count, 0)
+
+        # 3. Failure during restore_backup_zip still re-initializes DB via finally
+        valid_zip = backup_mod.create_backup_zip(app.DB_PATH, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+        try:
+            raw_valid = valid_zip.read_bytes()
+        finally:
+            valid_zip.unlink(missing_ok=True)
+
+        with (
+            mock.patch.object(backup_mod, 'restore_backup_zip', side_effect=ValueError('fallo simulado')),
+            mock.patch.object(db_mod, 'initialize', wraps=db_mod.initialize) as init_spy,
+        ):
+            with self.assertRaises(HTTPError) as ctx:
+                self._req('/api/restore', method='POST', body=raw_valid,
+                          headers={'Content-Type': 'application/zip'})
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+            self.assertEqual(init_spy.call_count, 1)
+
+        # DB remains initialized and serves normal requests with original data
+        with self._req('/books/demo/annotations') as resp:
+            self.assertEqual(resp.status, 200)
+            anns = json.loads(resp.read().decode('utf-8'))['annotations']
+        self.assertEqual([a['id'] for a in anns], [created['id']])
+        with self._req('/api/status') as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.loads(resp.read().decode('utf-8'))['ok'])
+
+    def test_successful_restore_clears_opds_and_page_caches(self):
+        with self._req('/api/backup') as resp:
+            self.assertEqual(resp.status, 200)
+            zip_bytes = resp.read()
+
+        # Warm OPDS caches
+        (app.LIBRARY / 'muestra.epub').write_bytes(b'epub-bytes')
+        opds_mod._cover_ram_put(('fake', 1, 10), b'\x89PNGdata', 'image/png')
+        opds_mod.build_opds_feed(app.LIBRARY, base_url=self.base)
+        self.assertTrue(opds_mod._COVER_CACHE)
+        self.assertTrue(opds_mod._FEED_CACHE)
+        self.assertTrue(opds_mod._CATALOG_CACHE)
+
+        # Warm PageRenderCache (RAM + disk)
+        page_cache = books_mod.DEFAULT_PAGE_CACHE
+        page_cache.put_png('demo', 1, b'\x89PNGpage', dpi=1500)
+        page_cache.put_layout('demo', 1, {'words': []}, dpi=1500)
+        self.assertGreater(page_cache.memory_bytes(), 0)
+        self.assertTrue(list((app.DATA / 'pages').rglob('*')))
+
+        with mock.patch.object(opds_mod, 'clear_caches', wraps=opds_mod.clear_caches) as opds_clear_spy:
+            with self._req('/api/restore', method='POST', body=zip_bytes,
+                           headers={'Content-Type': 'application/zip'}) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode('utf-8'))['ok'])
+            self.assertEqual(opds_clear_spy.call_count, 1)
+
+        self.assertFalse(opds_mod._COVER_CACHE)
+        self.assertFalse(opds_mod._FEED_CACHE)
+        self.assertFalse(opds_mod._CATALOG_CACHE)
+        self.assertEqual(page_cache.memory_bytes(), 0)
+        self.assertIsNone(page_cache.get_png('demo', 1, dpi=1500))
+        self.assertIsNone(page_cache.get_layout('demo', 1, dpi=1500))
+        self.assertEqual(list((app.DATA / 'pages').rglob('*.png')), [])
+        self.assertEqual(list((app.DATA / 'pages').rglob('*.json')), [])
+
+    def test_concurrent_reads_during_restore_do_not_fail(self):
+        with self._req('/api/backup') as resp:
+            self.assertEqual(resp.status, 200)
+            zip_bytes = resp.read()
+
+        entered_restore = threading.Event()
+        release_restore = threading.Event()
+        orig_restore = backup_mod.restore_backup_zip
+
+        def paused_restore(*args, **kwargs):
+            entered_restore.set()
+            release_restore.wait(timeout=5.0)
+            return orig_restore(*args, **kwargs)
+
+        errors = []
+        restore_result = {}
+
+        def do_restore():
+            try:
+                with self._req('/api/restore', method='POST', body=zip_bytes,
+                               headers={'Content-Type': 'application/zip'}) as resp:
+                    restore_result['status'] = resp.status
+                    restore_result['body'] = json.loads(resp.read().decode('utf-8'))
+            except Exception as exc:
+                errors.append(('restore', exc))
+
+        def do_read(idx, path):
+            try:
+                with self._req(path) as resp:
+                    if resp.status != 200:
+                        errors.append((f'read-{idx}-{path}', f'status {resp.status}'))
+                    else:
+                        json.loads(resp.read().decode('utf-8'))
+            except Exception as exc:
+                errors.append((f'read-{idx}-{path}', exc))
+
+        with mock.patch.object(backup_mod, 'restore_backup_zip', side_effect=paused_restore):
+            t_restore = threading.Thread(target=do_restore)
+            t_restore.start()
+            self.assertTrue(entered_restore.wait(timeout=5.0))
+
+            # Fire concurrent reads while restore is parked between close_all and initialize
+            readers = [
+                threading.Thread(target=do_read, args=(i, path))
+                for i, path in enumerate(('/api/status', '/books', '/books/demo/annotations') * 3)
+            ]
+            for t in readers:
+                t.start()
+
+            release_restore.set()
+            t_restore.join(timeout=5.0)
+            for t in readers:
+                t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(restore_result.get('status'), 200)
+        self.assertTrue(restore_result['body']['ok'])
+
+    def test_opds_cold_thumbnail_mime_inference(self):
+        opds_mod.clear_caches()
+        epub_path = app.LIBRARY / 'cold.epub'
+        pdf_path = app.LIBRARY / 'cold.pdf'
+        epub_path.write_bytes(b'fake-epub')
+        pdf_path.write_bytes(b'fake-pdf')
+
+        # Cold RAM and no disk cover cache: infer by extension
+        feed_ext = opds_mod.build_opds_feed(
+            app.LIBRARY, base_url=self.base, cover_cache_dir=app.DATA / 'covers',
+        ).decode('utf-8')
+        self.assertIn('href="' + self.base + '/cover/cold.epub" type="image/jpeg"', feed_ext)
+        self.assertIn('href="' + self.base + '/cover/cold.pdf" type="image/png"', feed_ext)
+
+        # Warm disk cover cache header with RAM cleared: infer from disk header
+        opds_mod.clear_caches()
+        cover_file = opds_mod.cover_cache_path(app.DATA / 'covers', epub_path)
+        cover_file.parent.mkdir(parents=True, exist_ok=True)
+        cover_file.write_bytes(b'image/webp\nRIFFfakewebp')
+        feed_disk = opds_mod.build_opds_feed(
+            app.LIBRARY, base_url=self.base, cover_cache_dir=app.DATA / 'covers',
+        ).decode('utf-8')
+        self.assertIn('href="' + self.base + '/cover/cold.epub" type="image/webp"', feed_disk)
+        self.assertIn('href="' + self.base + '/cover/cold.pdf" type="image/png"', feed_disk)
 
 
 if __name__ == '__main__':

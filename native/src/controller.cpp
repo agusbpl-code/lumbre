@@ -2246,6 +2246,8 @@ void Controller::jumpForward() {
 }
 
 void Controller::downloadBackup(const QString &destPath, bool includeBooks) {
+    if (m_backupBusy)
+        return;
     auto setBackupState = [this](bool busy, bool isError, const QString &status) {
         m_backupBusy = busy;
         m_backupError = isError;
@@ -2301,6 +2303,8 @@ void Controller::downloadBackup(const QString &destPath, bool includeBooks) {
 }
 
 void Controller::restoreBackup(const QString &srcPath) {
+    if (m_backupBusy)
+        return;
     auto setBackupState = [this](bool busy, bool isError, const QString &status) {
         m_backupBusy = busy;
         m_backupError = isError;
@@ -2325,6 +2329,12 @@ void Controller::restoreBackup(const QString &srcPath) {
         setBackupState(false, true, tr("No se pudo leer el archivo %1.").arg(localPath));
         return;
     }
+    constexpr qint64 maxBackupBytes = 256LL * 1024 * 1024;
+    if (file.size() > maxBackupBytes) {
+        file.close();
+        setBackupState(false, true, tr("El archivo ZIP supera el límite máximo de 256 MB."));
+        return;
+    }
     const QByteArray data = file.readAll();
     file.close();
     if (data.isEmpty()) {
@@ -2347,9 +2357,111 @@ void Controller::restoreBackup(const QString &srcPath) {
             setBackupState(false, true, detail.isEmpty() ? tr("No se pudo restaurar el respaldo.") : detail);
             return;
         }
+        m_prefetchedPages.clear();
+        m_inflightPages.clear();
+        if (m_pageImageCache)
+            m_pageImageCache->clear();
+        m_progressDirty = false;
+        m_progressTimer.stop();
         refreshLibrary();
-        refreshAnnotations();
         refreshSyncPanel();
+        if (!m_bookId.isEmpty()) {
+            const QString targetBookId = m_bookId;
+            const QString bookPath = QStringLiteral("/books/%1")
+                .arg(QString::fromLatin1(QUrl::toPercentEncoding(targetBookId)));
+            QNetworkRequest bookReq(m_base.resolved(QUrl(bookPath)));
+            bookReq.setTransferTimeout(15000);
+            QNetworkReply *bookReply = m_network->get(bookReq);
+            connect(bookReply, &QNetworkReply::finished, this, [this, bookReply, targetBookId] {
+                bookReply->deleteLater();
+                if (!m_ready || m_bookId != targetBookId)
+                    return;
+                const QJsonObject book = QJsonDocument::fromJson(bookReply->readAll()).object();
+                const QJsonArray parts = book.value(QStringLiteral("parts")).toArray();
+                cancelConversation(true);
+                ++m_revision;
+                if (m_speech) {
+                    m_speech->abort();
+                    m_speech = nullptr;
+                }
+                clearAudio();
+                resetNarration();
+                m_prefetchedPages.clear();
+                m_inflightPages.clear();
+                if (m_pageImageCache)
+                    m_pageImageCache->clear();
+                if (bookReply->error() != QNetworkReply::NoError || parts.isEmpty()) {
+                    if (m_pendingJumpBook == targetBookId) {
+                        m_pendingJumpBook.clear();
+                        m_pendingJumpFragment = -1;
+                        m_pendingJumpPage = -1;
+                    }
+                    m_jumpStack.clear();
+                    m_jumpForwardStack.clear();
+                    emit jumpHistoryChanged();
+                    if (!m_annotations.isEmpty()) {
+                        m_annotations.clear();
+                        emit annotationsChanged();
+                    }
+                    if (!m_toc.isEmpty()) {
+                        m_toc.clear();
+                        emit tocChanged();
+                    }
+                    setHighlight(QStringLiteral("{\"locatable\":false}"));
+                    setParts({});
+                    setPosition(0);
+                    setTitle({});
+                    setPages(1);
+                    setFormat({});
+                    setPageImageUrl({});
+                    setBookId({});
+                    setMode(QStringLiteral("paused"));
+                    setCommandFeedback(tr("El libro abierto ya no existe en el respaldo restaurado."));
+                    return;
+                }
+                QVariantList loaded;
+                loaded.reserve(parts.size());
+                for (const QJsonValue &part : parts) {
+                    const QJsonObject object = part.toObject();
+                    loaded.append(QVariantMap{{QStringLiteral("page"), object.value(QStringLiteral("page")).toInt(1)},
+                                              {QStringLiteral("text"), object.value(QStringLiteral("text")).toString()}});
+                }
+                setTitle(book.value(QStringLiteral("title")).toString());
+                setPages(qMax(1, book.value(QStringLiteral("pages")).toInt(1)));
+                setParts(loaded);
+                const int restoredPos = qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1);
+                setPosition(restoredPos);
+                setFormat(book.value(QStringLiteral("kind")).toString());
+                const QUrl url = pageUrlFor(page());
+                if (m_pageImageUrl == url) {
+                    emit pageImageUrlChanged();
+                    if (m_format == QStringLiteral("pdf") && m_ready && !m_bookId.isEmpty())
+                        prefetchAdjacentPages(page());
+                } else {
+                    setPageImageUrl(url);
+                }
+                m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
+                m_lastStatsPage = page();
+                setMode(QStringLiteral("paused"));
+                if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
+                    m_narrationBook = targetBookId;
+                    if (book.value(QStringLiteral("narrationSaved")).toBool())
+                        m_savedVoices.insert(QStringLiteral("local"));
+                    if (book.value(QStringLiteral("cloudNarrationSaved")).toBool())
+                        m_savedVoices.insert(QStringLiteral("cloud"));
+                    m_narrationSaved = m_savedVoices.contains(m_voiceMode);
+                    m_prepareIndex = m_position;
+                    emit narrationSaveChanged();
+                    pumpNarration();
+                }
+                if (m_format == QStringLiteral("pdf") && !m_textView)
+                    requestHighlight(page(), m_position);
+                refreshAnnotations();
+                refreshToc();
+            });
+        } else {
+            refreshAnnotations();
+        }
         setBackupState(false, false, tr("Respaldo restaurado correctamente."));
     });
 }

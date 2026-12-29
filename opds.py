@@ -34,6 +34,10 @@ MIME_MAP = {
     '.cbz': 'application/vnd.comicbook+zip',
     '.cbr': 'application/vnd.comicbook-rar',
 }
+_DEFAULT_THUMB_MIME = {
+    '.pdf': 'image/png',
+    '.epub': 'image/jpeg',
+}
 
 CATALOG_CACHE_TTL = 2.0
 MAX_FEED_CACHE_ENTRIES = 128
@@ -164,13 +168,45 @@ def build_opensearch_xml(base_url: str = '') -> bytes:
     return xml.encode('utf-8')
 
 
+def _read_cover_disk_mime(cache_dir: Path, ckey: tuple[str, int, int]) -> str | None:
+    cache_key = f'{ckey[0]}:{ckey[1]}:{ckey[2]}'.encode('utf-8')
+    cache_path = cache_dir / f'{hashlib.sha256(cache_key).hexdigest()}.cover'
+    try:
+        with cache_path.open('rb') as fh:
+            header = fh.read(64)
+    except OSError:
+        return None
+    sep = header.find(b'\n')
+    if sep <= 0:
+        return None
+    mime = header[:sep].decode('ascii', errors='ignore').strip()
+    return mime if mime.startswith('image/') else None
+
+
+def _infer_thumbnail_mime(
+    item: dict[str, Any],
+    ckey: tuple[str, int, int],
+    cover_cache_dir: Path | None = None,
+) -> str:
+    cover_hit = _cover_ram_get(ckey)
+    if cover_hit is not None:
+        return cover_hit[1]
+    if cover_cache_dir is not None:
+        disk_mime = _read_cover_disk_mime(cover_cache_dir, ckey)
+        if disk_mime is not None:
+            return disk_mime
+    return _DEFAULT_THUMB_MIME.get(item['ext'], 'image/png')
+
+
 def build_opds_feed(
     library_dir: Path | str,
     base_url: str = '',
     title: str = 'Lumbre Biblioteca',
     query: str = '',
+    cover_cache_dir: Path | str | None = None,
 ) -> bytes:
     base = Path(library_dir).resolve()
+    cover_dir = Path(cover_cache_dir) if cover_cache_dir is not None else None
     prefix = base_url.rstrip('/')
     query_val = query or ''
     feed_key = (str(base), prefix, title, query_val)
@@ -214,8 +250,7 @@ def build_opds_feed(
     for item, ckey in filtered:
         rel_q = quote(item['rel'], safe='/')
         updated = datetime.fromtimestamp(item['mtime'], tz=timezone.utc).replace(microsecond=0).isoformat()
-        cover_hit = _cover_ram_get(ckey)
-        thumb_mime = cover_hit[1] if cover_hit is not None else 'image/png'
+        thumb_mime = _infer_thumbnail_mime(item, ckey, cover_cache_dir=cover_dir)
         lines.extend([
             '  <entry>',
             f'    <id>urn:lumbre:book:{escape(rel_q)}</id>',

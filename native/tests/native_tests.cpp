@@ -175,6 +175,9 @@ public:
     int backupGetRequests = 0;
     QByteArray lastBackupPath;
     int restorePostRequests = 0;
+    int restoreDelayMs = 0;
+    int bookDetailRequests = 0;
+    bool hideDemoBook = false;
     QByteArray lastRestoreContentType;
     QByteArray lastRestoreBody;
     bool rejectRestore = false;
@@ -304,8 +307,9 @@ private:
             image.save(&buffer, "PNG");
             type = "image/png";
         } else if (path.startsWith("/books/") && !path.contains("/page/")) {
+            ++bookDetailRequests;
             const QString id = QString::fromUtf8(path.mid(int(qstrlen("/books/"))));
-            if (id == QStringLiteral("demo")) {
+            if (id == QStringLiteral("demo") && !hideDemoBook) {
                 payload = book;
             } else if (id == QStringLiteral("other") && includeOtherBook) {
                 payload = otherBook;
@@ -450,6 +454,8 @@ private:
             QTimer::singleShot(wakeDelayMs, socket, send);
         else if (path == "/transcribe/pcm" && pcmDelayMs > 0)
             QTimer::singleShot(pcmDelayMs, socket, send);
+        else if (path == "/api/restore" && restoreDelayMs > 0)
+            QTimer::singleShot(restoreDelayMs, socket, send);
         else
             send();
     }
@@ -2985,6 +2991,8 @@ private slots:
 
         auto *banner = item(window->contentItem(), QStringLiteral("visualModeBanner"));
         QVERIFY(banner);
+        auto *previewLabel = item(banner, QStringLiteral("visualModePreview"));
+        QVERIFY(previewLabel);
         QCOMPARE(window->property("visualMode").toBool(), false);
         QCOMPARE(banner->isVisible(), false);
 
@@ -2994,6 +3002,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_V);
         QCOMPARE(window->property("visualMode").toBool(), true);
         QCOMPARE(banner->isVisible(), true);
+        QVERIFY(previewLabel->property("text").toString().contains(QStringLiteral("1 fragmento")));
         QTest::keyClick(window, Qt::Key_Escape);
         QCOMPARE(window->property("visualMode").toBool(), false);
         QCOMPARE(banner->isVisible(), false);
@@ -3007,13 +3016,27 @@ private slots:
         QCOMPARE(window->property("visualMode").toBool(), true);
         QCOMPARE(window->property("visualAnchor").toInt(), 0);
         QCOMPARE(window->property("visualEnd").toInt(), 0);
+        const QString preview0 = previewLabel->property("text").toString();
+        QVERIFY(preview0.contains(QStringLiteral("1 fragmento")));
+        QVERIFY(preview0.contains(single0.left(qMin(12, single0.size()))));
 
         QTest::keyClick(window, Qt::Key_J);
         QCOMPARE(window->property("visualEnd").toInt(), 1);
+        const QString preview01 = previewLabel->property("text").toString();
+        QVERIFY(preview01.contains(QStringLiteral("2 fragmentos")));
+        QVERIFY(preview01.contains(QStringLiteral("→")));
+        QVERIFY(preview01 != preview0);
+
         QTest::keyClick(window, Qt::Key_J);
         QCOMPARE(window->property("visualEnd").toInt(), 2);
+        const QString preview02 = previewLabel->property("text").toString();
+        QVERIFY(preview02.contains(QStringLiteral("3 fragmentos")));
+        QVERIFY(preview02.contains(QStringLiteral("→")));
+        QVERIFY(preview02 != preview01);
+
         QTest::keyClick(window, Qt::Key_K);
         QCOMPARE(window->property("visualEnd").toInt(), 1);
+        QCOMPARE(previewLabel->property("text").toString(), preview01);
 
         QTest::keyClick(window, Qt::Key_Y);
         QCOMPARE(window->property("visualMode").toBool(), false);
@@ -3247,7 +3270,38 @@ private slots:
         QCOMPARE(service.lastBackupPath, QByteArray("/api/backup?include_books=0"));
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(secondZip), 3000);
 
+        // Seed pageImageCache so we can verify restore clears cached pages and reloads the book.
+        QImage cachedImg(2, 2, QImage::Format_ARGB32);
+        cachedImg.fill(Qt::red);
+        controller.pageImageCache()->insert(QStringLiteral("demo/page/1"), cachedImg);
+        QCOMPARE(controller.pageImageCache()->count(), 1);
+        const int bookDetailBefore = service.bookDetailRequests;
+
+        // Clicking restoreBackupBtn opens restoreConfirmDialog without sending POST yet.
+        auto *confirmDialog = window->findChild<QObject *>(QStringLiteral("restoreConfirmDialog"));
+        QVERIFY(confirmDialog);
+        QCOMPARE(confirmDialog->property("opened").toBool(), false);
         QMetaObject::invokeMethod(restoreBtn, "click");
+        QTRY_VERIFY_WITH_TIMEOUT(confirmDialog->property("opened").toBool(), 3000);
+        QTest::qWait(50);
+        QCOMPARE(service.restorePostRequests, 0);
+
+        // Cancelling closes the dialog and sends no POST.
+        auto *confirmFooter = confirmDialog->property("footer").value<QQuickItem *>();
+        QVERIFY(confirmFooter);
+        auto *cancelBtn = item(confirmFooter, QStringLiteral("restoreCancelBtn"));
+        auto *confirmBtn = item(confirmFooter, QStringLiteral("restoreConfirmBtn"));
+        QVERIFY(cancelBtn && confirmBtn);
+        QMetaObject::invokeMethod(cancelBtn, "click");
+        QTRY_VERIFY_WITH_TIMEOUT(!confirmDialog->property("opened").toBool(), 3000);
+        QTest::qWait(50);
+        QCOMPARE(service.restorePostRequests, 0);
+
+        // Confirming sends POST, clears pageImageCache, and reloads the current book.
+        QMetaObject::invokeMethod(restoreBtn, "click");
+        QTRY_VERIFY_WITH_TIMEOUT(confirmDialog->property("opened").toBool(), 3000);
+        QMetaObject::invokeMethod(confirmBtn, "click");
+        QTRY_VERIFY_WITH_TIMEOUT(!confirmDialog->property("opened").toBool(), 3000);
         QTRY_COMPARE_WITH_TIMEOUT(service.restorePostRequests, 1, 3000);
         QCOMPARE(service.lastRestoreContentType, QByteArray("application/zip"));
         QCOMPARE(service.lastRestoreBody, service.backupZipPayload);
@@ -3255,11 +3309,42 @@ private slots:
         QVERIFY(!controller.backupError());
         QVERIFY(statusLabel->property("text").toString().contains(QStringLiteral("restaurado")));
         QTRY_VERIFY_WITH_TIMEOUT(service.booksRequests > booksBefore, 3000);
+        QCOMPARE(controller.pageImageCache()->count(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(service.bookDetailRequests > bookDetailBefore, 3000);
+        QCOMPARE(controller.bookId(), QStringLiteral("demo"));
+        QCOMPARE(controller.size(), 3);
+
+        // Re-entrancy guard ignores overlapping restoreBackup and downloadBackup while busy.
+        service.restoreDelayMs = 200;
+        const int getBeforeBusy = service.backupGetRequests;
+        const int postBeforeBusy = service.restorePostRequests;
+        controller.restoreBackup(secondZip);
+        QVERIFY(controller.backupBusy());
+        controller.restoreBackup(secondZip);
+        controller.downloadBackup(destZip, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
+        QCOMPARE(service.restorePostRequests, postBeforeBusy + 1);
+        QCOMPARE(service.backupGetRequests, getBeforeBusy);
+        service.restoreDelayMs = 0;
+
+        // Missing book after restore falls back cleanly without stopping the server.
+        service.hideDemoBook = true;
+        const int detailBeforeMissing = service.bookDetailRequests;
+        controller.restoreBackup(secondZip);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(service.bookDetailRequests > detailBeforeMissing, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bookId().isEmpty(), 3000);
+        QCOMPARE(controller.ready(), true);
+        QVERIFY(controller.mode() != QStringLiteral("error"));
+        QCOMPARE(controller.size(), 0);
+        QVERIFY(!controller.backupError());
+        service.hideDemoBook = false;
 
         // Server error during restore surfaces backupError cleanly.
         service.rejectRestore = true;
+        const int postBeforeError = service.restorePostRequests;
         controller.restoreBackup(secondZip);
-        QTRY_COMPARE_WITH_TIMEOUT(service.restorePostRequests, 2, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.restorePostRequests, postBeforeError + 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
         QVERIFY(controller.backupError());
         QVERIFY(controller.backupStatus().contains(QStringLiteral("zip invalido")));
