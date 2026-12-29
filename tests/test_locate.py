@@ -10,6 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from unittest import mock
+
+import books
 from books import fragment_location, extract  # noqa: E402
 
 
@@ -98,6 +101,17 @@ class LocateTests(unittest.TestCase):
 
     def test_honest_degradation_when_text_not_located(self):
         self.assertIsNone(fragment_location(self.pdf, 1, 'Frase que no existe en esta pagina.'))
+
+    def test_fragment_location_calls_page_words_once(self):
+        with mock.patch.object(books, 'page_words', wraps=books.page_words) as spy:
+            loc = fragment_location(self.pdf, 1, 'La primera frase.')
+        self.assertEqual(spy.call_count, 1)
+        self.assertIsNotNone(loc)
+        self.assertAlmostEqual(loc['x'], 94.8, places=0)
+        self.assertAlmostEqual(loc['y'], 110.5, places=0)
+        self.assertAlmostEqual(loc['width'], 272.2, places=0)
+        self.assertEqual(loc['imageWidth'], 1160)
+        self.assertEqual(loc['imageHeight'], 1500)
 
     def test_endpoint_locate_returns_coords_and_degrades(self):
         directory = tempfile.mkdtemp(prefix='lector-locate-')

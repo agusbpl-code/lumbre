@@ -6,7 +6,7 @@ import tempfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 from voice import CLOUD_VOICE, SPEED, VOICE, cloud_speech, configured_piper_model, speak
 
@@ -18,7 +18,7 @@ class NarrationCache:
         self.recent = OrderedDict()
         self.lock = Lock()
         self.cloud_lock = Lock()
-        self._inflight = set()
+        self._inflight = {}
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(prefetch_workers)),
             thread_name_prefix='lumbre-narr',
@@ -45,18 +45,23 @@ class NarrationCache:
     def saved(self, identifier, voice_mode='local'):
         return (self.folder(identifier, voice_mode) / 'complete').is_file()
 
-    def cached_audio(self, identifier, index, voice_mode='local'):
-        """Return cached WAV bytes from disk or memory LRU without synthesizing."""
-        path = self.folder(identifier, voice_mode) / f'{index}.wav'
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            pass
+    def _get_recent(self, path):
         with self.lock:
             audio = self.recent.pop(path, None)
             if audio is not None:
                 self.recent[path] = audio
             return audio
+
+    def cached_audio(self, identifier, index, voice_mode='local'):
+        """Return cached WAV bytes from memory LRU or disk without synthesizing."""
+        path = self.folder(identifier, voice_mode) / f'{index}.wav'
+        audio = self._get_recent(path)
+        if audio is not None:
+            return audio
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
 
     def _store_recent(self, path, audio):
         with self.lock:
@@ -90,9 +95,10 @@ class NarrationCache:
             with self.lock:
                 if path in self.recent or path in self._inflight:
                     continue
-                self._inflight.add(path)
+                done_event = Event()
+                self._inflight[path] = done_event
 
-            def _job(target_path=path, frag_idx=idx, frag_text=text, mode=voice_key, fn=synth_fn):
+            def _job(target_path=path, frag_idx=idx, frag_text=text, mode=voice_key, fn=synth_fn, event=done_event):
                 try:
                     if target_path.is_file():
                         return
@@ -111,7 +117,9 @@ class NarrationCache:
                     pass
                 finally:
                     with self.lock:
-                        self._inflight.discard(target_path)
+                        if self._inflight.get(target_path) is event:
+                            self._inflight.pop(target_path, None)
+                    event.set()
 
             self._executor.submit(_job)
             scheduled.append(idx)
@@ -129,15 +137,28 @@ class NarrationCache:
     def _clip(self, identifier, index, text, mode, total, voice_mode):
         folder = self.folder(identifier, voice_mode)
         path = folder / f'{index}.wav'
-        try:
-            audio = path.read_bytes()
-        except FileNotFoundError:
-            with self.lock:
-                audio = self.recent.pop(path, None)
-                if audio is not None:
-                    self.recent[path] = audio
-            if audio is None:
-                audio = cloud_speech(text) if voice_mode == 'cloud' else speak(text, background=mode != 'play')
+        audio = self._get_recent(path)
+        from_disk = False
+        if audio is None:
+            try:
+                audio = path.read_bytes()
+                from_disk = True
+            except FileNotFoundError:
+                with self.lock:
+                    inflight = self._inflight.get(path)
+                if inflight is not None:
+                    inflight.wait()
+                    audio = self._get_recent(path)
+                    if audio is None:
+                        try:
+                            audio = path.read_bytes()
+                            from_disk = True
+                        except FileNotFoundError:
+                            pass
+                if audio is None:
+                    audio = cloud_speech(text) if voice_mode == 'cloud' else speak(text, background=mode != 'play')
+
+        if not from_disk:
             if mode == 'prefetch':
                 self._store_recent(path, audio)
             elif mode in ('save', 'prepare') or voice_mode == 'cloud':

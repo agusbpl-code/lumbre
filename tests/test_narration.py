@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -44,3 +45,91 @@ class NarrationCacheTests(TestCase):
             self.assertTrue(reopened.saved('book', 'cloud'))
             self.assertFalse(reopened.saved('book'))
             cloud.assert_called_once_with('Hola.')
+
+    def test_ram_hit_avoids_disk_read_bytes(self):
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', return_value=b'RIFFram'):
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root)
+            self.assertEqual(cache.clip('book', 0, 'Hola.', 'prefetch', 1), b'RIFFram')
+            with patch.object(Path, 'read_bytes', side_effect=AssertionError('should not read disk')):
+                self.assertEqual(cache.cached_audio('book', 0), b'RIFFram')
+                self.assertEqual(cache.clip('book', 0, 'Hola.', 'play', 1), b'RIFFram')
+            cache.shutdown(wait=True)
+
+    def test_clip_waits_for_inflight_prefetch_and_coalesces_synthesis(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        def synth(text, **_kwargs):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            started.set()
+            release.wait(timeout=5)
+            return b'RIFF' + text.encode()
+
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', side_effect=synth):
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root)
+            try:
+                scheduled = cache.prefetch('book', 'local', [(0, 'Coalesce.')], synth)
+                self.assertEqual(scheduled, [0])
+                self.assertTrue(started.wait(timeout=5))
+
+                result = {}
+
+                def run_clip():
+                    result['audio'] = cache.clip('book', 0, 'Coalesce.', 'play', 1)
+
+                waiter = threading.Thread(target=run_clip)
+                waiter.start()
+                self.assertTrue(waiter.is_alive())
+                release.set()
+                waiter.join(timeout=5)
+                self.assertFalse(waiter.is_alive())
+                self.assertEqual(result['audio'], b'RIFFCoalesce.')
+                self.assertEqual(calls, 1)
+            finally:
+                release.set()
+                cache.shutdown(wait=True)
+
+    def test_clip_unblocks_and_synthesizes_when_prefetch_fails(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def failing_synth(_text):
+            started.set()
+            release.wait(timeout=5)
+            raise RuntimeError('boom')
+
+        with TemporaryDirectory() as directory, patch.object(
+                narration, 'configured_piper_model', return_value=None), patch.object(
+                narration, 'speak', return_value=b'RIFFfallback') as fallback:
+            root = Path(directory) / 'narration'
+            cache = narration.NarrationCache(root)
+            try:
+                cache.prefetch('book', 'local', [(0, 'Retry.')], failing_synth)
+                self.assertTrue(started.wait(timeout=5))
+
+                result = {}
+
+                def run_clip():
+                    result['audio'] = cache.clip('book', 0, 'Retry.', 'play', 1)
+
+                waiter = threading.Thread(target=run_clip)
+                waiter.start()
+                release.set()
+                waiter.join(timeout=5)
+                self.assertFalse(waiter.is_alive())
+                self.assertEqual(result['audio'], b'RIFFfallback')
+                fallback.assert_called_once()
+                self.assertEqual(cache._inflight, {})
+            finally:
+                release.set()
+                cache.shutdown(wait=True)

@@ -4,9 +4,11 @@ Absorbed and unified from `biblioteca-sync/server/server.py` into Lumbre.
 """
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import os
 import posixpath
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -131,17 +133,23 @@ def build_opds_feed(
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
+MAX_COVER_BYTES = 5 * 1024 * 1024
+
+
 def extract_epub_cover(file_path: Path) -> tuple[bytes, str] | None:
     """Extract cover image (bytes, mime) from an EPUB if present."""
     try:
         with zipfile.ZipFile(file_path) as zf:
-            if 'META-INF/container.xml' not in zf.namelist():
+            names = set(zf.namelist())
+            if 'META-INF/container.xml' not in names:
                 return None
             container = ET.fromstring(zf.read('META-INF/container.xml'))
             root = container.find('.//{*}rootfile')
             if root is None or 'full-path' not in root.attrib:
                 return None
             opf_path = root.attrib['full-path']
+            if opf_path not in names:
+                return None
             package = ET.fromstring(zf.read(opf_path))
             manifest: dict[str, tuple[str, str]] = {}
             cover_id = ''
@@ -161,14 +169,69 @@ def extract_epub_cover(file_path: Path) -> tuple[bytes, str] | None:
             if cover_id and cover_id in manifest:
                 href, mtype = manifest[cover_id]
                 entry = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), unquote(href)))
-                if entry in zf.namelist():
+                if entry in names:
+                    if zf.getinfo(entry).file_size > MAX_COVER_BYTES:
+                        return None
                     data = zf.read(entry)
-                    if len(data) <= 5 * 1024 * 1024:
+                    if len(data) <= MAX_COVER_BYTES:
                         mime = mtype or mimetypes.guess_type(entry)[0] or 'image/jpeg'
                         return data, mime
     except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
         return None
     return None
+
+
+def cover_cache_path(cache_dir: Path | str, file_path: Path) -> Path:
+    """Compute a deterministic cache file path keyed by resolved path, mtime_ns, and size."""
+    st = file_path.stat()
+    key = f'{file_path.resolve()}:{st.st_mtime_ns}:{st.st_size}'.encode('utf-8')
+    return Path(cache_dir) / f'{hashlib.sha256(key).hexdigest()}.cover'
+
+
+def _write_atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.cover-', suffix='.tmp')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def cached_cover(
+    cache_dir: Path | str,
+    file_path: Path,
+    render_pdf_page1: Callable[[Path], bytes] | None = None,
+) -> tuple[bytes, str] | None:
+    """Extract a book cover and cache it atomically on disk keyed by path, mtime_ns, and size."""
+    try:
+        cache_path = cover_cache_path(cache_dir, file_path)
+    except OSError:
+        return extract_cover(file_path, render_pdf_page1=render_pdf_page1)
+
+    try:
+        raw = cache_path.read_bytes()
+        sep = raw.find(b'\n')
+        if sep > 0:
+            mime = raw[:sep].decode('ascii', errors='ignore').strip() or 'image/png'
+            data = raw[sep + 1:]
+            if data:
+                return data, mime
+    except OSError:
+        pass
+
+    result = extract_cover(file_path, render_pdf_page1=render_pdf_page1)
+    if not result:
+        return None
+    data, mime = result
+    try:
+        _write_atomic(cache_path, mime.encode('ascii', errors='ignore') + b'\n' + data)
+    except OSError:
+        pass
+    return data, mime
 
 
 def extract_cover(

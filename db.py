@@ -68,8 +68,42 @@ def get_connection(db_path):
     conn = _create_connection(db_path)
     conns[key] = conn
     with _registry_lock:
+        _reap_dead_connections_locked([key])
         _open_connections.setdefault(key, []).append((threading.get_ident(), conn))
     return conn
+
+
+def _reap_dead_connections_locked(keys=None):
+    """Prune and close connections belonging to dead threads. Caller holds `_registry_lock`."""
+    live_tids = {t.ident for t in threading.enumerate()}
+    target_keys = list(_open_connections.keys()) if keys is None else keys
+    closed = 0
+    for key in target_keys:
+        entries = _open_connections.get(key)
+        if not entries:
+            continue
+        alive = []
+        for tid, conn in entries:
+            if tid in live_tids:
+                alive.append((tid, conn))
+            else:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                closed += 1
+        if alive:
+            _open_connections[key] = alive
+        else:
+            _open_connections.pop(key, None)
+    return closed
+
+
+def reap_dead_connections(path=None):
+    """Close and remove pooled connections whose owning threads are no longer alive."""
+    with _registry_lock:
+        keys = None if path is None else [_db_key(path)]
+        return _reap_dead_connections_locked(keys)
 
 
 @contextmanager
@@ -171,6 +205,10 @@ def init_schema(conn):
         'ON memory_entries (scope, book_slug, content_hash)'
     )
     conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_memory_entries_updated_at '
+        'ON memory_entries (updated_at)'
+    )
+    conn.execute(
         'CREATE TABLE IF NOT EXISTS memory_deltas ('
         'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
         'delta_id TEXT UNIQUE NOT NULL, '
@@ -218,6 +256,10 @@ def init_schema(conn):
         "last_device TEXT DEFAULT '')"
     )
     conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_reading_stats_books_last_device '
+        'ON reading_stats_books (last_device)'
+    )
+    conn.execute(
         'CREATE TABLE IF NOT EXISTS reading_page_events ('
         'book_key TEXT NOT NULL, '
         'device TEXT NOT NULL, '
@@ -225,6 +267,14 @@ def init_schema(conn):
         'start_time INTEGER NOT NULL, '
         'duration INTEGER NOT NULL DEFAULT 0, '
         'PRIMARY KEY (book_key, page, start_time))'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_reading_page_events_device '
+        'ON reading_page_events (device)'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_reading_page_events_start_time '
+        'ON reading_page_events (start_time)'
     )
     conn.execute(
         'CREATE TABLE IF NOT EXISTS sync_devices ('
@@ -267,10 +317,11 @@ def initialize(db_path):
     """Ensure schema is initialized for `db_path` and return the thread's connection."""
     conn = get_connection(db_path)
     key = _db_key(db_path)
-    if key not in _initialized_paths or key == ':memory:':
-        init_schema(conn)
-        if key != ':memory:':
-            _initialized_paths.add(key)
+    with _registry_lock:
+        if key not in _initialized_paths or key == ':memory:':
+            init_schema(conn)
+            if key != ':memory:':
+                _initialized_paths.add(key)
     return conn
 
 

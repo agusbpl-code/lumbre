@@ -27,6 +27,22 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _parse_iso_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp into UTC, treating naive strings as UTC."""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _make_book_key(md5_or_id: str, title: str, authors: str = '') -> str:
     m = (md5_or_id or '').strip().lower()
     if m:
@@ -199,14 +215,22 @@ def sync_reading_state(
         'SELECT updated_at FROM sync_state WHERE book_id = ? AND device_id = ?',
         (book_id, dev_id),
     ).fetchone()
-    if existing and str(existing[0]) > ts:
-        # Keep newer state (last-write-wins by ISO timestamp)
-        row = conn.execute(
-            'SELECT book_id, device_id, position, page, percent, updated_at '
-            'FROM sync_state WHERE book_id = ? AND device_id = ?',
-            (book_id, dev_id),
-        ).fetchone()
-        return _state_row(row)
+    if existing:
+        existing_dt = _parse_iso_utc(existing[0])
+        incoming_dt = _parse_iso_utc(ts)
+        is_older = (
+            existing_dt > incoming_dt
+            if existing_dt is not None and incoming_dt is not None
+            else str(existing[0]) > ts
+        )
+        if is_older:
+            # Keep newer state (last-write-wins by parsed UTC timestamp)
+            row = conn.execute(
+                'SELECT book_id, device_id, position, page, percent, updated_at '
+                'FROM sync_state WHERE book_id = ? AND device_id = ?',
+                (book_id, dev_id),
+            ).fetchone()
+            return _state_row(row)
 
     conn.execute(
         '''
@@ -320,8 +344,11 @@ def ingest_stats(conn: Any, payload: dict[str, Any]) -> dict[str, int]:
             continue
         cur = conn.execute(
             '''
-            INSERT OR IGNORE INTO reading_page_events (book_key, device, page, start_time, duration)
+            INSERT INTO reading_page_events (book_key, device, page, start_time, duration)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(book_key, page, start_time) DO UPDATE SET
+                duration = MAX(reading_page_events.duration, excluded.duration)
+            WHERE excluded.duration > reading_page_events.duration
             ''',
             (key, device, page, start_time, duration),
         )
@@ -354,15 +381,20 @@ def get_stats_summary(conn: Any, days: int = 30, device: str | None = None) -> d
     clamped_days = max(1, min(365, int(days or 30)))
     device_filter = sanitize_device_name(device) if device else None
     today = datetime.now(timezone.utc).date()
+    window_days = max(clamped_days, 30)
+    cutoff_ts = int(
+        (datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=window_days)).timestamp()
+    )
 
     if device_filter:
         ev_rows = conn.execute(
-            'SELECT start_time, duration, book_key, page FROM reading_page_events WHERE device = ?',
-            (device_filter,),
+            'SELECT start_time, duration, book_key, page FROM reading_page_events WHERE device = ? AND start_time >= ?',
+            (device_filter, cutoff_ts),
         ).fetchall()
     else:
         ev_rows = conn.execute(
-            'SELECT start_time, duration, book_key, page FROM reading_page_events'
+            'SELECT start_time, duration, book_key, page FROM reading_page_events WHERE start_time >= ?',
+            (cutoff_ts,),
         ).fetchall()
 
     day_seconds: dict[str, int] = {}

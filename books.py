@@ -139,8 +139,12 @@ def png_size(data):
     return struct.unpack('>II', data[16:24])
 
 
-def render_size(data, page):
+def render_size(data, page, book_id=None):
     """Tamaño en píxeles de la página renderizada por pdftoppm a escala fija."""
+    cache_id = book_id if book_id is not None else hashlib.sha256(data).hexdigest()
+    cached = DEFAULT_PAGE_CACHE.get_png(cache_id, page, dpi=1500)
+    if cached is not None:
+        return png_size(cached)
     png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
                    '-singlefile', '-png', '-'], data)
     return png_size(png)
@@ -166,7 +170,7 @@ def _norm_word(word):
                    if not unicodedata.combining(c)).strip('.,;:¡¿!?()[]"\'…')
 
 
-def locate_fragment(data, page, fragment):
+def locate_fragment(data, page, fragment, *, layout=None):
     """Rect del pasaje en puntos PDF, o None si no se localiza con certeza.
 
     Busca las palabras del pasaje como subsecuencia ordenada de las palabras de
@@ -174,17 +178,20 @@ def locate_fragment(data, page, fragment):
     rectángulo que las contiene. Nunca inventa coordenadas: si el pasaje no se
     encuentra, devuelve None.
     """
-    layout = page_words(data, page)
+    if layout is None:
+        layout = page_words(data, page)
     if layout['width'] is None or not layout['words']:
         return None
-    target = [_norm_word(w) for w in fragment.split() if _norm_word(w)]
+    target = [norm for w in fragment.split() if (norm := _norm_word(w))]
     if not target:
         return None
     words = layout['words']
+    norm_words = [_norm_word(w['text']) for w in words]
     span = None
     m = len(target)
-    for start in range(len(words) - m + 1):
-        if all(_norm_word(words[start + k]['text']) == target[k] for k in range(m)):
+    first = target[0]
+    for start in range(len(norm_words) - m + 1):
+        if norm_words[start] == first and norm_words[start:start + m] == target:
             span = range(start, start + m)
             break
     if span is None:
@@ -229,10 +236,12 @@ def fragment_location(data, page, fragment):
     más imageWidth/imageHeight. Devuelve None si el pasaje no es localizable,
     sin inventar coordenadas.
     """
-    rect = locate_fragment(data, page, fragment)
+    layout = page_words(data, page)
+    rect = locate_fragment(data, page, fragment, layout=layout)
     if rect is None:
         return None
-    layout = page_layout(data, page)
+    image_size = render_size(data, page)
+    layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
     return scale_rect(rect, layout)
 
 
@@ -483,6 +492,7 @@ class _PdfWorkerSlot:
     def __init__(self, get_binary):
         self._get_binary = get_binary
         self._proc = None
+        self._lock = threading.RLock()
 
     def ensure_proc(self):
         if self._proc is not None and self._proc.poll() is None:
@@ -500,39 +510,41 @@ class _PdfWorkerSlot:
         return self._proc
 
     def kill(self):
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            for stream in (proc.stdin, proc.stdout):
-                if stream:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-
-    def close(self):
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is not None:
+                for stream in (proc.stdin, proc.stdout):
+                    if stream:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
-            finally:
-                if proc.stdout:
+
+    def close(self):
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
                     try:
-                        proc.stdout.close()
+                        proc.kill()
                     except Exception:
                         pass
+                finally:
+                    if proc.stdout:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
 
 
 class PdfWorkerClient:
@@ -574,19 +586,20 @@ class PdfWorkerClient:
     def ping(self):
         slot = self._acquire_slot()
         try:
-            with self._state_lock:
-                if self._closed:
+            with slot._lock:
+                with self._state_lock:
+                    if self._closed:
+                        return False
+                proc = slot.ensure_proc()
+                if proc is None:
                     return False
-            proc = slot.ensure_proc()
-            if proc is None:
-                return False
-            try:
-                proc.stdin.write(b'PING\n')
-                proc.stdin.flush()
-                return proc.stdout.readline().strip() == b'PONG'
-            except OSError:
-                slot.kill()
-                return False
+                try:
+                    proc.stdin.write(b'PING\n')
+                    proc.stdin.flush()
+                    return proc.stdout.readline().strip() == b'PONG'
+                except OSError:
+                    slot.kill()
+                    return False
         finally:
             self._release_slot(slot)
 
@@ -596,35 +609,36 @@ class PdfWorkerClient:
         cmd = f'RENDER {int(page)} {int(scale_to)} {norm_fmt} {1 if crop else 0} {path_str}\n'.encode('utf-8')
         slot = self._acquire_slot()
         try:
-            for attempt in range(2):
-                with self._state_lock:
-                    if self._closed:
+            with slot._lock:
+                for attempt in range(2):
+                    with self._state_lock:
+                        if self._closed:
+                            return None
+                    proc = slot.ensure_proc()
+                    if proc is None:
                         return None
-                proc = slot.ensure_proc()
-                if proc is None:
-                    return None
-                try:
-                    proc.stdin.write(cmd)
-                    proc.stdin.flush()
-                    header = proc.stdout.readline().decode('utf-8', errors='replace').strip()
-                    if header.startswith('OK '):
-                        size = int(header[3:].strip())
-                        chunks = []
-                        remaining = size
-                        while remaining > 0:
-                            chunk = proc.stdout.read(remaining)
-                            if not chunk:
-                                raise OSError('EOF from pdf worker')
-                            chunks.append(chunk)
-                            remaining -= len(chunk)
-                        return b''.join(chunks)
-                    if header.startswith('ERR '):
-                        raise ValueError(f'Worker PDF: {header[4:]}')
-                    raise OSError(f'Respuesta inválida del worker: {header!r}')
-                except OSError:
-                    slot.kill()
-                    if attempt == 1:
-                        return None
+                    try:
+                        proc.stdin.write(cmd)
+                        proc.stdin.flush()
+                        header = proc.stdout.readline().decode('utf-8', errors='replace').strip()
+                        if header.startswith('OK '):
+                            size = int(header[3:].strip())
+                            chunks = []
+                            remaining = size
+                            while remaining > 0:
+                                chunk = proc.stdout.read(remaining)
+                                if not chunk:
+                                    raise OSError('EOF from pdf worker')
+                                chunks.append(chunk)
+                                remaining -= len(chunk)
+                            return b''.join(chunks)
+                        if header.startswith('ERR '):
+                            raise ValueError(f'Worker PDF: {header[4:]}')
+                        raise OSError(f'Respuesta inválida del worker: {header!r}')
+                    except OSError:
+                        slot.kill()
+                        if attempt == 1:
+                            return None
             return None
         finally:
             self._release_slot(slot)
@@ -733,6 +747,7 @@ class PageRenderCache:
         self._lock = threading.Lock()
         self._disk_writes = 0
         self._inflight = set()
+        self._closed = False
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='lumbre-page')
 
     def configure(self, cache_dir=None, max_memory_pages=None, max_memory_layouts=None,
@@ -925,7 +940,7 @@ class PageRenderCache:
             if self.get_png(*key) is not None:
                 continue
             with self._lock:
-                if key in self._inflight:
+                if self._closed or key in self._inflight:
                     continue
                 self._inflight.add(key)
 
@@ -949,8 +964,16 @@ class PageRenderCache:
             self._layouts.clear()
             self._mem_bytes = 0
 
+    def shutdown(self, wait=False):
+        with self._lock:
+            self._closed = True
+            executor = self._executor
+        if executor is not None:
+            executor.shutdown(wait=wait)
+
 
 DEFAULT_PAGE_CACHE = PageRenderCache()
+atexit.register(DEFAULT_PAGE_CACHE.shutdown)
 
 
 def configure_page_cache(cache_dir=None, max_memory_pages=None, max_memory_layouts=None,

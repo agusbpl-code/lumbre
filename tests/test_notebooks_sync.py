@@ -76,6 +76,67 @@ class NotebooksAndOpdsTests(unittest.TestCase):
         self.assertTrue(stats_mod.update_queue_item(self.conn, 'tablet', item['id'], 'downloaded'))
         self.assertEqual(len(stats_mod.list_device_queue(self.conn, 'tablet', status='pending')), 0)
 
+    def test_sync_reading_state_lww_mixed_timezones(self):
+        # 12:00+02:00 == 10:00 UTC
+        s1 = stats_mod.sync_reading_state(
+            self.conn, 'book1', 'tablet', position=10, page=1, percent=10.0,
+            updated_at='2026-01-01T12:00:00+02:00',
+        )
+        self.assertEqual(s1['position'], 10)
+
+        # 10:30+00:00 is newer than 12:00+02:00 (10:00 UTC)
+        s2 = stats_mod.sync_reading_state(
+            self.conn, 'book1', 'tablet', position=20, page=2, percent=20.0,
+            updated_at='2026-01-01T10:30:00+00:00',
+        )
+        self.assertEqual(s2['position'], 20)
+
+        # 11:00Z is newer than 10:30+00:00
+        s3 = stats_mod.sync_reading_state(
+            self.conn, 'book1', 'tablet', position=30, page=3, percent=30.0,
+            updated_at='2026-01-01T11:00:00Z',
+        )
+        self.assertEqual(s3['position'], 30)
+
+        # 12:45+02:00 == 10:45 UTC, which is older than 11:00Z despite larger wall clock
+        s4 = stats_mod.sync_reading_state(
+            self.conn, 'book1', 'tablet', position=15, page=1, percent=15.0,
+            updated_at='2026-01-01T12:45:00+02:00',
+        )
+        self.assertEqual(s4['position'], 30)
+
+        # Naive timestamp is treated as UTC: 11:05:00 > 11:00Z
+        s5 = stats_mod.sync_reading_state(
+            self.conn, 'book1', 'tablet', position=40, page=4, percent=40.0,
+            updated_at='2026-01-01T11:05:00',
+        )
+        self.assertEqual(s5['position'], 40)
+
+    def test_ingest_stats_duration_upsert_keeps_max(self):
+        now = int(time.time())
+        r1 = stats_mod.ingest_stats(self.conn, {
+            'device': 'kindle',
+            'page_events': [{'md5': 'bookmax', 'page': 5, 'start_time': now - 10, 'duration': 45}],
+        })
+        self.assertEqual(r1['events_added'], 1)
+
+        # Larger duration updates via MAX
+        r2 = stats_mod.ingest_stats(self.conn, {
+            'device': 'kindle',
+            'page_events': [{'md5': 'bookmax', 'page': 5, 'start_time': now - 10, 'duration': 90}],
+        })
+        self.assertEqual(r2['events_added'], 1)
+
+        # Smaller duration does not regress
+        r3 = stats_mod.ingest_stats(self.conn, {
+            'device': 'kindle',
+            'page_events': [{'md5': 'bookmax', 'page': 5, 'start_time': now - 10, 'duration': 30}],
+        })
+        self.assertEqual(r3['events_added'], 0)
+
+        summary = stats_mod.get_stats_summary(self.conn, days=7, device='kindle')
+        self.assertEqual(summary['today_seconds'], 90)
+
     def test_opds_feed_opensearch_and_traversal_guard(self):
         (self.lib_dir / 'ensayo.pdf').write_bytes(b'%PDF-1.4\n%test\n')
         feed = opds_mod.build_opds_feed(self.lib_dir, base_url='http://127.0.0.1:8788')

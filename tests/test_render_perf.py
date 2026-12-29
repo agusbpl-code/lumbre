@@ -5,12 +5,16 @@ import json
 import tempfile
 import threading
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import app
 import books
 import db as db_mod
+import opds as opds_mod
+import stats as stats_mod
 
 
 def _make_pdf(pages=3):
@@ -247,6 +251,83 @@ class HttpKeepAliveAndEinkTests(unittest.TestCase):
             resp2 = conn.getresponse()
             resp2.read()
             self.assertEqual(resp2.status, 400)
+        finally:
+            conn.close()
+
+    def test_cover_pdf_etag_304_and_disk_cache(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', '/cover/eink-test.pdf')
+            r1 = conn.getresponse()
+            body1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader('Content-Type'), 'image/png')
+            self.assertTrue(body1.startswith(b'\x89PNG'))
+            etag = r1.getheader('ETag')
+            self.assertTrue(etag)
+
+            cached_files = list((app.DATA / 'covers').glob('*.cover'))
+            self.assertEqual(len(cached_files), 1)
+
+            conn.request('GET', '/cover/eink-test.pdf', headers={'If-None-Match': etag})
+            r2 = conn.getresponse()
+            body2 = r2.read()
+            self.assertEqual(r2.status, 304)
+            self.assertEqual(body2, b'')
+        finally:
+            conn.close()
+
+    def test_epub_oversized_cover_skipped_before_read(self):
+        epub_path = self.root / 'huge-cover.epub'
+        with zipfile.ZipFile(epub_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                'META-INF/container.xml',
+                '<container><rootfiles>'
+                '<rootfile full-path="OEBPS/content.opf"/>'
+                '</rootfiles></container>',
+            )
+            zf.writestr(
+                'OEBPS/content.opf',
+                '<package><metadata/><manifest>'
+                '<item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/>'
+                '</manifest><spine/></package>',
+            )
+            zf.writestr('OEBPS/cover.png', b'\x00' * (opds_mod.MAX_COVER_BYTES + 1))
+
+        read_entries = []
+        orig_read = zipfile.ZipFile.read
+
+        def tracking_read(self_zf, name, pwd=None):
+            read_entries.append(name if isinstance(name, str) else name.filename)
+            return orig_read(self_zf, name, pwd=pwd)
+
+        with patch.object(zipfile.ZipFile, 'read', new=tracking_read):
+            result = opds_mod.extract_epub_cover(epub_path)
+
+        self.assertIsNone(result)
+        self.assertNotIn('OEBPS/cover.png', read_entries)
+
+    def test_api_devices_pending_counts(self):
+        with app.database() as conn:
+            stats_mod.register_device(conn, 'dev-a', name='A')
+            stats_mod.register_device(conn, 'dev-b', name='B')
+            stats_mod.register_device(conn, 'dev-c', name='C')
+            stats_mod.enqueue_book_for_device(conn, 'dev-a', 'b1', 'Libro 1')
+            stats_mod.enqueue_book_for_device(conn, 'dev-a', 'b2', 'Libro 2')
+            done_item = stats_mod.enqueue_book_for_device(conn, 'dev-a', 'b3', 'Libro 3')
+            stats_mod.update_queue_item(conn, 'dev-a', done_item['id'], 'delivered')
+            stats_mod.enqueue_book_for_device(conn, 'dev-b', 'b1', 'Libro 1')
+            cancelled = stats_mod.enqueue_book_for_device(conn, 'dev-c', 'b4', 'Libro 4')
+            stats_mod.update_queue_item(conn, 'dev-c', cancelled['id'], 'cancelled')
+
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', '/api/devices')
+            resp = conn.getresponse()
+            payload = json.loads(resp.read())
+            self.assertEqual(resp.status, 200)
+            counts = {d['device_id']: d['pending_queue'] for d in payload['devices']}
+            self.assertEqual(counts, {'dev-a': 2, 'dev-b': 1, 'dev-c': 0})
         finally:
             conn.close()
 

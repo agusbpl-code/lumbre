@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -228,6 +229,102 @@ class FtsAndTocTests(unittest.TestCase):
         self.assertEqual(added1, 1)
         self.assertEqual(added2, 0)
         self.assertEqual(len(inserted), 1)
+
+    def test_dead_thread_connections_are_reaped(self):
+        leak_db = Path(self.tmpdir.name) / 'leak.sqlite3'
+        key = db_mod._db_key(leak_db)
+        captured = []
+        cap_lock = threading.Lock()
+
+        def worker():
+            c = db_mod.get_connection(leak_db)
+            c.execute('SELECT 1')
+            with cap_lock:
+                captured.append(c)
+
+        try:
+            threads = [threading.Thread(target=worker) for _ in range(25)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+            # Registering a connection on this live thread prunes dead-thread entries.
+            db_mod.get_connection(leak_db)
+            with db_mod._registry_lock:
+                entries = list(db_mod._open_connections.get(key, []))
+                live_tids = {t.ident for t in threading.enumerate()}
+            self.assertTrue(entries)
+            self.assertTrue(all(tid in live_tids for tid, _ in entries))
+            self.assertEqual(len(entries), 1)
+            for dead_conn in captured:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    dead_conn.execute('SELECT 1')
+
+            # Explicit reap_dead_connections(path) reaps subsequent short-lived threads.
+            release = threading.Event()
+            opened = []
+            opened_lock = threading.Lock()
+
+            def held_worker():
+                c = db_mod.get_connection(leak_db)
+                c.execute('SELECT 1')
+                with opened_lock:
+                    opened.append(c)
+                release.wait(timeout=5)
+
+            more_threads = [threading.Thread(target=held_worker) for _ in range(10)]
+            for t in more_threads:
+                t.start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with opened_lock:
+                    if len(opened) == 10:
+                        break
+                time.sleep(0.01)
+            release.set()
+            for t in more_threads:
+                t.join(timeout=5)
+            reaped = db_mod.reap_dead_connections(leak_db)
+            self.assertEqual(reaped, 10)
+            with db_mod._registry_lock:
+                self.assertEqual(len(db_mod._open_connections.get(key, [])), 1)
+            for dead_conn in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    dead_conn.execute('SELECT 1')
+        finally:
+            db_mod.close_all(leak_db)
+
+    def test_hot_path_indexes_used_by_query_planner(self):
+        expected_indexes = {
+            'idx_reading_page_events_device',
+            'idx_reading_page_events_start_time',
+            'idx_reading_stats_books_last_device',
+            'idx_memory_entries_updated_at',
+        }
+        rows = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+        existing = {row[0] for row in rows}
+        self.assertTrue(expected_indexes.issubset(existing), existing)
+
+        plan_events = ' '.join(
+            str(row[3])
+            for row in self.conn.execute(
+                'EXPLAIN QUERY PLAN SELECT * FROM reading_page_events WHERE device = ?',
+                ('dev-1',),
+            ).fetchall()
+        )
+        self.assertIn('idx_reading_page_events_device', plan_events)
+
+        plan_stats = ' '.join(
+            str(row[3])
+            for row in self.conn.execute(
+                'EXPLAIN QUERY PLAN SELECT * FROM reading_stats_books WHERE last_device = ?',
+                ('dev-1',),
+            ).fetchall()
+        )
+        self.assertIn('idx_reading_stats_books_last_device', plan_stats)
 
 
 class ConcurrentServerTests(unittest.TestCase):

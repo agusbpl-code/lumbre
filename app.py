@@ -1,5 +1,6 @@
 """Local HTTP adapter. Bind exclusively to loopback."""
 import argparse
+import atexit
 import errno
 import fcntl
 import gzip
@@ -97,6 +98,16 @@ def _store_toc_safe(conn, identifier, name, data):
 
 
 _FTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lumbre-fts')
+
+
+def _shutdown_executors():
+    _FTS_EXECUTOR.shutdown(wait=False)
+    shutdown_fn = getattr(NARRATION, 'shutdown', None)
+    if callable(shutdown_fn):
+        shutdown_fn(wait=False)
+
+
+atexit.register(_shutdown_executors)
 _STATIC_CACHE = {}
 _CATALOG_CACHE = {}
 _STATUS_DISK_CACHE = {}
@@ -644,8 +655,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/devices':
                 with database() as conn:
                     devices = stats_mod.list_devices(conn)
+                    counts = dict(conn.execute(
+                        "SELECT device_id, COUNT(*) FROM device_queue WHERE status = 'pending' GROUP BY device_id"
+                    ).fetchall())
                     for d in devices:
-                        d['pending_queue'] = len(stats_mod.list_device_queue(conn, d['device_id'], status='pending'))
+                        d['pending_queue'] = int(counts.get(d['device_id'], 0))
                 return self.output({'devices': devices})
             q_get = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue', path)
             if q_get:
@@ -677,10 +691,19 @@ class Handler(BaseHTTPRequestHandler):
                     target = opds_mod.resolve_library_file(LIBRARY, rel)
                 except FileNotFoundError:
                     return self.output({'error': 'Archivo no encontrado.'}, status=404)
-                cover = opds_mod.extract_cover(target)
+                cover = opds_mod.cached_cover(
+                    DATA / 'covers',
+                    target,
+                    render_pdf_page1=lambda p: books_mod.render_pdf_page(p, 1, scale_to=480),
+                )
                 if not cover:
                     return self.output({'error': 'Sin portada.'}, status=404)
-                return self.output(cover[0], cover[1], headers={'Cache-Control': 'private, max-age=3600'})
+                data, mime = cover
+                etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+                cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
+                if self.headers.get('If-None-Match') == etag:
+                    return self.output(b'', mime, status=304, headers=cache_headers)
+                return self.output(data, mime, headers=cache_headers)
             if path == '/models/api':
                 return self.output(list(OpenAIProvider.models))
             if path == '/models/ollama':
@@ -762,7 +785,10 @@ class Handler(BaseHTTPRequestHandler):
                         return self.output(b'', 'image/png', status=304, headers=cache_headers)
                     return self.output(png, 'image/png', headers=cache_headers)
                 with database() as conn:
-                    position, = conn.execute('SELECT position FROM books WHERE id=?', (identifier,)).fetchone()
+                    row = conn.execute('SELECT position FROM books WHERE id=?', (identifier,)).fetchone()
+                if row is None:
+                    return self.output({'error': 'No se encontró el libro.'}, status=404)
+                position = row[0]
                 return self.output(dict(book, position=position, narrationSaved=NARRATION.saved(identifier),
                                         cloudNarrationSaved=NARRATION.saved(identifier, 'cloud')))
 
@@ -795,16 +821,18 @@ class Handler(BaseHTTPRequestHandler):
             book = extract(name, data)
             with database() as conn:
                 row = conn.execute('SELECT source FROM books WHERE id=?', (book['id'],)).fetchone()
-            source = None
-            if not (row and shelf.stored(LIBRARY, row[0])):
+            existing_source = row[0] if (row and shelf.stored(LIBRARY, row[0])) else None
+            source = existing_source
+            if not source:
                 try:
                     source = str(shelf.put(LIBRARY, name, data, book['kind']))
                 except OSError as exc:
                     print(f'No se pudo copiar a la biblioteca: {exc}', file=sys.stderr, flush=True)
+            pdf_blob = data if (book['kind'] == 'pdf' and not source) else None
             with database() as conn:
-                conn.execute('INSERT OR IGNORE INTO books (id, book, pdf) VALUES (?, ?, ?)',
-                             (book['id'], json.dumps(book), data if book['kind'] == 'pdf' else None))
-                if source:
+                conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, ?, ?)',
+                             (book['id'], json.dumps(book), pdf_blob, source))
+                if source and existing_source is None:
                     conn.execute('UPDATE books SET source=? WHERE id=?', (source, book['id']))
                 db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
                 _store_toc_safe(conn, book['id'], name, data)
