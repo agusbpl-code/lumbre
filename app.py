@@ -394,6 +394,7 @@ def _normalize_page_words(source, page_num, identifier):
                         'w': round(max(0.0, min(1.0, float(w['w']))), 6),
                         'h': round(max(0.0, min(1.0, float(w['h']))), 6),
                         'line': int(w.get('line', 0)),
+                        'block': int(w.get('block', 0)),
                     }
                     for w in words_in
                 ]

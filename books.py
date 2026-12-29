@@ -14,6 +14,7 @@ import unicodedata
 import zipfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from html import unescape as html_unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -250,6 +251,83 @@ def epub_sections(source):
 _TABLE_CAPTION_RE = re.compile(r'^(?:table|tabla)\s+\d+\b', re.IGNORECASE)
 _MULTI_COL_RE = re.compile(r'(?:\t|\s{2,})')
 _NUMERIC_TOKEN_RE = re.compile(r'[-+]?\d+(?:[.,]\d+)?%?')
+_PAGE_NUMBER_LINE_RE = re.compile(r'^\d{1,4}$')
+_RUNNING_HEADER_LINE_RE = re.compile(
+    r'^(?:\d{1,4}(?:\t|[ ]{2,})\S.*|\S.*(?:\t|[ ]{2,})\d{1,4})$'
+)
+_COMPOUND_PREFIXES = frozenset({
+    'self', 'non', 'pre', 'post', 'co', 're', 'sub', 'multi', 'cross',
+    'well', 'high', 'low', 'real', 'two', 'one', 'anti', 'inter', 'intra',
+    'semi', 'meta', 'pseudo', 'quasi', 'over', 'under', 'counter',
+})
+
+
+def _dehyphenate_text(text):
+    """Join syllabic line-breaks while preserving compound/prefixed hyphens."""
+    def _replace(match):
+        prefix = match.group(1)
+        nxt = match.group(2)
+        lower = prefix.lower()
+        if lower.endswith('ly') or lower in _COMPOUND_PREFIXES or (nxt and nxt[0].isupper()):
+            return f'{prefix}-{nxt}'
+        return f'{prefix}{nxt}'
+    return re.sub(r'(\w+)-\s*\n\s*(\w+)', _replace, text)
+
+
+def _is_header_or_pagenum_line(line):
+    stripped = line.strip()
+    if not stripped:
+        return False
+    return bool(_PAGE_NUMBER_LINE_RE.match(stripped) or _RUNNING_HEADER_LINE_RE.match(stripped))
+
+
+def _strip_page_headers_footers(raw_blocks):
+    """Strip isolated page numbers and running headers at the top/bottom of a PDF page."""
+    blocks = [b for b in raw_blocks if b.strip()]
+    if not blocks:
+        return blocks
+
+    total_lines = sum(len([ln for ln in b.splitlines() if ln.strip()]) for b in blocks)
+    if total_lines <= 1:
+        return blocks
+
+    # Strip up to 2 leading header/page-number lines from the top of the page.
+    removed_top = 0
+    while blocks and removed_top < 2 and total_lines > 1:
+        first = blocks[0]
+        if _is_probable_pdf_table_block(first):
+            break
+        lines = first.splitlines()
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        if lines and _is_header_or_pagenum_line(lines[0]) and total_lines > 1:
+            lines.pop(0)
+            total_lines -= 1
+            removed_top += 1
+            rest = '\n'.join(lines).strip()
+            if rest:
+                blocks[0] = rest
+            else:
+                blocks.pop(0)
+        else:
+            break
+
+    # Strip up to 1 trailing footer/page-number line from the bottom of the page.
+    if blocks and total_lines > 1:
+        last = blocks[-1]
+        if not _is_probable_pdf_table_block(last):
+            lines = last.splitlines()
+            while lines and not lines[-1].strip():
+                lines.pop()
+            if lines and _is_header_or_pagenum_line(lines[-1]) and total_lines > 1:
+                lines.pop()
+                rest = '\n'.join(lines).strip()
+                if rest:
+                    blocks[-1] = rest
+                else:
+                    blocks.pop()
+
+    return blocks
 
 
 def _is_probable_pdf_table_block(block):
@@ -327,7 +405,7 @@ def _fragments_from_blocks(block_sections):
             if block.get('block_type') == 'table':
                 _append_table_fragments(result, page, raw_text)
             else:
-                text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', raw_text)
+                text = _dehyphenate_text(raw_text)
                 text = ' '.join(text.split())
                 if text:
                     _append_sentence_fragments(result, page, text, heading=bool(block.get('heading')))
@@ -340,7 +418,7 @@ def fragments(sections, *, visual_pages=False):
     result = []
     for page, raw in enumerate(sections, 1):
         if visual_pages:
-            raw_blocks = re.split(r'\n\s*\n+', raw)
+            raw_blocks = _strip_page_headers_footers(re.split(r'\n\s*\n+', raw))
             page_start = len(result)
             for block in raw_blocks:
                 if _is_probable_pdf_table_block(block):
@@ -350,7 +428,7 @@ def fragments(sections, *, visual_pages=False):
                     )
                     _append_table_fragments(result, page, cleaned)
                 else:
-                    text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', block)
+                    text = _dehyphenate_text(block)
                     text = ' '.join(text.split())
                     if text:
                         _append_sentence_fragments(result, page, text)
@@ -360,7 +438,7 @@ def fragments(sections, *, visual_pages=False):
                     text='Esta página está disponible en vista de página y no contiene texto extraíble.',
                 ))
             continue
-        text = re.sub(r'(?<=\w)-\s*\n\s*(?=\w)', '', raw)
+        text = _dehyphenate_text(raw)
         text = ' '.join(text.split())
         if text:
             _append_sentence_fragments(result, page, text)
@@ -479,6 +557,59 @@ def render_size(data, page, book_id=None):
     return png_size(png)
 
 
+_BBOX_TOKEN_RE = re.compile(
+    r'<(?P<close>/?)(?P<tag>block|line)\b[^>]*>'
+    r'|<word\s+xMin="(-?[\d.]+)"\s+yMin="(-?[\d.]+)"\s+xMax="(-?[\d.]+)"\s+yMax="(-?[\d.]+)">([^<]*)</word>'
+)
+_BBOX_WORD_RE = re.compile(
+    r'<word\s+xMin="(-?[\d.]+)"\s+yMin="(-?[\d.]+)"\s+xMax="(-?[\d.]+)"\s+yMax="(-?[\d.]+)">([^<]*)</word>'
+)
+
+
+def _parse_bbox_layout(html):
+    page_match = re.search(r'<page width="([\d.]+)" height="([\d.]+)"', html)
+    width = float(page_match.group(1)) if page_match else None
+    height = float(page_match.group(2)) if page_match else None
+    words = []
+    block_idx = -1
+    line_idx = -1
+    for match in _BBOX_TOKEN_RE.finditer(html):
+        tag = match.group('tag')
+        if tag == 'block':
+            if not match.group('close'):
+                block_idx += 1
+        elif tag == 'line':
+            if not match.group('close'):
+                line_idx += 1
+        else:
+            words.append(dict(
+                xMin=float(match.group(3)),
+                yMin=float(match.group(4)),
+                xMax=float(match.group(5)),
+                yMax=float(match.group(6)),
+                text=html_unescape(match.group(7)),
+                block=max(0, block_idx),
+                line=max(0, line_idx),
+            ))
+    return dict(width=width, height=height, words=words)
+
+
+def _parse_bbox_flat(html):
+    page_match = re.search(r'<page width="([\d.]+)" height="([\d.]+)"', html)
+    width = float(page_match.group(1)) if page_match else None
+    height = float(page_match.group(2)) if page_match else None
+    words = []
+    for match in _BBOX_WORD_RE.finditer(html):
+        words.append(dict(
+            xMin=float(match.group(1)),
+            yMin=float(match.group(2)),
+            xMax=float(match.group(3)),
+            yMax=float(match.group(4)),
+            text=html_unescape(match.group(5)),
+        ))
+    return dict(width=width, height=height, words=words)
+
+
 def page_words(data, page, book_id=None):
     """Palabras de la página con su rect en puntos PDF (origen arriba-izquierda)."""
     cache_id = _source_cache_id(data, book_id)
@@ -494,25 +625,29 @@ def page_words(data, page, book_id=None):
         )
         DEFAULT_PAGE_CACHE.put_words(cache_id, page, result, dpi=1500)
         return result
-    if isinstance(data, (str, Path)):
-        html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), str(data), '-']).decode('utf-8')
-    else:
-        html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), '-', '-'], data).decode('utf-8')
-    page_match = re.search(r'<page width="([\d.]+)" height="([\d.]+)"', html)
-    width = float(page_match.group(1)) if page_match else None
-    height = float(page_match.group(2)) if page_match else None
-    words = []
-    for match in re.finditer(
-            r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', html):
-        words.append(dict(xMin=float(match.group(1)), yMin=float(match.group(2)),
-                          xMax=float(match.group(3)), yMax=float(match.group(4)),
-                          text=match.group(5)))
-    result = dict(width=width, height=height, words=words)
+    is_path = isinstance(data, (str, Path))
+    result = None
+    try:
+        if is_path:
+            html = command(['pdftotext', '-bbox-layout', '-f', str(page), '-l', str(page), str(data), '-']).decode('utf-8')
+        else:
+            html = command(['pdftotext', '-bbox-layout', '-f', str(page), '-l', str(page), '-', '-'], data).decode('utf-8')
+        parsed = _parse_bbox_layout(html)
+        if parsed['words']:
+            result = parsed
+    except ValueError:
+        result = None
+    if result is None:
+        if is_path:
+            html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), str(data), '-']).decode('utf-8')
+        else:
+            html = command(['pdftotext', '-bbox', '-f', str(page), '-l', str(page), '-', '-'], data).decode('utf-8')
+        result = _parse_bbox_flat(html)
     return DEFAULT_PAGE_CACHE.put_words(cache_id, page, result, dpi=1500)
 
 
 def page_words_normalized(source, page, *, book_id=None):
-    """Palabras de la página con coords normalizadas 0.0..1.0 y número de línea."""
+    """Palabras de la página con coords normalizadas 0.0..1.0 y número de línea/bloque."""
     page_num = int(page)
     layout = page_words(source, page_num, book_id=book_id)
     width = layout.get('width')
@@ -521,14 +656,38 @@ def page_words_normalized(source, page, *, book_id=None):
     if not width or not height or width <= 0 or height <= 0 or not raw_words:
         return dict(page=page_num, width=width, height=height, words=[])
 
-    # Sort top-to-bottom, left-to-right and assign 0-based visual line numbers.
+    has_layout = all('line' in w for w in raw_words)
+    normalized = []
+    if has_layout:
+        for w in raw_words:
+            x0 = float(w['xMin'])
+            y0 = float(w['yMin'])
+            x1 = float(w['xMax'])
+            y1 = float(w['yMax'])
+            nx = max(0.0, min(1.0, x0 / width))
+            ny = max(0.0, min(1.0, y0 / height))
+            nw = max(0.0, min(1.0 - nx, (x1 - x0) / width))
+            nh = max(0.0, min(1.0 - ny, (y1 - y0) / height))
+            normalized.append(dict(
+                text=w['text'],
+                x=round(nx, 6),
+                y=round(ny, 6),
+                w=round(nw, 6),
+                h=round(nh, 6),
+                line=int(w['line']),
+                block=int(w.get('block', 0)),
+            ))
+        return dict(page=page_num, width=width, height=height, words=normalized)
+
+    # Fallback for flat -bbox output (no line/block indices): sort top-to-bottom,
+    # left-to-right and cluster by vertical overlap without drifting line_mid.
     ordered = sorted(
         raw_words,
         key=lambda w: ((w['yMin'] + w['yMax']) * 0.5, w['xMin']),
     )
-    normalized = []
     line_idx = -1
-    line_mid = None
+    line_y0 = None
+    line_y1 = None
     line_h = None
     for w in ordered:
         x0 = float(w['xMin'])
@@ -536,14 +695,11 @@ def page_words_normalized(source, page, *, book_id=None):
         x1 = float(w['xMax'])
         y1 = float(w['yMax'])
         h = max(0.0, y1 - y0)
-        mid = (y0 + y1) * 0.5
-        if line_mid is None or abs(mid - line_mid) > max(2.0, min(line_h, h or line_h) * 0.6):
+        if line_y0 is None or (min(y1, line_y1) - max(y0, line_y0)) <= 0.45 * min(h or 10.0, line_h):
             line_idx += 1
-            line_mid = mid
+            line_y0 = y0
+            line_y1 = y1
             line_h = h or 10.0
-        else:
-            line_mid = (line_mid + mid) * 0.5
-            line_h = max(line_h, h)
         nx = max(0.0, min(1.0, x0 / width))
         ny = max(0.0, min(1.0, y0 / height))
         nw = max(0.0, min(1.0 - nx, (x1 - x0) / width))
@@ -555,6 +711,7 @@ def page_words_normalized(source, page, *, book_id=None):
             w=round(nw, 6),
             h=round(nh, 6),
             line=line_idx,
+            block=0,
         ))
     normalized.sort(key=lambda item: (item['line'], item['x']))
     return dict(page=page_num, width=width, height=height, words=normalized)

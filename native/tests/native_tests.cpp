@@ -171,6 +171,7 @@ public:
     QMap<int, QJsonObject> pageWordsMap;
     QByteArray tableSummaryPayload = R"({"summary":"Resumen breve de la tabla."})";
     bool rejectTableSummary = false;
+    bool rejectNarration = false;
     int tableSummaryRequests = 0;
     QByteArray lastTableSummaryBody;
     bool rejectAnnotationPatch = false;
@@ -381,10 +382,15 @@ private:
             type = "image/png";
         } else if (path == "/narration") {
             const auto request = QJsonDocument::fromJson(body).object();
-            auto &positions = request.value("mode").toString() == QStringLiteral("save")
-                ? storedNarration : prefetched;
-            positions.append(request.value("position").toInt());
-            payload = R"({"ok":true})";
+            if (rejectNarration) {
+                status = "500 Internal Server Error";
+                payload = R"({"error":"Azure Speech unavailable"})";
+            } else {
+                auto &positions = request.value("mode").toString() == QStringLiteral("save")
+                    ? storedNarration : prefetched;
+                positions.append(request.value("position").toInt());
+                payload = R"({"ok":true})";
+            }
         } else if (path == "/speak") {
             ++speechRequests;
             lastOrigin = header(head, "origin");
@@ -3833,6 +3839,150 @@ private slots:
         QVERIFY(values.indexOf(QStringLiteral("openai_compat")) < values.indexOf(QStringLiteral("chatgpt")));
         QVERIFY(values.indexOf(QStringLiteral("local_cli")) < values.indexOf(QStringLiteral("chatgpt")));
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void ensurePageWordsAndSpreadModeFetchBothPages() {
+        FakeService service;
+        QJsonObject pdf{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Spread PDF")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 4},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Portada.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Izquierda.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Derecha.")}},
+                QJsonObject{{QStringLiteral("page"), 4}, {QStringLiteral("text"), QStringLiteral("Final.")}},
+            }}
+        };
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        auto makeWords = [](const QString &word) {
+            return QJsonObject{
+                {QStringLiteral("width"), 600.0},
+                {QStringLiteral("height"), 800.0},
+                {QStringLiteral("words"), QJsonArray{
+                    QJsonObject{{QStringLiteral("xMin"), 10.0}, {QStringLiteral("yMin"), 20.0},
+                                {QStringLiteral("xMax"), 80.0}, {QStringLiteral("yMax"), 40.0},
+                                {QStringLiteral("text"), word}},
+                }}
+            };
+        };
+        service.pageWordsMap.insert(1, makeWords(QStringLiteral("Uno")));
+        service.pageWordsMap.insert(2, makeWords(QStringLiteral("Dos")));
+        service.pageWordsMap.insert(3, makeWords(QStringLiteral("Tres")));
+        service.pageWordsMap.insert(4, makeWords(QStringLiteral("Cuatro")));
+        QVERIFY(service.listen());
+
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 4, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageWordsFor(1).value(QStringLiteral("words")).toList().size() == 1, 3000);
+
+        controller.setSpreadMode(true);
+        controller.goToPage(2);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageWordsFor(2).value(QStringLiteral("words")).toList().size() == 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageWordsFor(3).value(QStringLiteral("words")).toList().size() == 1, 3000);
+
+        // On-demand fetch works even for a non-current page.
+        QVERIFY(controller.pageWordsFor(4).isEmpty());
+        controller.ensurePageWords(4);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageWordsFor(4).value(QStringLiteral("words")).toList().size() == 1, 3000);
+
+        controller.setSpreadMode(false);
+        controller.stop();
+    }
+
+    void pageRichTextRendersSavedAnnotationsAndNoteBadge() {
+        FakeService service;
+        QJsonObject epub{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Anotaciones")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 2},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Primer bloque activo.")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Una frase importante y <segura> en el libro.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Otra página.")}},
+            }}
+        };
+        service.book = QJsonDocument(epub).toJson(QJsonDocument::Compact);
+        service.annotationsList = QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("ann\"1")},
+                {QStringLiteral("page"), 1},
+                {QStringLiteral("quote"), QStringLiteral("FRASE   importante")},
+                {QStringLiteral("note"), QStringLiteral("Revisar luego")},
+                {QStringLiteral("color"), QStringLiteral("cyan")},
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("ann2")},
+                {QStringLiteral("page"), 2},
+                {QStringLiteral("quote"), QStringLiteral("Otra página.")},
+                {QStringLiteral("note"), QStringLiteral("No debe salir en página 1")},
+                {QStringLiteral("color"), QStringLiteral("pink")},
+            }
+        };
+        QVERIFY(service.listen());
+
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 2, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.pageText().contains(QStringLiteral("frase importante")), 3000);
+
+        // Inactive block shows annotation cyan highlight (#1c404a), escaped id, [nota] badge, and escaped HTML.
+        const QString richInactive = controller.pageRichText(QStringLiteral("#eaeaea"), QStringLiteral("#224466"));
+        QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:ann&quot;1\"")));
+        QVERIFY(richInactive.contains(QStringLiteral("background-color:#1c404a;")));
+        QVERIFY(richInactive.contains(QStringLiteral("[nota]")));
+        QVERIFY(richInactive.contains(QStringLiteral("&lt;segura&gt;")));
+        QVERIFY(richInactive.contains(QStringLiteral("background-color:#224466;")));
+        QVERIFY(!richInactive.contains(QStringLiteral("ann:ann2")));
+
+        // Active block prioritizes narration highlight (#224466) over annotation color.
+        controller.seek(1);
+        const QString richActive = controller.pageRichText(QStringLiteral("#eaeaea"), QStringLiteral("#224466"));
+        QVERIFY(richActive.contains(QStringLiteral("href=\"ann:ann&quot;1\"")));
+        QVERIFY(!richActive.contains(QStringLiteral("background-color:#1c404a;")));
+        QVERIFY(richActive.contains(QStringLiteral("background-color:#224466;")));
+        controller.stop();
+    }
+
+    void cloudPrefetchErrorSuppressedWhenNotReading() {
+        FakeService service;
+        QJsonObject epub{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Cloud")},
+            {QStringLiteral("kind"), QStringLiteral("epub")},
+            {QStringLiteral("pages"), 1},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Hola mundo.")}},
+            }}
+        };
+        service.book = QJsonDocument(epub).toJson(QJsonDocument::Compact);
+        service.rejectNarration = true;
+        QVERIFY(service.listen());
+
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.setVoiceMode(QStringLiteral("cloud"));
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 1, 3000);
+
+        // Passive startup/paused mode: no error toast should appear.
+        QTest::qWait(250);
+        QVERIFY(controller.error().isEmpty());
+
+        controller.setVoiceMode(QStringLiteral("local"));
         controller.stop();
     }
 };

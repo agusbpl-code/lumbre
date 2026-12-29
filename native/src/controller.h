@@ -212,6 +212,7 @@ public:
     QString tableSummaryText() const { return m_tableSummaryText; }
     QVariantMap pageWords() const;
     Q_INVOKABLE QVariantMap pageWordsFor(int pageNum) const;
+    Q_INVOKABLE void ensurePageWords(int pageNum);
     Q_INVOKABLE QString pageRichText(const QString &textColor, const QString &highlightBg, const QString &mutedColor = QString()) const;
     Q_INVOKABLE void clearTableSummary();
     Q_INVOKABLE void seekBlockFragment(int fragmentIdx);
@@ -373,6 +374,7 @@ private:
     void refreshPageBlocks(int pageNum);
     void rebuildPageTextAndRange();
     void fetchPageWords(int pageNum);
+    void fetchVisiblePageWords();
     void clearPageCaches();
     QVariantList fallbackBlocksForPage(int pageNum) const;
     void pumpNarration();

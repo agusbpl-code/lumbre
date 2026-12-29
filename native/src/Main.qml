@@ -32,7 +32,14 @@ ApplicationWindow {
     property string editingNoteId: ""
     property string editingNoteText: ""
     property string editingNoteColor: "yellow"
-    property var annotationOverlaysModel: []
+    property string lastCreatedAnnotationId: ""
+    property var knownAnnotationIds: []
+    property bool annotationPopoverOpen: false
+    property string popoverAnnotationId: ""
+    property string popoverNoteText: ""
+    property string popoverColor: "yellow"
+    property real popoverAnchorX: 0
+    property real popoverAnchorY: 0
     property var highlightStripsModel: []
     property bool selectionBarOpen: false
     property bool selectionNoteMode: false
@@ -42,15 +49,26 @@ ApplicationWindow {
     property real selectionAnchorX: 0
     property real selectionAnchorY: 0
     property var pdfSelectedRects: []
+    property var pdfSelectedNormRects: []
     property int pdfSelectedPage: 0
     property Item priorFocusItem: null
     property bool commandStealsFocus: false
     property var commandCache: []
     property bool barControlsAvailable: false
-    readonly property bool editingText: question.activeFocus || searchInput.activeFocus
-                                        || noteInput.activeFocus || memoryInput.activeFocus
+    onStudyOpenChanged: {
+        win.refreshHighlightGeometry();
+        if (!studyOpen) {
+            win.editingNoteId = "";
+            view.forceActiveFocus();
+        }
+    }
+    readonly property bool editingText: question.activeFocus
+                                        || (win.studyOpen && (searchInput.activeFocus
+                                                              || noteInput.activeFocus
+                                                              || memoryInput.activeFocus
+                                                              || win.editingNoteId.length > 0))
                                         || selectionNoteInput.activeFocus
-                                        || win.editingNoteId.length > 0
+                                        || popoverNoteInput.activeFocus
                                         || goToPageDialog.opened
                                         || commandPaletteDialog.opened || libraryDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
@@ -192,10 +210,64 @@ ApplicationWindow {
         win.selectionQuote = "";
         win.selectionRectJson = "";
         win.pdfSelectedRects = [];
+        win.pdfSelectedNormRects = [];
         win.pdfSelectedPage = 0;
         selectionNoteInput.text = "";
         if (clearNativeSelection && fragment.selectedText.length > 0)
             fragment.deselect();
+    }
+
+    function openAnnotationPopover(ann, anchorX, anchorY) {
+        if (!ann || !ann.id)
+            return;
+        win.closeSelectionBar(false);
+        win.popoverAnnotationId = String(ann.id);
+        win.popoverNoteText = String(ann.note || "");
+        win.popoverColor = String(ann.color || "yellow");
+        popoverNoteInput.text = win.popoverNoteText;
+        win.popoverAnchorX = anchorX;
+        win.popoverAnchorY = anchorY;
+        win.annotationPopoverOpen = true;
+    }
+
+    function closeAnnotationPopover() {
+        win.annotationPopoverOpen = false;
+        win.popoverAnnotationId = "";
+        win.popoverNoteText = "";
+        popoverNoteInput.text = "";
+    }
+
+    function findAnnotationById(id) {
+        const items = backend.annotations || [];
+        const target = String(id || "");
+        for (let i = 0; i < items.length; ++i) {
+            if (items[i] && String(items[i].id || "") === target)
+                return items[i];
+        }
+        return null;
+    }
+
+    function liveSelectionRectsFor(pageNum, targetImg) {
+        if (!targetImg || win.pdfSelectedPage !== pageNum || !win.pdfSelectedNormRects || win.pdfSelectedNormRects.length === 0)
+            return [];
+        const pw = targetImg.paintedWidth > 0 ? targetImg.paintedWidth : targetImg.width;
+        const ph = targetImg.paintedHeight > 0 ? targetImg.paintedHeight : targetImg.height;
+        if (pw <= 0 || ph <= 0)
+            return [];
+        const padX = (targetImg.width - pw) * 0.5;
+        const padY = (targetImg.height - ph) * 0.5;
+        const out = [];
+        for (let i = 0; i < win.pdfSelectedNormRects.length; ++i) {
+            const nr = win.pdfSelectedNormRects[i];
+            if (!nr) continue;
+            out.push({
+                x: padX + Number(nr.x || 0) * pw,
+                y: padY + Number(nr.y || 0) * ph,
+                width: Math.max(2, Number(nr.w || 0) * pw),
+                height: Math.max(2, Number(nr.h || 0) * ph)
+            });
+        }
+        return out;
     }
 
     function commitSelectionHighlight(color) {
@@ -258,7 +330,7 @@ ApplicationWindow {
         const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
         const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
         if (!words.length || targetW <= 0 || targetH <= 0)
-            return { quote: "", rects: [], rectJson: "" };
+            return { quote: "", rects: [], normRects: [], rectJson: "" };
 
         const minX = Math.min(nx0, nx1);
         const maxX = Math.max(nx0, nx1);
@@ -266,7 +338,9 @@ ApplicationWindow {
         const maxY = Math.max(ny0, ny1);
 
         function normWord(w) {
-            // Backend /words returns normalized [0..1] { x, y, w, h, line, text }.
+            // Backend /words returns normalized [0..1] { x, y, w, h, line, block, text }.
+            const lineVal = w.line !== undefined ? Number(w.line) : -1;
+            const blockVal = w.block !== undefined ? Number(w.block) : -1;
             if (w.w !== undefined && w.h !== undefined) {
                 const x0 = Math.max(0, Math.min(1, Number(w.x || 0)));
                 const y0 = Math.max(0, Math.min(1, Number(w.y || 0)));
@@ -275,6 +349,8 @@ ApplicationWindow {
                     y0: y0,
                     x1: Math.max(x0, Math.min(1, x0 + Number(w.w || 0))),
                     y1: Math.max(y0, Math.min(1, y0 + Number(w.h || 0))),
+                    line: lineVal,
+                    block: blockVal,
                     text: String(w.text || "")
                 };
             }
@@ -285,7 +361,7 @@ ApplicationWindow {
             const y0 = (w.yMin !== undefined ? Number(w.yMin) : Number(w.y || 0)) / divH;
             const x1 = (w.xMax !== undefined ? Number(w.xMax) : (Number(w.x || 0) + Number(w.width || 0))) / divW;
             const y1 = (w.yMax !== undefined ? Number(w.yMax) : (Number(w.y || 0) + Number(w.height || 0))) / divH;
-            return { x0: x0, y0: y0, x1: x1, y1: y1, text: String(w.text || "") };
+            return { x0: x0, y0: y0, x1: x1, y1: y1, line: lineVal, block: blockVal, text: String(w.text || "") };
         }
 
         function closestWordIndex(px, py) {
@@ -311,8 +387,24 @@ ApplicationWindow {
         if (startIdx >= 0 && endIdx >= 0 && dragDistY > 0.025) {
             const lo = Math.min(startIdx, endIdx);
             const hi = Math.max(startIdx, endIdx);
-            for (let i = lo; i <= hi; ++i)
-                selected.push(normWord(words[i]));
+            const startW = normWord(words[startIdx]);
+            const endW = normWord(words[endIdx]);
+            const hasBlocks = startW.block >= 0 && endW.block >= 0;
+            const colMinX = Math.min(startW.x0, endW.x0) - 0.05;
+            const colMaxX = Math.max(startW.x1, endW.x1) + 0.05;
+            for (let i = lo; i <= hi; ++i) {
+                const nw = normWord(words[i]);
+                if (hasBlocks && nw.block >= 0) {
+                    if (startW.block === endW.block) {
+                        if (nw.block !== startW.block)
+                            continue;
+                    } else if (nw.block !== startW.block && nw.block !== endW.block) {
+                        if (nw.x1 < colMinX || nw.x0 > colMaxX)
+                            continue;
+                    }
+                }
+                selected.push(nw);
+            }
         } else {
             for (let i = 0; i < words.length; ++i) {
                 const nw = normWord(words[i]);
@@ -321,7 +413,7 @@ ApplicationWindow {
             }
         }
         if (!selected.length)
-            return { quote: "", rects: [], rectJson: "" };
+            return { quote: "", rects: [], normRects: [], rectJson: "" };
 
         const tokens = [];
         const lineRects = [];
@@ -336,21 +428,37 @@ ApplicationWindow {
             unionX1 = Math.max(unionX1, w.x1);
             unionY1 = Math.max(unionY1, w.y1);
             const cy = (w.y0 + w.y1) * 0.5;
-            if (curLine && Math.abs(cy - curLine.cy) < Math.max(0.014, (w.y1 - w.y0) * 0.75)
-                && w.x0 >= curLine.x0 - 0.02) {
+            let sameLine = false;
+            if (curLine && w.x0 >= curLine.x0 - 0.02) {
+                if (w.block >= 0 && curLine.block >= 0 && w.block !== curLine.block) {
+                    sameLine = false;
+                } else if (w.line >= 0 && curLine.line >= 0) {
+                    sameLine = (w.line === curLine.line);
+                } else {
+                    sameLine = Math.abs(cy - curLine.cy) < Math.max(0.014, (w.y1 - w.y0) * 0.75);
+                }
+            }
+            if (sameLine) {
                 curLine.x0 = Math.min(curLine.x0, w.x0);
                 curLine.y0 = Math.min(curLine.y0, w.y0);
                 curLine.x1 = Math.max(curLine.x1, w.x1);
                 curLine.y1 = Math.max(curLine.y1, w.y1);
                 curLine.cy = (curLine.y0 + curLine.y1) * 0.5;
             } else {
-                curLine = { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, cy: cy };
+                curLine = { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, cy: cy, line: w.line, block: w.block };
                 lineRects.push(curLine);
             }
         }
         const scaledRects = [];
+        const normRects = [];
         for (let i = 0; i < lineRects.length; ++i) {
             const lr = lineRects[i];
+            normRects.push({
+                x: lr.x0,
+                y: lr.y0,
+                w: Math.max(0.002, lr.x1 - lr.x0),
+                h: Math.max(0.002, lr.y1 - lr.y0)
+            });
             scaledRects.push({
                 x: padX + lr.x0 * targetW,
                 y: padY + lr.y0 * targetH,
@@ -369,11 +477,13 @@ ApplicationWindow {
             width: Math.max(1, (unionX1 - unionX0) * imgW),
             height: Math.max(1, (unionY1 - unionY0) * imgH),
             imageWidth: imgW,
-            imageHeight: imgH
+            imageHeight: imgH,
+            normRects: normRects
         };
         return {
             quote: tokens.join(" ").replace(/\s+/g, " ").trim(),
             rects: scaledRects,
+            normRects: normRects,
             rectJson: JSON.stringify(rectObj)
         };
     }
@@ -569,26 +679,23 @@ ApplicationWindow {
         return out;
     }
 
-    function refreshAnnotationOverlays() {
-        if (!view.showingPdf || pageImage.sourceSize.width <= 0 || pageImage.width <= 0) {
-            annotationOverlaysModel = [];
-            return;
-        }
+    function annotationStripsForPage(pageNum, targetImg) {
+        if (!targetImg || !view.showingPdf || pageNum <= 0)
+            return [];
+        const pw = targetImg.paintedWidth > 0 ? targetImg.paintedWidth : targetImg.width;
+        const ph = targetImg.paintedHeight > 0 ? targetImg.paintedHeight : targetImg.height;
+        if (pw <= 0 || ph <= 0)
+            return [];
+        const padX = (targetImg.width - pw) * 0.5;
+        const padY = (targetImg.height - ph) * 0.5;
         const items = backend.annotations || [];
-        const spreadActive = view.showingSpread && view.spreadRightPage > 0;
-        const leftPage = spreadActive ? view.spreadLeftPage : backend.page;
-        const rightPage = spreadActive ? view.spreadRightPage : 0;
-        const readingX = (view.contentWidth - reading.width) / 2;
         const result = [];
         for (let i = 0; i < items.length; ++i) {
             const ann = items[i];
             if (!ann)
                 continue;
-            const annPage = ann.page || leftPage;
-            let onRight = false;
-            if (spreadActive && annPage === rightPage)
-                onRight = true;
-            else if (annPage !== leftPage)
+            const annPage = ann.page || 1;
+            if (annPage !== pageNum)
                 continue;
             const rawRect = ann.rect || ann.rect_json;
             if (!rawRect)
@@ -599,26 +706,71 @@ ApplicationWindow {
             } catch (e) {
                 continue;
             }
-            if (!rect || rect.locatable === false || rect.imageWidth <= 0)
+            if (!rect || rect.locatable === false)
                 continue;
-            const targetImg = onRight ? pageImageRight : pageImage;
-            if (targetImg.width <= 0)
-                continue;
-            const offsetX = onRight ? pageFrameRight.x : 0;
-            const scale = targetImg.width / rect.imageWidth;
-            result.push({
-                x: readingX + offsetX + rect.x * scale,
-                y: view.pageMargin + rect.y * scale,
-                width: rect.width * scale,
-                height: rect.height * scale,
-                colorName: ann.color || "yellow"
-            });
+
+            const imgW = rect.imageWidth > 0 ? Number(rect.imageWidth) : 0;
+            const imgH = rect.imageHeight > 0 ? Number(rect.imageHeight) : (imgW > 0 ? imgW * (ph / Math.max(1, pw)) : 0);
+            const rawList = Array.isArray(rect.normRects) && rect.normRects.length > 0
+                ? { items: rect.normRects, normalized: true }
+                : (Array.isArray(rect.rects) && rect.rects.length > 0
+                   ? { items: rect.rects, normalized: false }
+                   : { items: [rect], normalized: false });
+
+            const noteStr = String(ann.note || "");
+            const hasNote = noteStr.trim().length > 0;
+            let firstStrip = true;
+            for (let j = 0; j < rawList.items.length; ++j) {
+                const r = rawList.items[j];
+                if (!r) continue;
+                let sx = 0, sy = 0, sw = 0, sh = 0;
+                const isNorm = rawList.normalized || (r.w !== undefined && r.h !== undefined && !(r.imageWidth > 0));
+                if (isNorm) {
+                    const nw = r.w !== undefined ? Number(r.w) : Number(r.width || 0);
+                    const nh = r.h !== undefined ? Number(r.h) : Number(r.height || 0);
+                    sx = padX + Number(r.x || 0) * pw;
+                    sy = padY + Number(r.y || 0) * ph;
+                    sw = nw * pw;
+                    sh = nh * ph;
+                } else {
+                    const rw = r.imageWidth > 0 ? Number(r.imageWidth) : imgW;
+                    const rh = r.imageHeight > 0 ? Number(r.imageHeight) : imgH;
+                    if (rw <= 0 || rh <= 0) continue;
+                    sx = padX + (Number(r.x || 0) / rw) * pw;
+                    sy = padY + (Number(r.y || 0) / rh) * ph;
+                    sw = (Number(r.width || 0) / rw) * pw;
+                    sh = (Number(r.height || 0) / rh) * ph;
+                }
+                if (sw <= 0 || sh <= 0) continue;
+                result.push({
+                    id: String(ann.id || ""),
+                    ann: ann,
+                    x: sx,
+                    y: sy,
+                    width: sw,
+                    height: sh,
+                    colorName: ann.color || "yellow",
+                    hasNote: hasNote,
+                    note: noteStr,
+                    isFirstStrip: firstStrip
+                });
+                firstStrip = false;
+            }
         }
-        annotationOverlaysModel = result;
+        return result;
+    }
+
+    function hitTestAnnotationStrip(pageNum, targetImg, mx, my) {
+        const strips = win.annotationStripsForPage(pageNum, targetImg);
+        for (let i = strips.length - 1; i >= 0; --i) {
+            const s = strips[i];
+            if (mx >= s.x && mx <= s.x + s.width && my >= s.y && my <= s.y + s.height)
+                return s;
+        }
+        return null;
     }
 
     function refreshHighlightGeometry() {
-        refreshAnnotationOverlays();
         const h = parsedHighlight();
         if (!h || !h.locatable || !view.showingPdf) {
             win.highlightStripsModel = [];
@@ -841,6 +993,7 @@ ApplicationWindow {
             { label: backend.textView ? qsTr("Ver página") : qsTr("Ver texto"), hint: "PDF", kind: "action", run: function() {
                 if (backend.format === "pdf" && backend.size > 0) backend.toggleTextView();
             } },
+            { label: qsTr("Abrir/cerrar panel de notas e índice"), hint: "Ctrl+B", kind: "action", run: function() { win.studyOpen = !win.studyOpen; } },
             { label: qsTr("Configuración"), hint: "Ctrl+,", kind: "action", stealsFocus: true, run: function() { settingsDialog.open(); } },
             { label: qsTr("Atajos de teclado"), hint: "?", kind: "action", stealsFocus: true, run: function() { help.open(); } }
         ];
@@ -1299,15 +1452,42 @@ ApplicationWindow {
                 border.width: 1
             }
 
-            ToolTip {
+            Timer {
+                id: scrubberHoverTimer
+                interval: 180
+                repeat: false
+                onTriggered: scrubber.hoverTooltipVisible = scrubberMouse.containsMouse && scrubber.interactive
+            }
+
+            property bool hoverTooltipVisible: false
+
+            Rectangle {
                 id: scrubberTooltip
                 objectName: "scrubberTooltip"
-                visible: scrubber.interactive && (scrubberMouse.containsMouse || scrubber.scrubbing)
-                delay: 0
-                x: Math.max(4, Math.min(scrubber.width - width - 4,
+                z: 50
+                visible: scrubber.interactive && (scrubber.scrubbing || (scrubberMouse.containsMouse && scrubber.hoverTooltipVisible))
+                width: Math.min(260, scrubberTooltipLabel.implicitWidth + 16)
+                height: scrubberTooltipLabel.implicitHeight + 10
+                x: Math.max(8, Math.min(scrubber.width - width - 8,
                     scrubber.hoverRatio * scrubber.width - width / 2))
-                y: scrubber.height + 4
-                text: scrubber.previewText
+                y: scrubber.height + 6
+                radius: 6
+                color: theme.colors.lighter_background || theme.background
+                border.color: theme.colors.selection
+                border.width: 1
+
+                Label {
+                    id: scrubberTooltipLabel
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    verticalAlignment: Text.AlignVCenter
+                    text: scrubber.previewText
+                    font.pixelSize: 11
+                    color: theme.foreground
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
+                }
             }
 
             MouseArea {
@@ -1317,7 +1497,16 @@ ApplicationWindow {
                 enabled: scrubber.interactive
                 cursorShape: scrubber.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
 
+                onEntered: {
+                    if (scrubber.interactive && !scrubber.scrubbing)
+                        scrubberHoverTimer.restart();
+                }
+                onExited: {
+                    scrubberHoverTimer.stop();
+                    scrubber.hoverTooltipVisible = false;
+                }
                 onPressed: function(mouse) {
+                    scrubberHoverTimer.stop();
                     scrubber.scrubbing = true;
                     scrubber.hoverRatio = scrubber.ratioFromX(mouse.x);
                 }
@@ -1331,7 +1520,9 @@ ApplicationWindow {
                     scrubber.seekAtRatio(r);
                 }
                 onCanceled: {
+                    scrubberHoverTimer.stop();
                     scrubber.scrubbing = false;
+                    scrubber.hoverTooltipVisible = false;
                 }
             }
         }
@@ -1454,6 +1645,8 @@ ApplicationWindow {
             interactive: false
             contentWidth: Math.max(width, reading.width + 2 * pageMargin)
             contentHeight: reading.height + 2 * pageMargin
+            onWidthChanged: win.refreshHighlightGeometry()
+            onContentWidthChanged: win.refreshHighlightGeometry()
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {}
             ScrollBar.horizontal: ScrollBar {}
@@ -1481,14 +1674,14 @@ ApplicationWindow {
                 onWheel: function(event) {
                     const dy = event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y * 0.5
                     const dx = event.pixelDelta.x !== 0 ? event.pixelDelta.x : event.angleDelta.x * 0.5
-                    if (view.showingPdf && backend.pages > 1 && !pageWheelCooldown.running && event.angleDelta.y !== 0) {
-                        if (event.angleDelta.y < 0 && view.contentY + view.height >= view.contentHeight - 2) {
+                    if (view.showingPdf && backend.pages > 1 && !pageWheelCooldown.running && dy !== 0) {
+                        if (dy < 0 && view.contentY + view.height >= view.contentHeight - 2) {
                             backend.nextPage()
                             pageWheelCooldown.start()
                             event.accepted = true
                             return
                         }
-                        if (event.angleDelta.y > 0 && view.contentY <= 2) {
+                        if (dy > 0 && view.contentY <= 2) {
                             backend.previousPage()
                             pageWheelCooldown.start()
                             event.accepted = true
@@ -1537,6 +1730,7 @@ ApplicationWindow {
                     textFormat: TextEdit.RichText
                     text: {
                         const _blocks = backend.pageBlocks;
+                        const _anns = backend.annotations;
                         const _s = backend.activeFragmentStart;
                         const _e = backend.activeFragmentEnd;
                         const _th = backend.readingTheme;
@@ -1548,8 +1742,20 @@ ApplicationWindow {
                     font.family: win.readingFontFamilyName(backend.readingFontFamily)
                     font.pixelSize: Math.round(backend.readingFontSize * view.zoom)
                     color: win.readingTextColor()
-                    selectionColor: theme.colors.selection || Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
+                    selectionColor: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, backend.readingTheme === "dark" ? 0.45 : 0.30)
                     selectedTextColor: win.readingTextColor()
+                    onLinkActivated: function(link) {
+                        const s = String(link || "");
+                        if (s.indexOf("ann:") === 0) {
+                            const id = s.slice(4);
+                            const ann = win.findAnnotationById(id);
+                            if (ann) {
+                                const r = positionToRectangle(Math.min(length, Math.max(0, cursorPosition)));
+                                const pt = mapToItem(readerSurface, r.x, r.y);
+                                win.openAnnotationPopover(ann, pt.x, pt.y);
+                            }
+                        }
+                    }
                     onSelectedTextChanged: {
                         if (view.showingPdf)
                             return;
@@ -1582,6 +1788,7 @@ ApplicationWindow {
                         id: pageFrame
                         objectName: "pageFrame"
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
                         Layout.preferredHeight: reading.singleFrameWidth * pageImage.lastAspectRatio
                         visible: view.showingPdf
                         radius: 4
@@ -1596,6 +1803,7 @@ ApplicationWindow {
                             property real lastAspectRatio: 1.414
                             anchors.fill: parent
                             visible: view.showingPdf
+                            verticalAlignment: Image.AlignTop
                             asynchronous: true
                             cache: true
                             smooth: true
@@ -1618,16 +1826,107 @@ ApplicationWindow {
                                 win.refreshHighlightGeometry()
                             }
                             onWidthChanged: win.refreshHighlightGeometry()
+                            onPaintedWidthChanged: win.refreshHighlightGeometry()
+                            onPaintedHeightChanged: win.refreshHighlightGeometry()
                             fillMode: Image.PreserveAspectFit
+                        }
+
+                        // Persistent per-line annotations (left / single page)
+                        Repeater {
+                            model: {
+                                const _anns = backend.annotations;
+                                const _pw = pageImage.paintedWidth;
+                                const _ph = pageImage.paintedHeight;
+                                const _w = pageImage.width;
+                                const _h = pageImage.height;
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                return win.annotationStripsForPage(pg, pageImage);
+                            }
+                            delegate: Item {
+                                required property var modelData
+                                objectName: "annotationOverlay"
+                                z: 1
+                                x: modelData.x
+                                y: modelData.y
+                                width: modelData.width
+                                height: modelData.height
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 2
+                                    color: win.annotationColor(modelData.colorName, 0.28)
+                                    border.width: 0
+                                }
+                            }
+                        }
+
+                        // Note indicator badges (left / single page, above drag area)
+                        Repeater {
+                            model: {
+                                const _anns = backend.annotations;
+                                const _pw = pageImage.paintedWidth;
+                                const _ph = pageImage.paintedHeight;
+                                const _w = pageImage.width;
+                                const _h = pageImage.height;
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                const strips = win.annotationStripsForPage(pg, pageImage);
+                                const out = [];
+                                for (let i = 0; i < strips.length; ++i) {
+                                    if (strips[i].isFirstStrip && strips[i].hasNote)
+                                        out.push(strips[i]);
+                                }
+                                return out;
+                            }
+                            delegate: Rectangle {
+                                required property var modelData
+                                objectName: "annotationNoteBadge"
+                                z: 4
+                                x: Math.min(pageFrame.width - width - 2, modelData.x + modelData.width - 8)
+                                y: Math.max(2, modelData.y - 10)
+                                width: 18
+                                height: 18
+                                radius: 9
+                                color: win.annotationColor(modelData.colorName, 0.92)
+                                border.color: theme.background
+                                border.width: 1
+                                ToolTip.visible: noteBadgeMouse.containsMouse
+                                ToolTip.delay: 200
+                                ToolTip.text: modelData.note
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: "✎"
+                                    font.pixelSize: 10
+                                    color: "#1a1a1a"
+                                }
+                                MouseArea {
+                                    id: noteBadgeMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        const pt = pageFrame.mapToItem(readerSurface, modelData.x, modelData.y);
+                                        win.openAnnotationPopover(modelData.ann, pt.x, pt.y);
+                                    }
+                                }
+                            }
                         }
 
                         // Live PDF drag-selected word boxes (left / single page)
                         Repeater {
-                            model: win.pdfSelectedPage === ((view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page)
-                                   ? win.pdfSelectedRects : []
+                            model: {
+                                const _pw = pageImage.paintedWidth;
+                                const _ph = pageImage.paintedHeight;
+                                const _w = pageImage.width;
+                                const _h = pageImage.height;
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                const norm = win.liveSelectionRectsFor(pg, pageImage);
+                                return norm.length > 0 ? norm : (win.pdfSelectedPage === pg ? win.pdfSelectedRects : []);
+                            }
                             delegate: Rectangle {
                                 required property var modelData
                                 objectName: "pdfSelectionRect"
+                                z: 2
                                 x: modelData.x
                                 y: modelData.y
                                 width: modelData.width
@@ -1642,6 +1941,7 @@ ApplicationWindow {
                             id: pdfDragArea
                             objectName: "pdfDragArea"
                             anchors.fill: parent
+                            z: 3
                             visible: view.showingPdf
                             enabled: view.showingPdf && !win.editingText
                             acceptedButtons: Qt.LeftButton
@@ -1657,10 +1957,18 @@ ApplicationWindow {
                                 startX = mouse.x;
                                 startY = mouse.y;
                                 lastResult = null;
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                const layout = backend.pageWordsFor(pg);
+                                if (!layout || !layout.words || layout.words.length === 0)
+                                    backend.ensurePageWords(pg);
+                                if (win.annotationPopoverOpen)
+                                    win.closeAnnotationPopover();
                                 if (win.selectionBarOpen && !win.selectionNoteMode)
                                     win.closeSelectionBar(false);
-                                else
+                                else {
                                     win.pdfSelectedRects = [];
+                                    win.pdfSelectedNormRects = [];
+                                }
                             }
                             onPositionChanged: function(mouse) {
                                 if (!pressed || pageImage.width <= 0 || pageImage.height <= 0)
@@ -1683,12 +1991,13 @@ ApplicationWindow {
                                 lastResult = res;
                                 win.pdfSelectedPage = pg;
                                 win.pdfSelectedRects = res.rects;
+                                win.pdfSelectedNormRects = res.normRects || [];
                             }
                             onReleased: function(mouse) {
                                 const wasSelecting = selecting;
                                 selecting = false;
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
                                 if (wasSelecting && lastResult && lastResult.quote.length > 0) {
-                                    const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
                                     const first = lastResult.rects[0];
                                     const pt = pageFrame.mapToItem(readerSurface, first ? first.x : mouse.x, first ? first.y : mouse.y);
                                     win.selectionQuote = lastResult.quote;
@@ -1699,12 +2008,19 @@ ApplicationWindow {
                                     win.selectionNoteMode = false;
                                     win.selectionBarOpen = true;
                                 } else if (!wasSelecting) {
-                                    win.closeSelectionBar(false);
+                                    const hit = win.hitTestAnnotationStrip(pg, pageImage, mouse.x, mouse.y);
+                                    if (hit && hit.ann) {
+                                        const pt = pageFrame.mapToItem(readerSurface, hit.x, hit.y);
+                                        win.openAnnotationPopover(hit.ann, pt.x, pt.y);
+                                    } else {
+                                        win.closeSelectionBar(false);
+                                    }
                                 }
                             }
                             onCanceled: {
                                 selecting = false;
                                 win.pdfSelectedRects = [];
+                                win.pdfSelectedNormRects = [];
                             }
                         }
                     }
@@ -1713,6 +2029,7 @@ ApplicationWindow {
                         id: pageFrameRight
                         objectName: "pageFrameRight"
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
                         Layout.preferredHeight: reading.singleFrameWidth * pageImageRight.lastAspectRatio
                         visible: view.showingSpread && view.spreadRightPage > 0
                         radius: 4
@@ -1727,6 +2044,7 @@ ApplicationWindow {
                             property real lastAspectRatio: 1.414
                             anchors.fill: parent
                             visible: view.showingSpread && view.spreadRightPage > 0
+                            verticalAlignment: Image.AlignTop
                             asynchronous: true
                             cache: true
                             smooth: true
@@ -1742,16 +2060,110 @@ ApplicationWindow {
                                 win.refreshHighlightGeometry()
                             }
                             onWidthChanged: win.refreshHighlightGeometry()
+                            onPaintedWidthChanged: win.refreshHighlightGeometry()
+                            onPaintedHeightChanged: win.refreshHighlightGeometry()
                             fillMode: Image.PreserveAspectFit
+                        }
+
+                        // Persistent per-line annotations (right page of spread)
+                        Repeater {
+                            model: {
+                                const _anns = backend.annotations;
+                                const _pw = pageImageRight.paintedWidth;
+                                const _ph = pageImageRight.paintedHeight;
+                                const _w = pageImageRight.width;
+                                const _h = pageImageRight.height;
+                                if (!view.showingSpread || view.spreadRightPage <= 0)
+                                    return [];
+                                return win.annotationStripsForPage(view.spreadRightPage, pageImageRight);
+                            }
+                            delegate: Item {
+                                required property var modelData
+                                objectName: "annotationOverlay"
+                                z: 1
+                                x: modelData.x
+                                y: modelData.y
+                                width: modelData.width
+                                height: modelData.height
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 2
+                                    color: win.annotationColor(modelData.colorName, 0.28)
+                                    border.width: 0
+                                }
+                            }
+                        }
+
+                        // Note indicator badges (right page of spread, above drag area)
+                        Repeater {
+                            model: {
+                                const _anns = backend.annotations;
+                                const _pw = pageImageRight.paintedWidth;
+                                const _ph = pageImageRight.paintedHeight;
+                                const _w = pageImageRight.width;
+                                const _h = pageImageRight.height;
+                                if (!view.showingSpread || view.spreadRightPage <= 0)
+                                    return [];
+                                const strips = win.annotationStripsForPage(view.spreadRightPage, pageImageRight);
+                                const out = [];
+                                for (let i = 0; i < strips.length; ++i) {
+                                    if (strips[i].isFirstStrip && strips[i].hasNote)
+                                        out.push(strips[i]);
+                                }
+                                return out;
+                            }
+                            delegate: Rectangle {
+                                required property var modelData
+                                objectName: "annotationNoteBadgeRight"
+                                z: 4
+                                x: Math.min(pageFrameRight.width - width - 2, modelData.x + modelData.width - 8)
+                                y: Math.max(2, modelData.y - 10)
+                                width: 18
+                                height: 18
+                                radius: 9
+                                color: win.annotationColor(modelData.colorName, 0.92)
+                                border.color: theme.background
+                                border.width: 1
+                                ToolTip.visible: noteBadgeRightMouse.containsMouse
+                                ToolTip.delay: 200
+                                ToolTip.text: modelData.note
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: "✎"
+                                    font.pixelSize: 10
+                                    color: "#1a1a1a"
+                                }
+                                MouseArea {
+                                    id: noteBadgeRightMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        const pt = pageFrameRight.mapToItem(readerSurface, modelData.x, modelData.y);
+                                        win.openAnnotationPopover(modelData.ann, pt.x, pt.y);
+                                    }
+                                }
+                            }
                         }
 
                         // Live PDF drag-selected word boxes (right page of spread)
                         Repeater {
-                            model: (view.showingSpread && view.spreadRightPage > 0 && win.pdfSelectedPage === view.spreadRightPage)
-                                   ? win.pdfSelectedRects : []
+                            model: {
+                                if (!view.showingSpread || view.spreadRightPage <= 0)
+                                    return [];
+                                const _pw = pageImageRight.paintedWidth;
+                                const _ph = pageImageRight.paintedHeight;
+                                const _w = pageImageRight.width;
+                                const _h = pageImageRight.height;
+                                const norm = win.liveSelectionRectsFor(view.spreadRightPage, pageImageRight);
+                                return norm.length > 0 ? norm : (win.pdfSelectedPage === view.spreadRightPage ? win.pdfSelectedRects : []);
+                            }
                             delegate: Rectangle {
                                 required property var modelData
                                 objectName: "pdfSelectionRectRight"
+                                z: 2
                                 x: modelData.x
                                 y: modelData.y
                                 width: modelData.width
@@ -1766,6 +2178,7 @@ ApplicationWindow {
                             id: pdfDragAreaRight
                             objectName: "pdfDragAreaRight"
                             anchors.fill: parent
+                            z: 3
                             visible: view.showingSpread && view.spreadRightPage > 0
                             enabled: visible && !win.editingText
                             acceptedButtons: Qt.LeftButton
@@ -1781,10 +2194,17 @@ ApplicationWindow {
                                 startX = mouse.x;
                                 startY = mouse.y;
                                 lastResult = null;
+                                const pg = view.spreadRightPage;
+                                const layout = backend.pageWordsFor(pg);
+                                if (!layout || !layout.words || layout.words.length === 0)
+                                    backend.ensurePageWords(pg);
+                                if (win.annotationPopoverOpen)
+                                    win.closeAnnotationPopover();
                                 if (win.selectionBarOpen && !win.selectionNoteMode)
                                     win.closeSelectionBar(false);
                                 else {
                                     win.pdfSelectedRects = [];
+                                    win.pdfSelectedNormRects = [];
                                     win.pdfSelectedPage = 0;
                                 }
                             }
@@ -1809,12 +2229,13 @@ ApplicationWindow {
                                 lastResult = res;
                                 win.pdfSelectedPage = pg;
                                 win.pdfSelectedRects = res.rects;
+                                win.pdfSelectedNormRects = res.normRects || [];
                             }
                             onReleased: function(mouse) {
                                 const wasSelecting = selecting;
                                 selecting = false;
+                                const pg = view.spreadRightPage;
                                 if (wasSelecting && lastResult && lastResult.quote.length > 0) {
-                                    const pg = view.spreadRightPage;
                                     const first = lastResult.rects[0];
                                     const pt = pageFrameRight.mapToItem(readerSurface, first ? first.x : mouse.x, first ? first.y : mouse.y);
                                     win.selectionQuote = lastResult.quote;
@@ -1825,12 +2246,19 @@ ApplicationWindow {
                                     win.selectionNoteMode = false;
                                     win.selectionBarOpen = true;
                                 } else if (!wasSelecting) {
-                                    win.closeSelectionBar(false);
+                                    const hit = win.hitTestAnnotationStrip(pg, pageImageRight, mouse.x, mouse.y);
+                                    if (hit && hit.ann) {
+                                        const pt = pageFrameRight.mapToItem(readerSurface, hit.x, hit.y);
+                                        win.openAnnotationPopover(hit.ann, pt.x, pt.y);
+                                    } else {
+                                        win.closeSelectionBar(false);
+                                    }
                                 }
                             }
                             onCanceled: {
                                 selecting = false;
                                 win.pdfSelectedRects = [];
+                                win.pdfSelectedNormRects = [];
                                 win.pdfSelectedPage = 0;
                             }
                         }
@@ -1859,23 +2287,6 @@ ApplicationWindow {
                     }
                     color: backend.readingTheme === "sepia" ? "#6b5a42"
                          : (backend.readingTheme === "paper" ? "#5a5a55" : (theme.colors.muted || theme.foreground))
-                }
-            }
-
-            // Resaltados persistentes de notas sobre la página PDF.
-            Repeater {
-                model: win.annotationOverlaysModel
-                delegate: Rectangle {
-                    required property var modelData
-                    objectName: "annotationOverlay"
-                    x: modelData.x
-                    y: modelData.y
-                    width: modelData.width
-                    height: modelData.height
-                    radius: 3
-                    color: win.annotationColor(modelData.colorName, 0.24)
-                    border.color: win.annotationColor(modelData.colorName, 0.65)
-                    border.width: 1
                 }
             }
 
@@ -2060,7 +2471,9 @@ ApplicationWindow {
                         Label {
                             text: qsTr("Resaltar")
                             font.pixelSize: 11
-                            color: theme.colors.muted || theme.foreground
+                            font.weight: Font.Medium
+                            color: theme.foreground
+                            opacity: 0.9
                         }
 
                         Repeater {
@@ -2153,6 +2566,122 @@ ApplicationWindow {
                             bottomPadding: 2
                             font.pixelSize: 11
                             onClicked: win.commitSelectionNote()
+                        }
+                    }
+                }
+            }
+
+            // Interactive annotation popover (click highlight or note badge).
+            Rectangle {
+                id: annotationPopover
+                objectName: "annotationPopover"
+                visible: win.annotationPopoverOpen && win.popoverAnnotationId.length > 0
+                z: 32
+                radius: 10
+                color: theme.colors.lighter_background || theme.background
+                border.color: theme.accent
+                border.width: 1
+                width: Math.min(290, Math.max(220, parent.width - 24))
+                implicitHeight: popoverCol.implicitHeight + 16
+                x: Math.max(12, Math.min(parent.width - width - 12, win.popoverAnchorX))
+                y: {
+                    const above = win.popoverAnchorY - height - 10;
+                    if (above >= 12) return above;
+                    return Math.max(12, Math.min(parent.height - height - 12, win.popoverAnchorY + 24));
+                }
+
+                ColumnLayout {
+                    id: popoverCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: ["yellow", "cyan", "pink", "green", "orange"]
+                            delegate: Rectangle {
+                                required property string modelData
+                                objectName: "popoverColorDot_" + modelData
+                                width: 18
+                                height: 18
+                                radius: 9
+                                color: win.annotationColor(modelData, 0.92)
+                                border.width: win.popoverColor === modelData ? 2 : 1
+                                border.color: win.popoverColor === modelData ? theme.foreground : "transparent"
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        win.popoverColor = modelData;
+                                        backend.updateAnnotation(win.popoverAnnotationId, popoverNoteInput.text, modelData);
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        ToolButton {
+                            objectName: "popoverDeleteBtn"
+                            text: "🗑"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            Accessible.name: qsTr("Eliminar resaltado")
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Eliminar")
+                            onClicked: {
+                                const targetId = win.popoverAnnotationId;
+                                win.closeAnnotationPopover();
+                                backend.deleteAnnotation(targetId);
+                            }
+                        }
+
+                        ToolButton {
+                            text: "×"
+                            implicitWidth: 24
+                            implicitHeight: 24
+                            Accessible.name: qsTr("Cerrar")
+                            onClicked: win.closeAnnotationPopover()
+                        }
+                    }
+
+                    TextField {
+                        id: popoverNoteInput
+                        objectName: "popoverNoteInput"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Agregar o editar nota…")
+                        topPadding: 6
+                        bottomPadding: 6
+                        font.pixelSize: 12
+                        onAccepted: {
+                            backend.updateAnnotation(win.popoverAnnotationId, text, win.popoverColor);
+                            win.closeAnnotationPopover();
+                        }
+                        Keys.onEscapePressed: function(event) {
+                            win.closeAnnotationPopover();
+                            event.accepted = true;
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Item { Layout.fillWidth: true }
+                        Button {
+                            objectName: "popoverSaveBtn"
+                            text: qsTr("Guardar")
+                            highlighted: true
+                            implicitHeight: 28
+                            topPadding: 2
+                            bottomPadding: 2
+                            font.pixelSize: 11
+                            onClicked: {
+                                backend.updateAnnotation(win.popoverAnnotationId, popoverNoteInput.text, win.popoverColor);
+                                win.closeAnnotationPopover();
+                            }
                         }
                     }
                 }
@@ -2402,6 +2931,7 @@ ApplicationWindow {
                             }
 
                             ListView {
+                                id: notesList
                                 objectName: "notesList"
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
@@ -2427,14 +2957,15 @@ ApplicationWindow {
                                     id: noteCard
                                     required property var modelData
                                     readonly property bool isEditing: win.editingNoteId.length > 0 && win.editingNoteId === (modelData.id || "")
+                                    readonly property bool isNewlyCreated: win.lastCreatedAnnotationId.length > 0 && win.lastCreatedAnnotationId === (modelData.id || "")
                                     width: ListView.view.width
                                     implicitHeight: (isEditing ? editNoteCol.implicitHeight : noteRow.implicitHeight) + 12
                                     radius: 4
-                                    color: win.annotationColor((isEditing ? win.editingNoteColor : modelData.color) || "yellow", 0.14)
-                                    border.color: (isEditing || noteMouse.containsMouse)
+                                    color: win.annotationColor((isEditing ? win.editingNoteColor : modelData.color) || "yellow", isNewlyCreated ? 0.24 : 0.14)
+                                    border.color: (isEditing || isNewlyCreated || noteMouse.containsMouse)
                                                   ? theme.accent
                                                   : win.annotationColor(modelData.color || "yellow", 0.45)
-                                    border.width: 1
+                                    border.width: isNewlyCreated ? 2 : 1
 
                                     MouseArea {
                                         id: noteMouse
@@ -2442,8 +2973,11 @@ ApplicationWindow {
                                         visible: !noteCard.isEditing
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (noteCard.modelData.fragment_idx !== undefined)
-                                                       backend.seek(noteCard.modelData.fragment_idx)
+                                        onClicked: {
+                                            if (noteCard.modelData.fragment_idx !== undefined)
+                                                backend.seek(noteCard.modelData.fragment_idx);
+                                            view.forceActiveFocus();
+                                        }
                                     }
 
                                     RowLayout {
@@ -2621,7 +3155,10 @@ ApplicationWindow {
                                 width: ListView.view.width
                                 leftPadding: 8 + Math.max(0, (modelData.level || 0)) * 12
                                 text: "%1  (p. %2)".arg(modelData.title || "").arg(modelData.page || 1)
-                                onClicked: backend.goToPage(modelData.page || 1)
+                                onClicked: {
+                                    backend.goToPage(modelData.page || 1);
+                                    view.forceActiveFocus();
+                                }
                             }
                         }
 
@@ -2746,6 +3283,7 @@ ApplicationWindow {
                                             } else if (targetPg > 0) {
                                                 backend.goToPage(targetPg);
                                             }
+                                            view.forceActiveFocus();
                                         }
                                     }
 
@@ -3147,6 +3685,13 @@ ApplicationWindow {
                     }
                 }
 
+                Timer {
+                    id: highlightPulseTimer
+                    interval: 2200
+                    repeat: false
+                    onTriggered: win.lastCreatedAnnotationId = ""
+                }
+
                 Connections {
                     target: backend
                     function onTranscriptChanged() {
@@ -3161,35 +3706,75 @@ ApplicationWindow {
                         win.refreshHighlightGeometry()
                         if (backend.followReader) win.centerHighlight()
                     }
+                    function onPageWordsChanged() {
+                        win.refreshHighlightGeometry()
+                    }
                     function onAnnotationsChanged() {
-                        if (win.editingNoteId.length > 0) {
-                            const items = backend.annotations || [];
-                            let exists = false;
-                            for (let i = 0; i < items.length; ++i) {
-                                if (items[i] && items[i].id === win.editingNoteId) {
-                                    exists = true;
+                        const items = backend.annotations || [];
+                        const prevIds = win.knownAnnotationIds || [];
+                        const nextIds = [];
+                        for (let i = 0; i < items.length; ++i) {
+                            if (items[i] && items[i].id)
+                                nextIds.push(String(items[i].id));
+                        }
+                        if (prevIds.length >= 0 && nextIds.length === prevIds.length + 1) {
+                            for (let i = 0; i < nextIds.length; ++i) {
+                                if (prevIds.indexOf(nextIds[i]) === -1) {
+                                    win.lastCreatedAnnotationId = nextIds[i];
+                                    highlightPulseTimer.restart();
+                                    if (win.studyOpen && win.studyTab === 0) {
+                                        const visibleList = win.filteredAnnotations(win.notesFilter);
+                                        for (let j = 0; j < visibleList.length; ++j) {
+                                            if (visibleList[j] && String(visibleList[j].id || "") === nextIds[i]) {
+                                                notesList.positionViewAtIndex(j, ListView.Contain);
+                                                break;
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
                             }
-                            if (!exists) win.editingNoteId = "";
                         }
-                        win.refreshAnnotationOverlays()
+                        win.knownAnnotationIds = nextIds;
+
+                        if (win.editingNoteId.length > 0) {
+                            if (nextIds.indexOf(win.editingNoteId) === -1)
+                                win.editingNoteId = "";
+                        }
+                        if (win.popoverAnnotationId.length > 0 && nextIds.indexOf(win.popoverAnnotationId) === -1) {
+                            win.closeAnnotationPopover();
+                        }
+                        win.refreshHighlightGeometry();
                     }
                     function onBookIdChanged() {
                         win.editingNoteId = ""
+                        win.lastCreatedAnnotationId = ""
+                        win.knownAnnotationIds = []
+                        win.closeAnnotationPopover()
                         win.visualMode = false
                         win.closeSelectionBar(true)
                     }
                     function onPageChanged() {
                         win.closeSelectionBar(true)
+                        win.closeAnnotationPopover()
                         view.contentY = 0
-                        win.refreshAnnotationOverlays()
+                        win.refreshHighlightGeometry()
                     }
                     function onActiveFragmentRangeChanged() {
                         Qt.callLater(win.scrollToActiveFragment)
                     }
                     function onSpreadModeChanged() {
-                        win.refreshHighlightGeometry()
+                        win.pdfSelectedRects = [];
+                        win.pdfSelectedNormRects = [];
+                        win.pdfSelectedPage = 0;
+                        win.closeAnnotationPopover();
+                        win.refreshHighlightGeometry();
+                        if (view.showingPdf) {
+                            const leftPg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                            backend.ensurePageWords(leftPg);
+                            if (view.showingSpread && view.spreadRightPage > 0)
+                                backend.ensurePageWords(view.spreadRightPage);
+                        }
                         if (commandPaletteDialog.opened) win.rebuildCommandCache()
                     }
                     function onSearchRequested(query) {
@@ -4191,7 +4776,7 @@ ApplicationWindow {
                         { keys: "Ctrl+L", action: qsTr("Abrir biblioteca visual") },
                         { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
                         { keys: "Ctrl+Shift+F", action: qsTr("Buscar en toda la biblioteca") },
-                        { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
+                        { keys: "Ctrl+B", action: qsTr("Abrir/cerrar panel de notas e índice") },
                         { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
                         { keys: "Alt+←", action: qsTr("Volver del último salto") },
                         { keys: "Alt+→", action: qsTr("Avanzar en el historial de saltos") },

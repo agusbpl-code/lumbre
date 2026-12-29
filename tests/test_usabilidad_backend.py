@@ -193,7 +193,7 @@ class UsabilidadBackendTests(unittest.TestCase):
         fake_norm = {
             'width': 612.0,
             'height': 792.0,
-            'words': [{'text': 'Hola', 'x': 0.1, 'y': 0.2, 'w': 0.15, 'h': 0.03, 'line': 0}],
+            'words': [{'text': 'Hola', 'x': 0.1, 'y': 0.2, 'w': 0.15, 'h': 0.03, 'line': 0, 'block': 0}],
         }
         with patch.object(books_mod, 'page_words_normalized', return_value=fake_norm, create=True) as mock_norm:
             status_n, _, body_n = self._get(f'/books/{pdf_id}/page/1/words')
@@ -387,6 +387,49 @@ class UsabilidadBackendTests(unittest.TestCase):
             self.assertIsInstance(app.provider('openai'), providers_mod.OpenAIProvider)
             self.assertIsInstance(app.provider('api'), providers_mod.OpenAIProvider)
             self.assertIs(app.provider('chatgpt', auth=self.server.auth), self.server.auth)
+
+    def test_dehyphenate_text_preserves_compounds_and_joins_syllables(self):
+        self.assertEqual(
+            books_mod._dehyphenate_text('quantitatively-\noriented'),
+            'quantitatively-oriented',
+        )
+        self.assertEqual(
+            books_mod._dehyphenate_text('algo-\nrithm'),
+            'algorithm',
+        )
+        self.assertEqual(
+            books_mod._dehyphenate_text('self-\nattention'),
+            'self-attention',
+        )
+        self.assertEqual(
+            books_mod._dehyphenate_text('non-\nEuclidean'),
+            'non-Euclidean',
+        )
+        self.assertEqual(
+            books_mod._dehyphenate_text('post-\nprocessing'),
+            'post-processing',
+        )
+        self.assertEqual(
+            books_mod._dehyphenate_text('foo-\nBar'),
+            'foo-Bar',
+        )
+
+    def test_fragments_visual_pages_strips_headers_and_page_numbers(self):
+        sections = [
+            '1. Introduction    7\n\nThis is the main body paragraph.\n\n7',
+            '7    1. Introduction\nFirst sentence of page two. Second sentence.',
+            '42',
+            '1. Introduction\n\nBody paragraph keeps short heading.',
+        ]
+        parts = books_mod.fragments(sections, visual_pages=True)
+        by_page = {}
+        for p in parts:
+            by_page.setdefault(p['page'], []).append(p['text'])
+
+        self.assertEqual(by_page[1], ['This is the main body paragraph.'])
+        self.assertEqual(by_page[2], ['First sentence of page two.', 'Second sentence.'])
+        self.assertEqual(by_page[3], ['42'])
+        self.assertEqual(' '.join(by_page[4]), '1. Introduction Body paragraph keeps short heading.')
 
 
 if __name__ == '__main__':

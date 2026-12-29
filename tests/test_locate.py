@@ -485,6 +485,92 @@ class LocateTests(unittest.TestCase):
             app_mod.DATA, app_mod.DB_PATH, app_mod.LIBRARY, app_mod.MEMORY_DIR, app_mod.NOTEBOOKS_DIR = orig
             tmp.cleanup()
 
+    def test_page_words_unescapes_html_entities(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<doc><page width="612.0" height="792.0"><flow>'
+            '<block xMin="50" yMin="100" xMax="300" yMax="114">'
+            '<line xMin="50" yMin="100" xMax="300" yMax="114">'
+            '<word xMin="50" yMin="100" xMax="80" yMax="114">R&amp;D</word>'
+            '<word xMin="85" yMin="100" xMax="120" yMax="114">&lt;tag&gt;</word>'
+            '<word xMin="125" yMin="100" xMax="180" yMax="114">&quot;it&#39;s&quot;</word>'
+            '</line></block></flow></page></doc>'
+        ).encode('utf-8')
+        try:
+            with mock.patch.object(books, 'command', return_value=xml):
+                res = books.page_words(b'%PDF-fake-entities', 1, book_id='test-entities')
+            self.assertEqual([w['text'] for w in res['words']], ['R&D', '<tag>', '"it\'s"'])
+            self.assertEqual([w['block'] for w in res['words']], [0, 0, 0])
+            self.assertEqual([w['line'] for w in res['words']], [0, 0, 0])
+        finally:
+            books.DEFAULT_PAGE_CACHE.clear()
+
+    def test_page_words_layout_preserves_block_line_reading_order(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        # Margin label "In [9]:" sits slightly lower vertically than body line "import numpy",
+        # and block 2 is a second column positioned higher than end of block 1.
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<doc><page width="600.0" height="800.0"><flow>'
+            '<block xMin="20" yMin="102" xMax="60" yMax="114">'
+            '<line xMin="20" yMin="102" xMax="60" yMax="114">'
+            '<word xMin="20" yMin="102" xMax="35" yMax="114">In</word>'
+            '<word xMin="38" yMin="102" xMax="60" yMax="114">[9]:</word>'
+            '</line></block>'
+            '<block xMin="80" yMin="100" xMax="220" yMax="140">'
+            '<line xMin="80" yMin="100" xMax="180" yMax="112">'
+            '<word xMin="80" yMin="100" xMax="120" yMax="112">import</word>'
+            '<word xMin="125" yMin="100" xMax="180" yMax="112">numpy</word>'
+            '</line>'
+            '<line xMin="80" yMin="128" xMax="200" yMax="140">'
+            '<word xMin="80" yMin="128" xMax="120" yMax="140">col1</word>'
+            '<word xMin="125" yMin="128" xMax="170" yMax="140">end</word>'
+            '</line></block>'
+            '<block xMin="320" yMin="100" xMax="460" yMax="112">'
+            '<line xMin="320" yMin="100" xMax="460" yMax="112">'
+            '<word xMin="320" yMin="100" xMax="360" yMax="112">col2</word>'
+            '<word xMin="365" yMin="100" xMax="410" yMax="112">start</word>'
+            '</line></block>'
+            '</flow></page></doc>'
+        ).encode('utf-8')
+        try:
+            with mock.patch.object(books, 'command', return_value=xml):
+                norm = books.page_words_normalized(b'%PDF-fake-layout', 1, book_id='test-layout-order')
+            words = norm['words']
+            self.assertEqual(
+                [w['text'] for w in words],
+                ['In', '[9]:', 'import', 'numpy', 'col1', 'end', 'col2', 'start'],
+            )
+            self.assertEqual([w['block'] for w in words], [0, 0, 1, 1, 1, 1, 2, 2])
+            self.assertEqual([w['line'] for w in words], [0, 0, 1, 1, 2, 2, 3, 3])
+        finally:
+            books.DEFAULT_PAGE_CACHE.clear()
+
+    def test_page_words_normalized_falls_back_to_bbox_with_overlap_clustering(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        empty_layout = b'<doc><page width="600.0" height="800.0"><flow></flow></page></doc>'
+        flat_bbox = (
+            '<doc><page width="600.0" height="800.0">'
+            '<word xMin="50" yMin="100" xMax="90" yMax="112">Hola</word>'
+            '<word xMin="95" yMin="101" xMax="140" yMax="113">mundo</word>'
+            '<word xMin="50" yMin="124" xMax="95" yMax="136">Linea</word>'
+            '<word xMin="100" yMin="124" xMax="130" yMax="136">dos</word>'
+            '</page></doc>'
+        ).encode('utf-8')
+        try:
+            with mock.patch.object(books, 'command', side_effect=[empty_layout, flat_bbox]) as cmd_spy:
+                norm = books.page_words_normalized(b'%PDF-fake-fallback', 1, book_id='test-bbox-fallback')
+            self.assertEqual(cmd_spy.call_count, 2)
+            self.assertIn('-bbox-layout', cmd_spy.call_args_list[0].args[0])
+            self.assertIn('-bbox', cmd_spy.call_args_list[1].args[0])
+            words = norm['words']
+            self.assertEqual([w['text'] for w in words], ['Hola', 'mundo', 'Linea', 'dos'])
+            self.assertEqual([w['line'] for w in words], [0, 0, 1, 1])
+            self.assertEqual([w['block'] for w in words], [0, 0, 0, 0])
+        finally:
+            books.DEFAULT_PAGE_CACHE.clear()
+
 
 if __name__ == '__main__':
     unittest.main()
