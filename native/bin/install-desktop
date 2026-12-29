@@ -23,10 +23,10 @@ Comment=Lector de PDF y EPUB con asistente
 Exec=${BIN_PATH} %f
 Icon=lumbre
 Terminal=false
-Categories=Office;Viewer;Education;
+Categories=Office;Viewer;
 MimeType=application/pdf;application/epub+zip;
 StartupWMClass=lector_native
-Keywords=pdf;epub;libro;lector;lumbre;
+Keywords=pdf;epub;libro;lector;
 EOF
 
 if command -v desktop-file-validate >/dev/null 2>&1; then

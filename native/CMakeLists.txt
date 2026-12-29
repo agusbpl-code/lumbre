@@ -68,3 +68,16 @@ add_executable(lector_native_tests tests/native_tests.cpp src/resources.qrc)
 target_link_libraries(lector_native_tests PRIVATE lector_native_core Qt6::Test)
 add_test(NAME lector_native_tests COMMAND lector_native_tests)
 set_tests_properties(lector_native_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+
+include(GNUInstallDirs)
+install(TARGETS lector_native RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET lumbre_pdf_worker)
+  install(TARGETS lumbre_pdf_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+set(LUMBRE_BIN_PATH "${CMAKE_INSTALL_FULL_BINDIR}/lector_native")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/lumbre.desktop.in
+               ${CMAKE_CURRENT_BINARY_DIR}/lumbre.desktop @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lumbre.desktop
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/icons/lumbre.svg
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps)

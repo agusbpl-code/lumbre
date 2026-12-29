@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lumbre
+GenericName=Lector PDF y EPUB
+Comment=Lector de PDF y EPUB con asistente
+Exec=@LUMBRE_BIN_PATH@ %f
+Icon=lumbre
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;
+StartupWMClass=lector_native
+Keywords=pdf;epub;libro;lector;
