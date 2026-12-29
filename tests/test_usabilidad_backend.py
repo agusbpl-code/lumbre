@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -59,6 +60,7 @@ class UsabilidadBackendTests(unittest.TestCase):
         app.read_book.cache_clear()
         app.book_pdf.cache_clear()
         app._clear_page_etag_cache()
+        app._clear_agy_models_cache()
         app._invalidate_catalog_cache()
         app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR = self._orig
         self.tmp.cleanup()
@@ -357,12 +359,22 @@ class UsabilidadBackendTests(unittest.TestCase):
             if model_path in ('/models/openai_compat', '/models/local_cli'):
                 self.assertGreater(len(parsed_models), 0)
 
-        with patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None):
+        app._clear_agy_models_cache()
+        fake_proc = subprocess.CompletedProcess(
+            args=['/usr/bin/agy', 'models'],
+            returncode=0,
+            stdout='Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\n',
+            stderr='',
+        )
+        with (
+            patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None),
+            patch('app.subprocess.run', return_value=fake_proc),
+        ):
             st_cli, _, b_cli = self._get('/models/local_cli')
             self.assertEqual(st_cli, 200)
             cli_models = json.loads(b_cli.decode('utf-8'))
             self.assertIn('agy', cli_models)
-            self.assertIn('agy:gemini-2.5-flash', cli_models)
+            self.assertIn('agy:gemini-4-neon-high', cli_models)
 
         # provider() factory instantiates optional WP1 providers
         class StubGemini:
@@ -430,6 +442,116 @@ class UsabilidadBackendTests(unittest.TestCase):
         self.assertEqual(by_page[2], ['First sentence of page two.', 'Second sentence.'])
         self.assertEqual(by_page[3], ['42'])
         self.assertEqual(' '.join(by_page[4]), '1. Introduction Body paragraph keeps short heading.')
+
+    def test_local_cli_models_parses_agy_output_and_falls_back(self):
+        stdout = (
+            'Loading...\rFetching available models...\n'
+            '\x1b[32mgemini-4-neon-high\x1b[0m\tGemini Neon (High)\n'
+            'spinner frame\rgemini-helium-high\tGemini Helium (High)\n'
+            'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n'
+            'gemini-helium-high\tGemini Helium (High)\n'
+            'Fetching more...\n'
+        )
+        ok_proc = subprocess.CompletedProcess(
+            args=['/usr/bin/agy', 'models'],
+            returncode=0,
+            stdout=stdout,
+            stderr='',
+        )
+        app._clear_agy_models_cache()
+        with (
+            patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None),
+            patch('app.subprocess.run', return_value=ok_proc) as mock_run,
+        ):
+            st1, _, b1 = self._get('/models/local_cli')
+            self.assertEqual(st1, 200)
+            models1 = json.loads(b1.decode('utf-8'))
+            self.assertEqual(
+                models1,
+                [
+                    'agy',
+                    'agy:gemini-4-neon-high',
+                    'agy:gemini-helium-high',
+                    'agy:claude-opus-5-5-high',
+                ],
+            )
+            # Second call within TTL hits cache without invoking subprocess again
+            st2, _, b2 = self._get('/models/local_cli')
+            self.assertEqual(st2, 200)
+            self.assertEqual(json.loads(b2.decode('utf-8')), models1)
+            mock_run.assert_called_once()
+
+        # Timeout falls back gracefully to ['agy']
+        app._clear_agy_models_cache()
+        with (
+            patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None),
+            patch('app.subprocess.run', side_effect=subprocess.TimeoutExpired(cmd=['agy', 'models'], timeout=8)),
+        ):
+            st_to, _, b_to = self._get('/models/local_cli')
+            self.assertEqual(st_to, 200)
+            self.assertEqual(json.loads(b_to.decode('utf-8')), ['agy'])
+
+        # Non-zero exit code falls back gracefully to ['agy']
+        app._clear_agy_models_cache()
+        err_proc = subprocess.CompletedProcess(
+            args=['/usr/bin/agy', 'models'],
+            returncode=1,
+            stdout='',
+            stderr='boom',
+        )
+        with (
+            patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None),
+            patch('app.subprocess.run', return_value=err_proc),
+        ):
+            st_err, _, b_err = self._get('/models/local_cli')
+            self.assertEqual(st_err, 200)
+            self.assertEqual(json.loads(b_err.decode('utf-8')), ['agy'])
+
+    def test_epub_heading_and_paragraph_separate_blocks_with_heading_type(self):
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('mimetype', 'application/epub+zip')
+            zf.writestr(
+                'META-INF/container.xml',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+                '</container>',
+            )
+            zf.writestr(
+                'OEBPS/content.opf',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">'
+                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                '<dc:title>Foreword Test</dc:title><dc:identifier id="uid">t1</dc:identifier>'
+                '</metadata>'
+                '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/></spine>'
+                '</package>',
+            )
+            zf.writestr(
+                'OEBPS/ch1.xhtml',
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                '<h2>Foreword By Jeffrey Tucker</h2>'
+                '<p>The story you will read here is remarkable.</p>'
+                '</body></html>',
+            )
+        book_id = self._import_book('foreword.epub', buf.getvalue())
+        st, _, body = self._get(f'/books/{book_id}/page/1/blocks')
+        self.assertEqual(st, 200)
+        blocks = json.loads(body.decode('utf-8'))['blocks']
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0]['text'], 'Foreword By Jeffrey Tucker')
+        self.assertEqual(blocks[0]['type'], 'heading')
+        self.assertEqual(blocks[0]['block_type'], 'heading')
+        self.assertTrue(blocks[0]['heading'])
+        self.assertEqual(blocks[1]['text'], 'The story you will read here is remarkable.')
+        self.assertEqual(blocks[1]['type'], 'paragraph')
+        self.assertEqual(blocks[1]['block_type'], 'paragraph')
+        self.assertIsNone(blocks[1]['heading'])
 
 
 if __name__ == '__main__':

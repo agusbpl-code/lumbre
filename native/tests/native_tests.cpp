@@ -3907,6 +3907,8 @@ private slots:
             {QStringLiteral("parts"), QJsonArray{
                 QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Primer bloque activo.")}},
                 QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Una frase importante y <segura> en el libro.")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Fin del párrafo tres.")}},
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Inicio del párrafo cuatro.")}},
                 QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Otra página.")}},
             }}
         };
@@ -3918,6 +3920,20 @@ private slots:
                 {QStringLiteral("quote"), QStringLiteral("FRASE   importante")},
                 {QStringLiteral("note"), QStringLiteral("Revisar luego")},
                 {QStringLiteral("color"), QStringLiteral("cyan")},
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("annPlain")},
+                {QStringLiteral("page"), 1},
+                {QStringLiteral("quote"), QStringLiteral("en el libro.")},
+                {QStringLiteral("note"), QStringLiteral("")},
+                {QStringLiteral("color"), QStringLiteral("cyan")},
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("annCross")},
+                {QStringLiteral("page"), 1},
+                {QStringLiteral("quote"), QStringLiteral("párrafo tres.\nInicio del")},
+                {QStringLiteral("note"), QStringLiteral("")},
+                {QStringLiteral("color"), QStringLiteral("green")},
             },
             QJsonObject{
                 {QStringLiteral("id"), QStringLiteral("ann2")},
@@ -3933,23 +3949,30 @@ private slots:
         Controller controller;
         controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
         controller.start();
-        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
-        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 2, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 5, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 4, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(controller.pageText().contains(QStringLiteral("frase importante")), 3000);
 
-        // Inactive block shows annotation cyan highlight (#1c404a), escaped id, [nota] badge, and escaped HTML.
+        // No literal [nota] injection; note highlight is darker + underlined, plain is lighter + none.
         const QString richInactive = controller.pageRichText(QStringLiteral("#eaeaea"), QStringLiteral("#224466"));
+        QVERIFY(!richInactive.contains(QStringLiteral("[nota]")));
         QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:ann&quot;1\"")));
-        QVERIFY(richInactive.contains(QStringLiteral("background-color:#1c404a;")));
-        QVERIFY(richInactive.contains(QStringLiteral("[nota]")));
+        QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:ann&quot;1\" style=\"text-decoration:underline;color:#eaeaea;background-color:#155866;\"")));
+        QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:annPlain\" style=\"text-decoration:none;color:#eaeaea;background-color:#1c404a;\"")));
         QVERIFY(richInactive.contains(QStringLiteral("&lt;segura&gt;")));
         QVERIFY(richInactive.contains(QStringLiteral("background-color:#224466;")));
         QVERIFY(!richInactive.contains(QStringLiteral("ann:ann2")));
+
+        // Cross-block multi-paragraph quote highlights across both overlapping blocks.
+        QCOMPARE(richInactive.count(QStringLiteral("href=\"ann:annCross\"")), 2);
+        QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:annCross\" style=\"text-decoration:none;color:#eaeaea;background-color:#224229;\">párrafo tres.</a>")));
+        QVERIFY(richInactive.contains(QStringLiteral("href=\"ann:annCross\" style=\"text-decoration:none;color:#eaeaea;background-color:#224229;\">Inicio del</a>")));
 
         // Active block prioritizes narration highlight (#224466) over annotation color.
         controller.seek(1);
         const QString richActive = controller.pageRichText(QStringLiteral("#eaeaea"), QStringLiteral("#224466"));
         QVERIFY(richActive.contains(QStringLiteral("href=\"ann:ann&quot;1\"")));
+        QVERIFY(!richActive.contains(QStringLiteral("background-color:#155866;")));
         QVERIFY(!richActive.contains(QStringLiteral("background-color:#1c404a;")));
         QVERIFY(richActive.contains(QStringLiteral("background-color:#224466;")));
         controller.stop();

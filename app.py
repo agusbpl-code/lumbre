@@ -285,6 +285,66 @@ def _provider_catalog(auth=None):
     ]
 
 
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_AGY_MODEL_LINE_RE = re.compile(r'^([a-zA-Z0-9][a-zA-Z0-9._-]{2,})\s+(.+)$')
+_AGY_MODELS_CACHE_TTL = 60.0
+_AGY_MODELS_CACHE = {'ts': 0.0, 'models': None, 'bin': ''}
+
+
+def _clear_agy_models_cache():
+    _AGY_MODELS_CACHE['ts'] = 0.0
+    _AGY_MODELS_CACHE['models'] = None
+    _AGY_MODELS_CACHE['bin'] = ''
+
+
+def _parse_agy_models_output(raw_output):
+    models = []
+    seen = set()
+    for line in (raw_output or '').split('\n'):
+        if '\r' in line:
+            line = line.rsplit('\r', 1)[-1]
+        line = _ANSI_ESCAPE_RE.sub('', line).strip()
+        if not line:
+            continue
+        match = _AGY_MODEL_LINE_RE.match(line)
+        if not match:
+            continue
+        model_id = match.group(1)
+        if model_id.lower() in ('fetching', 'loading', 'available', 'model', 'id', 'error'):
+            continue
+        if model_id not in seen:
+            seen.add(model_id)
+            models.append(model_id)
+    return models
+
+
+def _fetch_agy_models(agy_bin):
+    now = time.monotonic()
+    if (
+        _AGY_MODELS_CACHE['models'] is not None
+        and _AGY_MODELS_CACHE['bin'] == agy_bin
+        and (now - _AGY_MODELS_CACHE['ts']) < _AGY_MODELS_CACHE_TTL
+    ):
+        return list(_AGY_MODELS_CACHE['models'])
+    try:
+        proc = subprocess.run(
+            [agy_bin, 'models'],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        parsed = _parse_agy_models_output(proc.stdout) if proc.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        parsed = []
+    if parsed:
+        _AGY_MODELS_CACHE['ts'] = now
+        _AGY_MODELS_CACHE['models'] = list(parsed)
+        _AGY_MODELS_CACHE['bin'] = agy_bin
+    else:
+        _clear_agy_models_cache()
+    return parsed
+
+
 def _detect_local_cli_models():
     """Return selectable local CLI executables/models detected on PATH."""
     found = []
@@ -294,11 +354,12 @@ def _detect_local_cli_models():
     for name in candidates:
         if not name or name in seen or any(c.isspace() or ord(c) < 32 for c in name):
             continue
-        if shutil.which(name):
+        resolved = shutil.which(name)
+        if resolved:
             seen.add(name)
             found.append(name)
             if name == 'agy':
-                for sub in ('gemini-2.5-flash', 'gemini-2.5-pro'):
+                for sub in _fetch_agy_models(resolved):
                     entry = f'agy:{sub}'
                     if entry not in seen:
                         seen.add(entry)
@@ -1969,17 +2030,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not 1 <= page_num <= total_pages:
                     return self.output({'error': 'Número de página inválido.'}, status=404)
                 parts = book.get('parts') or []
-                blocks = [
-                    {
+                blocks = []
+                for idx, part in enumerate(parts):
+                    if int(part.get('page', -1)) != page_num:
+                        continue
+                    heading_val = part.get('heading')
+                    raw_type = part.get('block_type') or part.get('type')
+                    if raw_type in (None, '', 'text', 'paragraph') and heading_val is True:
+                        block_type = 'heading'
+                    else:
+                        block_type = raw_type or 'paragraph'
+                    blocks.append({
                         'idx': idx,
                         'page': int(part.get('page', page_num)),
                         'text': part.get('text', ''),
-                        'block_type': part.get('block_type') or part.get('type') or 'paragraph',
-                        'heading': part.get('heading'),
-                    }
-                    for idx, part in enumerate(parts)
-                    if int(part.get('page', -1)) == page_num
-                ]
+                        'type': block_type,
+                        'block_type': block_type,
+                        'heading': heading_val,
+                    })
                 return self.output({
                     'book_id': identifier,
                     'page': page_num,

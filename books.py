@@ -28,8 +28,12 @@ DEMO = [
 
 
 class XHTML(HTMLParser):
-    HEADING_TAGS = frozenset({'h1', 'h2', 'h3', 'h4'})
-    BLOCK_TAGS = frozenset({'p', 'li', 'div', 'section', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4'})
+    HEADING_TAGS = frozenset({'h1', 'h2', 'h3', 'h4', 'h5', 'h6'})
+    BLOCK_TAGS = frozenset({
+        'p', 'li', 'div', 'section', 'article', 'header', 'footer',
+        'aside', 'main', 'nav', 'figure', 'figcaption', 'caption',
+        'dt', 'dd', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    })
 
     def __init__(self):
         super().__init__()
@@ -86,11 +90,11 @@ class XHTML(HTMLParser):
             self._flush_text_block()
             self._heading_depth += 1
             self.parts.append(' ')
-        elif tag in ('p', 'br', 'li', 'div', 'section', 'tr', 'blockquote', 'pre'):
-            if tag != 'br':
-                self._flush_text_block()
-            else:
-                self._buf.append(' ')
+        elif tag == 'br':
+            self._buf.append(' ')
+            self.parts.append(' ')
+        elif tag in self.BLOCK_TAGS or tag == 'tr':
+            self._flush_text_block()
             self.parts.append(' ')
 
     def handle_endtag(self, tag):
@@ -135,7 +139,7 @@ class XHTML(HTMLParser):
             self._flush_text_block()
             self._heading_depth = max(0, self._heading_depth - 1)
             self.parts.append(' ')
-        elif tag in ('p', 'li', 'div', 'section', 'td', 'blockquote', 'pre'):
+        elif tag in self.BLOCK_TAGS or tag == 'td':
             self._flush_text_block()
             self.parts.append(' ')
 

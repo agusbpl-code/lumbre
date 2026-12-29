@@ -3175,10 +3175,40 @@ void Controller::addAnnotationQuote(const QString &quote, const QString &note, c
     request.setTransferTimeout(15000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const int effPage = targetPage > 0 ? targetPage : page();
+    int resolvedFragIdx = m_position;
+    if ((targetPage <= 0 || targetPage == page()) && !m_pageBlocks.isEmpty()) {
+        int lineBreak = -1;
+        for (int i = 0; i < trimmedQuote.size() && i < 64; ++i) {
+            const QChar c = trimmedQuote.at(i);
+            if (c == QLatin1Char('\n') || c == QLatin1Char('\r')
+                || c == QChar(0x2028) || c == QChar(0x2029)) {
+                lineBreak = i;
+                break;
+            }
+        }
+        const QString firstLine = (lineBreak > 0 ? trimmedQuote.left(lineBreak) : trimmedQuote).trimmed();
+        const QString probe = (firstLine.isEmpty() ? trimmedQuote : firstLine).left(32);
+        for (const QVariant &entry : m_pageBlocks) {
+            const QVariantMap block = entry.toMap();
+            const QString bText = block.value(QStringLiteral("text")).toString();
+            if (bText.isEmpty())
+                continue;
+            const bool matches = bText.contains(trimmedQuote, Qt::CaseInsensitive)
+                || (!probe.isEmpty() && bText.contains(probe, Qt::CaseInsensitive));
+            if (matches) {
+                bool okIdx = false;
+                const int fragIdx = block.value(QStringLiteral("fragment_idx")).toInt(&okIdx);
+                if (okIdx && fragIdx >= 0)
+                    resolvedFragIdx = fragIdx;
+                break;
+            }
+        }
+    }
     const QString safeColor = color.isEmpty() ? QStringLiteral("yellow") : color;
     QJsonObject payload{
-        {QStringLiteral("fragment_idx"), m_position},
-        {QStringLiteral("page"), targetPage > 0 ? targetPage : page()},
+        {QStringLiteral("fragment_idx"), resolvedFragIdx},
+        {QStringLiteral("page"), effPage},
         {QStringLiteral("quote"), trimmedQuote},
         {QStringLiteral("note"), note.trimmed()},
         {QStringLiteral("color"), safeColor},
@@ -3837,29 +3867,28 @@ QString Controller::pageRichText(const QString &textColor, const QString &highli
 
     const QColor textCol(textColor.isEmpty() ? QStringLiteral("#eaeaea") : textColor);
     const bool darkTheme = !textCol.isValid() || textCol.lightness() > 128;
-    const QString badgeColor = darkTheme ? QStringLiteral("#6aa2f7") : QStringLiteral("#1d5bbf");
 
-    auto annBgFor = [darkTheme](const QString &colorName) -> QString {
+    auto annBgFor = [darkTheme](const QString &colorName, bool hasNote) -> QString {
         if (darkTheme) {
             if (colorName == QStringLiteral("cyan"))
-                return QStringLiteral("#1c404a");
+                return hasNote ? QStringLiteral("#155866") : QStringLiteral("#1c404a");
             if (colorName == QStringLiteral("pink"))
-                return QStringLiteral("#4a2538");
+                return hasNote ? QStringLiteral("#6b264a") : QStringLiteral("#4a2538");
             if (colorName == QStringLiteral("green"))
-                return QStringLiteral("#224229");
+                return hasNote ? QStringLiteral("#1f592c") : QStringLiteral("#224229");
             if (colorName == QStringLiteral("orange"))
-                return QStringLiteral("#4f321b");
-            return QStringLiteral("#4d431e"); // yellow (default)
+                return hasNote ? QStringLiteral("#6e3e16") : QStringLiteral("#4f321b");
+            return hasNote ? QStringLiteral("#6b5919") : QStringLiteral("#4d431e"); // yellow (default)
         }
         if (colorName == QStringLiteral("cyan"))
-            return QStringLiteral("#ccf2f4");
+            return hasNote ? QStringLiteral("#99e3e8") : QStringLiteral("#ccf2f4");
         if (colorName == QStringLiteral("pink"))
-            return QStringLiteral("#ffd6e7");
+            return hasNote ? QStringLiteral("#ffadc9") : QStringLiteral("#ffd6e7");
         if (colorName == QStringLiteral("green"))
-            return QStringLiteral("#d4f4dd");
+            return hasNote ? QStringLiteral("#a3e4b5") : QStringLiteral("#d4f4dd");
         if (colorName == QStringLiteral("orange"))
-            return QStringLiteral("#ffe0b2");
-        return QStringLiteral("#fff3b0"); // yellow (default)
+            return hasNote ? QStringLiteral("#ffc470") : QStringLiteral("#ffe0b2");
+        return hasNote ? QStringLiteral("#ffe066") : QStringLiteral("#fff3b0"); // yellow (default)
     };
 
     auto findQuoteMatch = [](const QString &haystack, const QString &needle) -> QPair<int, int> {
@@ -3939,6 +3968,45 @@ QString Controller::pageRichText(const QString &textColor, const QString &highli
         int annIdx = 0;
     };
 
+    QList<QList<MatchedAnn>> blockMatches(m_pageBlocks.size());
+    for (int a = 0; a < pageAnns.size(); ++a) {
+        const QString &quote = pageAnns.at(a).quote;
+        bool matchedAnyBlock = false;
+        for (int i = 0; i < m_pageBlocks.size(); ++i) {
+            const QString bText = m_pageBlocks.at(i).toMap().value(QStringLiteral("text")).toString();
+            const auto match = findQuoteMatch(bText, quote);
+            if (match.first >= 0 && match.second > 0) {
+                const int mStart = qBound(0, match.first, int(bText.size()));
+                const int mEnd = qBound(mStart, match.first + match.second, int(bText.size()));
+                if (mEnd > mStart) {
+                    blockMatches[i].append({mStart, mEnd, a});
+                    matchedAnyBlock = true;
+                }
+            }
+        }
+        if (!matchedAnyBlock && !m_pageText.isEmpty()) {
+            const auto fullMatch = findQuoteMatch(m_pageText, quote);
+            if (fullMatch.first >= 0 && fullMatch.second > 0) {
+                const int pStart = fullMatch.first;
+                const int pEnd = pStart + fullMatch.second;
+                for (int i = 0; i < m_pageBlocks.size() && i < m_blockSpans.size(); ++i) {
+                    const BlockSpan &span = m_blockSpans.at(i);
+                    const int oStart = qMax(pStart, span.start);
+                    const int oEnd = qMin(pEnd, span.end);
+                    if (oEnd > oStart) {
+                        const QString bText = m_pageBlocks.at(i).toMap().value(QStringLiteral("text")).toString();
+                        const int mStart = qBound(0, oStart - span.start, int(bText.size()));
+                        const int mEnd = qBound(mStart, oEnd - span.start, int(bText.size()));
+                        if (mEnd > mStart) {
+                            blockMatches[i].append({mStart, mEnd, a});
+                            matchedAnyBlock = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     QString html;
     html.reserve(m_pageText.size() + 512);
     html += QStringLiteral("<div style=\"color:%1;\">").arg(safeText);
@@ -3955,16 +4023,7 @@ QString Controller::pageRichText(const QString &textColor, const QString &highli
         const int localStart = hasOverlap ? qMax(0, m_activeFragmentStart - span.start) : -1;
         const int localEnd = hasOverlap ? qMin(int(bText.size()), m_activeFragmentEnd - span.start) : -1;
 
-        QList<MatchedAnn> matched;
-        for (int a = 0; a < pageAnns.size(); ++a) {
-            const auto match = findQuoteMatch(bText, pageAnns.at(a).quote);
-            if (match.first >= 0 && match.second > 0) {
-                const int mStart = qBound(0, match.first, int(bText.size()));
-                const int mEnd = qBound(mStart, match.first + match.second, int(bText.size()));
-                if (mEnd > mStart)
-                    matched.append({mStart, mEnd, a});
-            }
-        }
+        const QList<MatchedAnn> &matched = blockMatches.at(i);
 
         QString inner;
         if (matched.isEmpty()) {
@@ -4016,24 +4075,16 @@ QString Controller::pageRichText(const QString &textColor, const QString &highli
                 if (annMatchIdx >= 0) {
                     const PageAnn &pa = pageAnns.at(annMatchIdx);
                     const QString escapedId = pa.id.toHtmlEscaped();
-                    const QString bg = isActive ? safeHighlight : annBgFor(pa.color);
-                    inner += QStringLiteral("<a href=\"ann:%1\" style=\"text-decoration:none;color:%2;background-color:%3;\">%4</a>")
-                                 .arg(escapedId, safeText, bg, segHtml);
+                    const bool hasNote = !pa.note.isEmpty();
+                    const QString bg = isActive ? safeHighlight : annBgFor(pa.color, hasNote);
+                    const QString textDec = hasNote ? QStringLiteral("underline") : QStringLiteral("none");
+                    inner += QStringLiteral("<a href=\"ann:%1\" style=\"text-decoration:%2;color:%3;background-color:%4;\">%5</a>")
+                                 .arg(escapedId, textDec, safeText, bg, segHtml);
                 } else if (isActive) {
                     inner += QStringLiteral("<span style=\"background-color:%1;\">%2</span>")
                                  .arg(safeHighlight, segHtml);
                 } else {
                     inner += segHtml;
-                }
-
-                for (const MatchedAnn &m : matched) {
-                    if (m.end == segEnd) {
-                        const PageAnn &pa = pageAnns.at(m.annIdx);
-                        if (!pa.note.isEmpty()) {
-                            inner += QStringLiteral("<a href=\"ann:%1\" style=\"text-decoration:none;color:%2;\"> [nota]</a>")
-                                         .arg(pa.id.toHtmlEscaped(), badgeColor);
-                        }
-                    }
                 }
             }
         }
