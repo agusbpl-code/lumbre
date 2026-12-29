@@ -505,9 +505,16 @@ ApplicationWindow {
             Layout.fillHeight: true
             spacing: 0
 
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            color: backend.readingTheme === "sepia" ? "#f4ecd8"
+                 : (backend.readingTheme === "paper" ? "#faf9f5" : theme.background)
+
         Flickable {
             id: view
             objectName: "readerView"
+            anchors.fill: parent
 
             readonly property bool showingPdf: backend.format === "pdf" && !backend.textView
             readonly property real pageMargin: Math.min(32, width * 0.05)
@@ -536,14 +543,18 @@ ApplicationWindow {
                 contentY = Math.max(0, Math.min(contentHeight - height, contentY + vertical * step))
             }
 
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: Math.max(width, reading.width + 2 * pageMargin)
             contentHeight: reading.height + 2 * pageMargin
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {}
             ScrollBar.horizontal: ScrollBar {}
+
+            Timer {
+                id: pageWheelCooldown
+                interval: 280
+                repeat: false
+            }
 
             WheelHandler {
                 target: null
@@ -552,6 +563,29 @@ ApplicationWindow {
                 onWheel: function(event) {
                     if (event.angleDelta.y !== 0)
                         view.changeZoom(event.angleDelta.y > 0 ? 1 : -1)
+                }
+            }
+
+            WheelHandler {
+                target: null
+                enabled: view.showingPdf && backend.pages > 1
+                acceptedModifiers: Qt.NoModifier
+                onWheel: function(event) {
+                    if (pageWheelCooldown.running || event.angleDelta.y === 0) {
+                        event.accepted = false
+                        return
+                    }
+                    if (event.angleDelta.y < 0 && view.contentY + view.height >= view.contentHeight - 2) {
+                        backend.nextPage()
+                        pageWheelCooldown.start()
+                        event.accepted = true
+                    } else if (event.angleDelta.y > 0 && view.contentY <= 2) {
+                        backend.previousPage()
+                        pageWheelCooldown.start()
+                        event.accepted = true
+                    } else {
+                        event.accepted = false
+                    }
                 }
             }
 
@@ -571,9 +605,10 @@ ApplicationWindow {
                     visible: !view.showingPdf
                     text: backend.text.length > 0 ? backend.text : qsTr("Preparando el libro de muestra…")
                     wrapMode: Text.Wrap
-                    font.pixelSize: Math.round(26 * view.zoom)
-                    lineHeight: 1.35
-                    color: theme.foreground
+                    font.pixelSize: Math.round(backend.readingFontSize * view.zoom)
+                    lineHeight: backend.readingLineHeight
+                    color: backend.readingTheme === "sepia" ? "#3b2f1e"
+                         : (backend.readingTheme === "paper" ? "#1f1f1d" : theme.foreground)
                 }
 
                 Rectangle {
@@ -583,7 +618,7 @@ ApplicationWindow {
                     Layout.preferredHeight: reading.width * pageImage.lastAspectRatio
                     visible: view.showingPdf
                     radius: 4
-                    color: backend.einkMode ? "#f4f3ee" : "#ffffff"
+                    color: backend.readingTheme === "sepia" ? "#f4ecd8" : "#faf9f5"
                     border.color: theme.colors.selection
                     border.width: 1
 
@@ -623,7 +658,8 @@ ApplicationWindow {
                           .arg(backend.size > 0 ? Math.round(((backend.position + 1) / backend.size) * 100) : 0)
                           .arg(backend.position + 1)
                           .arg(backend.size)
-                    color: theme.colors.muted || theme.foreground
+                    color: backend.readingTheme === "sepia" ? "#6b5a42"
+                         : (backend.readingTheme === "paper" ? "#5a5a55" : (theme.colors.muted || theme.foreground))
                 }
             }
 
@@ -656,6 +692,7 @@ ApplicationWindow {
                 border.width: 2
                 radius: 3
             }
+        }
         }
 
             // Panel lateral de estudio: Notas, Índice (TOC), Buscar (Ctrl+F) y Sync.
@@ -1490,6 +1527,51 @@ ApplicationWindow {
                     Layout.minimumWidth: 0
                     text: backend.error
                     wrapMode: Text.Wrap
+                }
+
+                Label { text: qsTr("Tema de lectura") }
+
+                ComboBox {
+                    objectName: "readingThemeSelector"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Tema de lectura")
+                    model: [
+                        { text: qsTr("Oscuro"), value: "dark" },
+                        { text: qsTr("Sepia"), value: "sepia" },
+                        { text: qsTr("Papel"), value: "paper" }
+                    ]
+                    textRole: "text"
+                    valueRole: "value"
+                    currentIndex: model.findIndex(option => option.value === backend.readingTheme)
+                    onActivated: backend.setReadingTheme(model[index].value)
+                }
+
+                Label { text: qsTr("Tamaño de letra (%1 px)").arg(backend.readingFontSize) }
+
+                Slider {
+                    objectName: "readingFontSizeSlider"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Tamaño de letra")
+                    from: 18
+                    to: 36
+                    stepSize: 1
+                    snapMode: Slider.SnapAlways
+                    value: backend.readingFontSize
+                    onMoved: backend.setReadingFontSize(Math.round(value))
+                }
+
+                Label { text: qsTr("Interlineado (%1)").arg(backend.readingLineHeight.toFixed(2)) }
+
+                Slider {
+                    objectName: "readingLineHeightSlider"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Interlineado")
+                    from: 1.15
+                    to: 1.85
+                    stepSize: 0.05
+                    snapMode: Slider.SnapAlways
+                    value: backend.readingLineHeight
+                    onMoved: backend.setReadingLineHeight(value)
                 }
 
                 Label { text: qsTr("Velocidad de lectura") }

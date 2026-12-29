@@ -381,6 +381,11 @@ def sync_from_disk(conn: Any, mem_dir: Path | str) -> dict[str, int]:
             if item.is_file() and item.suffix.lower() == '.md' and not item.name.startswith('.'):
                 targets.append((item, 'libro', sanitize_slug(item.stem)))
 
+    existing_keys: set[tuple[str, str, str]] = {
+        (row[0], row[1], row[2])
+        for row in conn.execute('SELECT scope, book_slug, content_hash FROM memory_entries').fetchall()
+    }
+
     now = _utc_now()
     for path, scope, book_slug in targets:
         if not path.is_file():
@@ -389,11 +394,8 @@ def sync_from_disk(conn: Any, mem_dir: Path | str) -> dict[str, int]:
         _, body = _split_frontmatter(raw)
         for block in _split_blocks(body):
             h = normalize_hash(block)
-            exists = conn.execute(
-                'SELECT 1 FROM memory_entries WHERE scope = ? AND book_slug = ? AND content_hash = ?',
-                (scope, book_slug, h),
-            ).fetchone()
-            if exists:
+            key = (scope, book_slug, h)
+            if key in existing_keys:
                 report['skipped'] += 1
                 continue
             entry_id = hashlib.sha256(f'{scope}|{book_slug}|{h}'.encode('utf-8')).hexdigest()[:32]
@@ -406,5 +408,6 @@ def sync_from_disk(conn: Any, mem_dir: Path | str) -> dict[str, int]:
                 (entry_id, scope, book_slug, book_slug or scope, block, h, now),
             )
             _index_entry_fts(conn, entry_id, scope, book_slug, book_slug or scope, '', block)
+            existing_keys.add(key)
             report['indexed'] += 1
     return report

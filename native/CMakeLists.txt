@@ -11,7 +11,7 @@ endif()
 
 # Qt Multimedia is imported by Main.qml, so only its QML module is needed at
 # run time; the controller never links it.
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test Multimedia)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Concurrent Gui Network Qml Quick QuickControls2 Test Multimedia)
 
 # The default server command is the Lector project beside native/.
 get_filename_component(LECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -24,7 +24,7 @@ list(REMOVE_ITEM lector_native_sources
 add_library(lector_native_core STATIC ${lector_native_sources})
 target_include_directories(lector_native_core PUBLIC src)
 target_link_libraries(lector_native_core PUBLIC
-  Qt6::Core Qt6::DBus Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Multimedia)
+  Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Multimedia)
 target_compile_definitions(lector_native_core PUBLIC LECTOR_ROOT="${LECTOR_ROOT}")
 target_compile_options(lector_native_core PUBLIC -Wall -Wextra)
 

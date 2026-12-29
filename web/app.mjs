@@ -42,6 +42,15 @@ let provider = localStorage.getItem('provider') || 'mock';
 if (!Object.hasOwn(providers, provider)) provider = 'mock';
 let einkMode = localStorage.getItem('einkMode') === '1';
 let autocrop = localStorage.getItem('autocrop') === '1';
+const readingThemes = ['dark', 'sepia', 'paper'];
+const readingFontSizes = ['16', '18', '20', '22', '24', '26'];
+const readingLineHeights = ['1.4', '1.6', '1.85', '2.05'];
+let readingTheme = localStorage.getItem('readingTheme') || 'dark';
+if (!readingThemes.includes(readingTheme)) readingTheme = 'dark';
+let readingFontSize = localStorage.getItem('readingFontSize') || '18';
+if (!readingFontSizes.includes(readingFontSize)) readingFontSize = '18';
+let readingLineHeight = localStorage.getItem('readingLineHeight') || '1.85';
+if (!readingLineHeights.includes(readingLineHeight)) readingLineHeight = '1.85';
 
 let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
@@ -370,6 +379,16 @@ function drawRenderToggles() {
   if (cropBtn) cropBtn.setAttribute('aria-pressed', String(autocrop));
 }
 
+function applyReadingPrefs() {
+  const root = document.documentElement;
+  root.dataset.readingTheme = readingTheme;
+  root.style.setProperty('--paper-size', `${readingFontSize}px`);
+  root.style.setProperty('--paper-leading', readingLineHeight);
+  if ($('reading-theme')) $('reading-theme').value = readingTheme;
+  if ($('reading-font-size')) $('reading-font-size').value = readingFontSize;
+  if ($('reading-line-height')) $('reading-line-height').value = readingLineHeight;
+}
+
 function setSyncStatus(text) {
   const el = $('sync-status');
   if (!el) return;
@@ -658,10 +677,16 @@ async function createAnnotation({ fragment_idx, page, quote, note, color } = {})
 
 async function deleteAnnotation(id) {
   if (!book || !id) return;
+  const previous = annotations;
+  annotations = annotations.filter(item => item.id !== id);
+  drawNotes();
+  if (book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
   try {
     await del(`/books/${book.id}/annotations/${encodeURIComponent(id)}`);
-    await refreshAnnotations(book.id);
   } catch (error) {
+    annotations = previous;
+    drawNotes();
+    if (book && book.kind === 'pdf' && !textView) renderPdfOverlays(book.parts[state.position]);
     message(error.message);
   }
 }
@@ -952,6 +977,24 @@ $('provider').onchange = event => {
   localStorage.setItem('provider', provider);
   draw();
 };
+$('reading-theme').onchange = event => {
+  const value = event.target.value;
+  readingTheme = readingThemes.includes(value) ? value : 'dark';
+  localStorage.setItem('readingTheme', readingTheme);
+  applyReadingPrefs();
+};
+$('reading-font-size').onchange = event => {
+  const value = event.target.value;
+  readingFontSize = readingFontSizes.includes(value) ? value : '18';
+  localStorage.setItem('readingFontSize', readingFontSize);
+  applyReadingPrefs();
+};
+$('reading-line-height').onchange = event => {
+  const value = event.target.value;
+  readingLineHeight = readingLineHeights.includes(value) ? value : '1.85';
+  localStorage.setItem('readingLineHeight', readingLineHeight);
+  applyReadingPrefs();
+};
 $('settings').onclick = () => {
   $('preferences').showModal();
   refreshConfig().catch(error => { $('account').textContent = error.message; });
@@ -1053,6 +1096,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'k') { $('document').scrollBy({ top: -140, behavior: 'smooth' }); }
 });
 
+applyReadingPrefs();
 drawRenderToggles();
 setStudyOpen(studyOpen);
 setStudyTab(activeTab);

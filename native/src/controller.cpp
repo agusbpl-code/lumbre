@@ -20,7 +20,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
-#include <QRegularExpression>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QUrlQuery>
 #include <QDesktopServices>
 #include <QAudioSource>
@@ -80,7 +80,10 @@ int durationMs(int bytes) {
 
 } // namespace
 
-Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetworkAccessManager(this)) {
+Controller::Controller(QObject *parent)
+    : QObject(parent),
+      m_network(new QNetworkAccessManager(this)),
+      m_pageImageCache(std::make_shared<PageImageCache>()) {
     auto settings = readerSettings();
     if (settings.value(QStringLiteral("voiceMode")).toString() == QStringLiteral("cloud"))
         m_voiceMode = QStringLiteral("cloud");
@@ -92,6 +95,11 @@ Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetwor
     m_playbackSpeed = qBound(0.75, savedSpeed, 2.0);
     m_einkMode = settings.value(QStringLiteral("einkMode"), false).toBool();
     m_autocrop = settings.value(QStringLiteral("autocrop"), false).toBool();
+    const QString savedTheme = settings.value(QStringLiteral("readingTheme"), QStringLiteral("dark")).toString();
+    if (savedTheme == QStringLiteral("sepia") || savedTheme == QStringLiteral("paper") || savedTheme == QStringLiteral("dark"))
+        m_readingTheme = savedTheme;
+    m_readingFontSize = qBound(18, settings.value(QStringLiteral("readingFontSize"), 26).toInt(), 36);
+    m_readingLineHeight = qBound(1.15, settings.value(QStringLiteral("readingLineHeight"), 1.35).toDouble(), 1.85);
 
     const QString root = QString::fromUtf8(LECTOR_ROOT);
     QString python = root + QStringLiteral("/.venv/bin/python");
@@ -605,7 +613,6 @@ void Controller::loadBook(const QString &id) {
         setPages(qMax(1, book.value(QStringLiteral("pages")).toInt(1)));
         setParts(loaded);
         setPosition(qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1));
-        setBookId(id);
         setFormat(book.value(QStringLiteral("kind")).toString());
         setPageImageUrl(pageUrlFor(page()));
         setMode(QStringLiteral("paused"));
@@ -1763,7 +1770,7 @@ QUrl Controller::fastPageImageUrl() const {
     if (m_imageProviderRegistered && m_format == QStringLiteral("pdf") && !m_bookId.isEmpty()) {
         const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
             .arg(m_bookId).arg(page()).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
-        if (m_pageImageCache.contains(cacheKey))
+        if (m_pageImageCache && m_pageImageCache->contains(cacheKey))
             return QUrl(QStringLiteral("image://lumbrepage/") + cacheKey);
     }
     return m_pageImageUrl;
@@ -1808,7 +1815,8 @@ void Controller::refreshCurrentPageUrl() {
     if (m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
         return;
     m_prefetchedPages.clear();
-    m_pageImageCache.clear();
+    if (m_pageImageCache)
+        m_pageImageCache->clear();
     const QUrl url = pageUrlFor(page());
     m_pageImageUrl = url;
     emit pageImageUrlChanged();
@@ -1828,6 +1836,34 @@ void Controller::toggleAutocrop() {
     readerSettings().setValue(QStringLiteral("autocrop"), m_autocrop);
     emit renderOptionsChanged();
     refreshCurrentPageUrl();
+}
+
+void Controller::setReadingTheme(const QString &theme) {
+    const QString normalized = (theme == QStringLiteral("sepia") || theme == QStringLiteral("paper"))
+        ? theme : QStringLiteral("dark");
+    if (m_readingTheme == normalized)
+        return;
+    m_readingTheme = normalized;
+    readerSettings().setValue(QStringLiteral("readingTheme"), normalized);
+    emit readingStyleChanged();
+}
+
+void Controller::setReadingFontSize(int size) {
+    const int clamped = qBound(18, size, 36);
+    if (m_readingFontSize == clamped)
+        return;
+    m_readingFontSize = clamped;
+    readerSettings().setValue(QStringLiteral("readingFontSize"), clamped);
+    emit readingStyleChanged();
+}
+
+void Controller::setReadingLineHeight(double height) {
+    const double clamped = qBound(1.15, height, 1.85);
+    if (qFuzzyCompare(m_readingLineHeight, clamped))
+        return;
+    m_readingLineHeight = clamped;
+    readerSettings().setValue(QStringLiteral("readingLineHeight"), clamped);
+    emit readingStyleChanged();
 }
 
 bool Controller::smartJump(const QString &referenceText) {
@@ -2008,14 +2044,16 @@ void Controller::prefetchAdjacentPages(int currentPage) {
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
         request.setTransferTimeout(15000);
         QNetworkReply *reply = m_network->get(request);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, cacheKey] {
+        connect(reply, &QNetworkReply::finished, this, [reply, cacheKey, cache = m_pageImageCache] {
             reply->deleteLater();
-            if (reply->error() != QNetworkReply::NoError)
+            if (reply->error() != QNetworkReply::NoError || !cache)
                 return;
             const QByteArray bytes = reply->readAll();
-            QImage img;
-            if (img.loadFromData(bytes, "PNG"))
-                m_pageImageCache.insert(cacheKey, img);
+            (void)QtConcurrent::run([bytes, cacheKey, cache] {
+                QImage img;
+                if (img.loadFromData(bytes, "PNG"))
+                    cache->insert(cacheKey, img);
+            });
         });
     }
 }
@@ -2184,6 +2222,21 @@ void Controller::deleteAnnotation(const QString &id) {
     if (!m_ready || m_bookId.isEmpty() || id.isEmpty())
         return;
     const QString book = m_bookId;
+    const QVariantList previous = m_annotations;
+    QVariantList updated;
+    updated.reserve(m_annotations.size());
+    bool removed = false;
+    for (const QVariant &entry : m_annotations) {
+        if (entry.toMap().value(QStringLiteral("id")).toString() == id) {
+            removed = true;
+            continue;
+        }
+        updated.append(entry);
+    }
+    if (removed) {
+        m_annotations = updated;
+        emit annotationsChanged();
+    }
     const QString path = QStringLiteral("/books/%1/annotations/%2")
         .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)),
              QString::fromLatin1(QUrl::toPercentEncoding(id)));
@@ -2191,11 +2244,15 @@ void Controller::deleteAnnotation(const QString &id) {
     request.setTransferTimeout(15000);
     request.setRawHeader("Origin", m_base.toString().toUtf8());
     QNetworkReply *reply = m_network->deleteResource(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, book] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, previous, removed] {
         reply->deleteLater();
         if (!m_ready || book != m_bookId)
             return;
         if (reply->error() != QNetworkReply::NoError) {
+            if (removed) {
+                m_annotations = previous;
+                emit annotationsChanged();
+            }
             setError(tr("No se pudo eliminar la nota."));
             return;
         }

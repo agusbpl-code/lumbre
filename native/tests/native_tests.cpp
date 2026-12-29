@@ -2039,6 +2039,52 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
     }
+
+    void readingThemeAndTypographyClampAndPersist() {
+        {
+            Controller controller;
+            QCOMPARE(controller.readingTheme(), QStringLiteral("dark"));
+            QCOMPARE(controller.readingFontSize(), 26);
+            QVERIFY(qAbs(controller.readingLineHeight() - 1.35) < 0.001);
+
+            controller.setReadingTheme(QStringLiteral("sepia"));
+            QCOMPARE(controller.readingTheme(), QStringLiteral("sepia"));
+            controller.setReadingTheme(QStringLiteral("invalid-theme"));
+            QCOMPARE(controller.readingTheme(), QStringLiteral("dark"));
+            controller.setReadingTheme(QStringLiteral("paper"));
+            QCOMPARE(controller.readingTheme(), QStringLiteral("paper"));
+
+            controller.setReadingFontSize(10);
+            QCOMPARE(controller.readingFontSize(), 18);
+            controller.setReadingFontSize(50);
+            QCOMPARE(controller.readingFontSize(), 36);
+            controller.setReadingFontSize(30);
+            QCOMPARE(controller.readingFontSize(), 30);
+
+            controller.setReadingLineHeight(0.5);
+            QVERIFY(qAbs(controller.readingLineHeight() - 1.15) < 0.001);
+            controller.setReadingLineHeight(3.0);
+            QVERIFY(qAbs(controller.readingLineHeight() - 1.85) < 0.001);
+            controller.setReadingLineHeight(1.6);
+            QVERIFY(qAbs(controller.readingLineHeight() - 1.6) < 0.001);
+        }
+
+        // Verify persistence across Controller instances
+        {
+            Controller restored;
+            QCOMPARE(restored.readingTheme(), QStringLiteral("paper"));
+            QCOMPARE(restored.readingFontSize(), 30);
+            QVERIFY(qAbs(restored.readingLineHeight() - 1.6) < 0.001);
+
+            // Restore defaults so subsequent tests start clean
+            restored.setReadingTheme(QStringLiteral("dark"));
+            restored.setReadingFontSize(26);
+            restored.setReadingLineHeight(1.35);
+            QCOMPARE(restored.readingTheme(), QStringLiteral("dark"));
+            QCOMPARE(restored.readingFontSize(), 26);
+            QVERIFY(qAbs(restored.readingLineHeight() - 1.35) < 0.001);
+        }
+    }
 };
 
 QTEST_MAIN(NativeTests)

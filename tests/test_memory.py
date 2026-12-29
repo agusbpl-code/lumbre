@@ -102,6 +102,22 @@ class MemorySSOTTests(unittest.TestCase):
         hits = memory_mod.search_memory(self.conn, 'paradoja simpson')
         self.assertEqual(len(hits), 1)
 
+    def test_sync_from_disk_50_blocks_idempotent(self):
+        memory_mod.ensure_memory_layout(self.mem_dir)
+        blocks = [f'Nota de memoria número {i}: idea única sobre lectura.' for i in range(50)]
+        content = '---\nscope: conexiones\n---\n\n' + '\n\n---\n\n'.join(blocks) + '\n'
+        (self.mem_dir / 'conexiones.md').write_text(content, encoding='utf-8')
+
+        first = memory_mod.sync_from_disk(self.conn, self.mem_dir)
+        self.conn.commit()
+        self.assertEqual(first['indexed'], 50)
+        self.assertEqual(first['skipped'], 0)
+
+        second = memory_mod.sync_from_disk(self.conn, self.mem_dir)
+        self.conn.commit()
+        self.assertEqual(second['indexed'], 0)
+        self.assertEqual(second['skipped'], 50)
+
     def test_validation_rejects_invalid_scope_and_empty_content(self):
         with self.assertRaises(ValueError):
             memory_mod.apply_delta(self.conn, self.mem_dir, {'scope': 'invalid', 'content': 'hola'})

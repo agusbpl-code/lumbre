@@ -9,6 +9,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QDesktopServices>
+#include <memory>
 
 #include "pageimageprovider.h"
 
@@ -90,6 +91,9 @@ class Controller : public QObject {
     Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
     Q_PROPERTY(bool einkMode READ einkMode NOTIFY renderOptionsChanged)
     Q_PROPERTY(bool autocrop READ autocrop NOTIFY renderOptionsChanged)
+    Q_PROPERTY(QString readingTheme READ readingTheme NOTIFY readingStyleChanged)
+    Q_PROPERTY(int readingFontSize READ readingFontSize NOTIFY readingStyleChanged)
+    Q_PROPERTY(double readingLineHeight READ readingLineHeight NOTIFY readingStyleChanged)
     Q_PROPERTY(bool canJumpBack READ canJumpBack NOTIFY jumpHistoryChanged)
     Q_PROPERTY(int jumpDepth READ jumpDepth NOTIFY jumpHistoryChanged)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY syncPanelChanged)
@@ -156,6 +160,9 @@ public:
     QString exportedMarkdown() const { return m_exportedMarkdown; }
     bool einkMode() const { return m_einkMode; }
     bool autocrop() const { return m_autocrop; }
+    QString readingTheme() const { return m_readingTheme; }
+    int readingFontSize() const { return m_readingFontSize; }
+    double readingLineHeight() const { return m_readingLineHeight; }
     bool canJumpBack() const { return !m_jumpStack.isEmpty(); }
     int jumpDepth() const { return m_jumpStack.size(); }
     QVariantList devices() const { return m_devices; }
@@ -163,7 +170,7 @@ public:
     QVariantMap readingStats() const { return m_readingStats; }
     QString syncStatus() const { return m_syncStatus; }
     bool asking() const { return m_asking; }
-    PageImageCache *pageImageCache() { return &m_pageImageCache; }
+    PageImageCache *pageImageCache() { return m_pageImageCache.get(); }
     void setImageProviderRegistered(bool registered) { m_imageProviderRegistered = registered; }
 
     Q_INVOKABLE void clearError();
@@ -173,6 +180,9 @@ public:
 
     Q_INVOKABLE void toggleEinkMode();
     Q_INVOKABLE void toggleAutocrop();
+    Q_INVOKABLE void setReadingTheme(const QString &theme);
+    Q_INVOKABLE void setReadingFontSize(int size);
+    Q_INVOKABLE void setReadingLineHeight(double height);
     Q_INVOKABLE bool smartJump(const QString &referenceText = QString());
     Q_INVOKABLE void jumpBack();
     Q_INVOKABLE void refreshSyncPanel();
@@ -270,6 +280,7 @@ signals:
     void exportedMarkdownChanged();
     void searchRequested(const QString &query);
     void renderOptionsChanged();
+    void readingStyleChanged();
     void jumpHistoryChanged();
     void syncPanelChanged();
     void askingChanged();
@@ -401,10 +412,13 @@ private:
     QTimer m_progressTimer;
     bool m_progressDirty = false;
     QSet<int> m_prefetchedPages;
-    PageImageCache m_pageImageCache;
+    std::shared_ptr<PageImageCache> m_pageImageCache;
     bool m_imageProviderRegistered = false;
     bool m_einkMode = false;
     bool m_autocrop = false;
+    QString m_readingTheme = QStringLiteral("dark");
+    int m_readingFontSize = 26;
+    double m_readingLineHeight = 1.35;
     QList<int> m_jumpStack;
     QVariantList m_devices;
     QVariantList m_memoryResults;
