@@ -27,5 +27,6 @@
         <file>icons/sidebar.svg</file>
         <file>icons/spread.svg</file>
         <file>icons/trash.svg</file>
+        <file>icons/robot.svg</file>
     </qresource>
 </RCC>

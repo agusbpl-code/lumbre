@@ -3741,11 +3741,31 @@ ApplicationWindow {
                                         ColumnLayout {
                                             Layout.fillWidth: true
                                             spacing: 2
-                                            Label {
+                                            RowLayout {
                                                 Layout.fillWidth: true
-                                                text: qsTr("Pág. %1 · #%2").arg(noteCard.modelData.page || 1).arg((noteCard.modelData.fragment_idx || 0) + 1)
-                                                font.pixelSize: 11
-                                                color: theme.colors.muted || theme.foreground
+                                                spacing: 4
+
+                                                IconButton {
+                                                    visible: String(noteCard.modelData.source || "").toLowerCase() === "agent"
+                                                    glyph: "robot"
+                                                    icon.width: 13
+                                                    icon.height: 13
+                                                    icon.color: theme.accent
+                                                    Layout.preferredWidth: 16
+                                                    Layout.minimumWidth: 16
+                                                    Layout.preferredHeight: 16
+                                                    padding: 0
+                                                    enabled: false
+                                                    opacity: 1
+                                                    text: qsTr("Creado por el agente")
+                                                }
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: qsTr("Pág. %1 · #%2").arg(noteCard.modelData.page || 1).arg((noteCard.modelData.fragment_idx || 0) + 1)
+                                                    font.pixelSize: 11
+                                                    color: theme.colors.muted || theme.foreground
+                                                }
                                             }
                                             Label {
                                                 Layout.fillWidth: true
@@ -4689,6 +4709,22 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     visible: answer.text.length > 0
                     spacing: 6
+
+                    IconButton {
+                        objectName: "agentAnswerIcon"
+                        glyph: "robot"
+                        icon.width: 18
+                        icon.height: 18
+                        icon.color: theme.accent
+                        Layout.preferredWidth: 22
+                        Layout.minimumWidth: 22
+                        Layout.preferredHeight: 22
+                        Layout.alignment: Qt.AlignTop
+                        padding: 0
+                        enabled: false
+                        opacity: 1
+                        text: qsTr("Respuesta del agente")
+                    }
 
                     ScrollView {
                         Layout.fillWidth: true

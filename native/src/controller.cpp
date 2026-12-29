@@ -2962,7 +2962,10 @@ void Controller::executeActions(const QJsonArray &actions) {
                                    .toString(action.value(QStringLiteral("id")).toString());
             if (!id.isEmpty())
                 openBook(id);
-        } else if (type == QStringLiteral("highlight") || type == QStringLiteral("bookmark")) {
+        } else if (type == QStringLiteral("highlight") || type == QStringLiteral("bookmark")
+                   || type == QStringLiteral("undo_last_action")
+                   || type == QStringLiteral("delete_annotation")
+                   || type == QStringLiteral("update_annotation")) {
             needsAnnotationsRefresh = true;
         } else if (type == QStringLiteral("search")) {
             const QString query = action.value(QStringLiteral("query")).toString().trimmed();
