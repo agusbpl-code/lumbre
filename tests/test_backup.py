@@ -2,7 +2,9 @@
 import hashlib
 import io
 import json
+import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -467,6 +469,164 @@ class BackupAndCacheTests(unittest.TestCase):
         ).decode('utf-8')
         self.assertIn('href="' + self.base + '/cover/cold.epub" type="image/webp"', feed_disk)
         self.assertIn('href="' + self.base + '/cover/cold.pdf" type="image/png"', feed_disk)
+
+    def _build_valid_backup_bytes(self, extra_files=None):
+        """Create a valid backup ZIP bytes payload with a fresh SQLite DB and optional extra entries."""
+        with tempfile.TemporaryDirectory() as src_dir:
+            src_root = Path(src_dir)
+            src_db = src_root / 'library.sqlite3'
+            conn = sqlite3.connect(str(src_db))
+            try:
+                conn.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)')
+                conn.execute('INSERT INTO items (val) VALUES (?)', ('restored-value',))
+                conn.commit()
+            finally:
+                conn.close()
+
+            src_mem = src_root / 'memoria'
+            src_nb = src_root / 'notebooks'
+            src_mem.mkdir()
+            src_nb.mkdir()
+            for rel_path, content in (extra_files or {}).items():
+                target = src_root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+
+            zip_path = backup_mod.create_backup_zip(src_db, src_mem, src_nb)
+            try:
+                return zip_path.read_bytes()
+            finally:
+                zip_path.unlink(missing_ok=True)
+
+    def test_restore_rejects_destination_symlinks_and_dirs_without_touching_db(self):
+        # Close live DB connections and snapshot exact pre-restore DB + sidecar bytes.
+        db_mod.close_all(app.DB_PATH)
+        wal_path = app.DB_PATH.with_name(app.DB_PATH.name + '-wal')
+        shm_path = app.DB_PATH.with_name(app.DB_PATH.name + '-shm')
+        wal_path.write_bytes(b'pre-restore-wal-bytes')
+        shm_path.write_bytes(b'pre-restore-shm-bytes')
+        orig_db_bytes = app.DB_PATH.read_bytes()
+        orig_wal_bytes = wal_path.read_bytes()
+        orig_shm_bytes = shm_path.read_bytes()
+
+        outside_dir = self.root / 'outside'
+        outside_dir.mkdir()
+        outside_file = outside_dir / 'secret.md'
+        outside_file.write_bytes(b'untouched-secret')
+
+        # 1. Symlink file inside memoria/
+        app.MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        mem_link = app.MEMORY_DIR / 'linked.md'
+        os.symlink(outside_file, mem_link)
+        zip_mem_link = self._build_valid_backup_bytes({'memoria/linked.md': b'overwritten'})
+        with self.assertRaises(ValueError):
+            backup_mod.restore_backup_zip(zip_mem_link, app.DB_PATH, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+        self.assertEqual(app.DB_PATH.read_bytes(), orig_db_bytes)
+        self.assertTrue(wal_path.exists())
+        self.assertTrue(shm_path.exists())
+        self.assertEqual(wal_path.read_bytes(), orig_wal_bytes)
+        self.assertEqual(shm_path.read_bytes(), orig_shm_bytes)
+        self.assertEqual(outside_file.read_bytes(), b'untouched-secret')
+        mem_link.unlink()
+
+        # 2. Symlink ancestor directory inside notebooks/
+        app.NOTEBOOKS_DIR.mkdir(parents=True, exist_ok=True)
+        nb_dir_link = app.NOTEBOOKS_DIR / 'sub'
+        os.symlink(outside_dir, nb_dir_link)
+        zip_nb_anc = self._build_valid_backup_bytes({'notebooks/sub/secret.md': b'overwritten'})
+        with self.assertRaises(ValueError):
+            backup_mod.restore_backup_zip(zip_nb_anc, app.DB_PATH, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+        self.assertEqual(app.DB_PATH.read_bytes(), orig_db_bytes)
+        self.assertEqual(wal_path.read_bytes(), orig_wal_bytes)
+        self.assertEqual(shm_path.read_bytes(), orig_shm_bytes)
+        self.assertEqual(outside_file.read_bytes(), b'untouched-secret')
+        nb_dir_link.unlink()
+
+        # 3. Existing directory at target file path
+        nb_dir_collision = app.NOTEBOOKS_DIR / 'collide.md'
+        nb_dir_collision.mkdir()
+        zip_dir_collision = self._build_valid_backup_bytes({'notebooks/collide.md': b'data'})
+        with self.assertRaises(ValueError):
+            backup_mod.restore_backup_zip(zip_dir_collision, app.DB_PATH, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+        self.assertEqual(app.DB_PATH.read_bytes(), orig_db_bytes)
+        self.assertEqual(wal_path.read_bytes(), orig_wal_bytes)
+        self.assertEqual(shm_path.read_bytes(), orig_shm_bytes)
+
+    def test_restore_rolls_back_on_mid_commit_oserror(self):
+        db_mod.close_all(app.DB_PATH)
+        wal_path = app.DB_PATH.with_name(app.DB_PATH.name + '-wal')
+        shm_path = app.DB_PATH.with_name(app.DB_PATH.name + '-shm')
+        wal_path.write_bytes(b'orig-wal-12345')
+        shm_path.write_bytes(b'orig-shm-67890')
+        orig_db_bytes = app.DB_PATH.read_bytes()
+
+        app.MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        app.NOTEBOOKS_DIR.mkdir(parents=True, exist_ok=True)
+        existing_mem = app.MEMORY_DIR / 'existing.md'
+        existing_mem.write_bytes(b'orig-memory-bytes')
+        existing_nb = app.NOTEBOOKS_DIR / 'existing.md'
+        existing_nb.write_bytes(b'orig-notebook-bytes')
+        new_mem = app.MEMORY_DIR / 'new_entry.md'
+        fail_nb = app.NOTEBOOKS_DIR / 'z_fail.md'
+
+        zip_bytes = self._build_valid_backup_bytes({
+            'memoria/existing.md': b'new-memory-bytes',
+            'memoria/new_entry.md': b'brand-new-file',
+            'notebooks/existing.md': b'new-notebook-bytes',
+            'notebooks/z_fail.md': b'should-fail',
+        })
+
+        orig_replace = backup_mod._atomic_replace_file
+        db_changed_before_fail = {'seen': False}
+
+        def failing_replace(src, dst, allowed_root=None):
+            if Path(dst) == fail_nb:
+                # Confirm earlier commits (including DB replacement and sidecar unlink) actually ran.
+                db_changed_before_fail['seen'] = (
+                    app.DB_PATH.read_bytes() != orig_db_bytes
+                    and not wal_path.exists()
+                    and not shm_path.exists()
+                    and existing_mem.read_bytes() == b'new-memory-bytes'
+                    and new_mem.exists()
+                    and existing_nb.read_bytes() == b'new-notebook-bytes'
+                )
+                raise OSError('simulated mid-commit failure')
+            return orig_replace(src, dst, allowed_root=allowed_root)
+
+        tmp_parent = self.root / 'restore_tmp'
+        tmp_parent.mkdir()
+        real_tempdir = tempfile.TemporaryDirectory
+
+        def tracked_tempdir(*args, **kwargs):
+            kwargs.setdefault('dir', str(tmp_parent))
+            return real_tempdir(*args, **kwargs)
+
+        with (
+            mock.patch.object(backup_mod, '_atomic_replace_file', side_effect=failing_replace),
+            mock.patch.object(backup_mod.tempfile, 'TemporaryDirectory', side_effect=tracked_tempdir),
+        ):
+            with self.assertRaisesRegex(OSError, 'simulated mid-commit failure'):
+                backup_mod.restore_backup_zip(zip_bytes, app.DB_PATH, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+
+        self.assertTrue(db_changed_before_fail['seen'])
+        # Exact pre-restore bytes restored for DB, sidecars, and overwritten files.
+        self.assertEqual(app.DB_PATH.read_bytes(), orig_db_bytes)
+        self.assertTrue(wal_path.exists())
+        self.assertTrue(shm_path.exists())
+        self.assertEqual(wal_path.read_bytes(), b'orig-wal-12345')
+        self.assertEqual(shm_path.read_bytes(), b'orig-shm-67890')
+        self.assertEqual(existing_mem.read_bytes(), b'orig-memory-bytes')
+        self.assertEqual(existing_nb.read_bytes(), b'orig-notebook-bytes')
+        # Newly created files removed.
+        self.assertFalse(new_mem.exists())
+        self.assertFalse(fail_nb.exists())
+        # Zero leftover .restore-*.tmp or rollback temp files anywhere.
+        leftover_tmp = list(self.root.rglob('.restore-*.tmp'))
+        leftover_bak = list(self.root.rglob('*.bak'))
+        leftover_stage = list(tmp_parent.iterdir())
+        self.assertEqual(leftover_tmp, [])
+        self.assertEqual(leftover_bak, [])
+        self.assertEqual(leftover_stage, [])
 
 
 if __name__ == '__main__':

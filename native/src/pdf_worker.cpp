@@ -1,13 +1,17 @@
-// Persistent PDF render worker using poppler-cpp + libpng.
+// Persistent PDF render worker using MuPDF (optional, with poppler-cpp fallback) + libpng.
 // Protocol (stdin -> stdout, one command per line):
 //   PING
 //     -> PONG\n
+//   INFO
+//     -> INFO backend=mupdf fallback=poppler\n   (when built with LUMBRE_HAVE_MUPDF)
+//     -> INFO backend=poppler\n
 //   RENDER <page_1based> <scale_to> <format: rgb|eink|eink4|eink8> <crop: 0|1> <path>
 //     -> OK <byte_len>\n<byte_len raw PNG bytes>
 //     -> ERR <message>\n
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <list>
@@ -23,6 +27,10 @@
 #include <poppler/cpp/poppler-image.h>
 #include <poppler/cpp/poppler-page-renderer.h>
 #include <poppler/cpp/poppler-page.h>
+
+#ifdef LUMBRE_HAVE_MUPDF
+#include <mupdf/fitz.h>
+#endif
 
 namespace {
 
@@ -106,17 +114,53 @@ struct CropBox {
     int y1 = 0;
 };
 
-int pixelBytesForFormat(poppler::image::format_enum fmt) {
+enum class PixelFormat {
+    Bgra32,  // Little-endian BGRA (poppler::image::format_argb32)
+    Rgb24,   // Packed 3-byte RGB (MuPDF RGB pixmap or poppler::image::format_rgb24)
+    Gray8,   // 1-byte Gray (MuPDF Gray pixmap or poppler::image::format_gray8)
+};
+
+struct PixelView {
+    const uint8_t *data = nullptr;
+    int width = 0;
+    int height = 0;
+    std::ptrdiff_t bytesPerRow = 0;
+    PixelFormat format = PixelFormat::Rgb24;
+};
+
+int pixelBytesForFormat(PixelFormat fmt) {
     switch (fmt) {
-        case poppler::image::format_argb32:
+        case PixelFormat::Bgra32:
             return 4;
-        case poppler::image::format_rgb24:
+        case PixelFormat::Rgb24:
             return 3;
-        case poppler::image::format_gray8:
+        case PixelFormat::Gray8:
             return 1;
-        default:
-            return 0;
     }
+    return 0;
+}
+
+bool toPixelView(const poppler::image &img, PixelView &view) {
+    PixelFormat fmt = PixelFormat::Bgra32;
+    switch (img.format()) {
+        case poppler::image::format_argb32:
+            fmt = PixelFormat::Bgra32;
+            break;
+        case poppler::image::format_rgb24:
+            fmt = PixelFormat::Rgb24;
+            break;
+        case poppler::image::format_gray8:
+            fmt = PixelFormat::Gray8;
+            break;
+        default:
+            return false;
+    }
+    view.data = reinterpret_cast<const uint8_t *>(img.const_data());
+    view.width = img.width();
+    view.height = img.height();
+    view.bytesPerRow = static_cast<std::ptrdiff_t>(img.bytes_per_row());
+    view.format = fmt;
+    return true;
 }
 
 bool readBoundedLine(std::istream &in, std::string &line, std::size_t maxLen, bool &tooLong) {
@@ -136,17 +180,17 @@ bool readBoundedLine(std::istream &in, std::string &line, std::size_t maxLen, bo
     return !line.empty() || tooLong;
 }
 
-CropBox detectCropBox(const poppler::image &img) {
-    const int w = img.width();
-    const int h = img.height();
+CropBox detectCropBox(const PixelView &img) {
+    const int w = img.width;
+    const int h = img.height;
     CropBox full{0, 0, w, h};
     if (w < 64 || h < 64) {
         return full;
     }
-    const int bpr = img.bytes_per_row();
-    const auto fmt = img.format();
+    const std::ptrdiff_t bpr = img.bytesPerRow;
+    const auto fmt = img.format;
     const int pxBytes = pixelBytesForFormat(fmt);
-    const uint8_t *base = reinterpret_cast<const uint8_t *>(img.const_data());
+    const uint8_t *base = img.data;
     if (!base || pxBytes <= 0 || bpr <= 0 ||
         static_cast<std::size_t>(bpr) < static_cast<std::size_t>(w) * static_cast<std::size_t>(pxBytes)) {
         return full;
@@ -154,18 +198,17 @@ CropBox detectCropBox(const poppler::image &img) {
 
     auto isInk = [&](int x, int y) -> bool {
         const uint8_t *row = base + static_cast<std::size_t>(y) * static_cast<std::size_t>(bpr);
-        if (fmt == poppler::image::format_argb32) {
+        if (fmt == PixelFormat::Bgra32) {
             const uint8_t *px = row + static_cast<std::size_t>(x) * 4;
-            // Little-endian BGRA in poppler argb32
             uint8_t a = px[3];
             if (a < 16) return false;
             return toGray(px[2], px[1], px[0]) < kCropThreshold;
         }
-        if (fmt == poppler::image::format_rgb24) {
+        if (fmt == PixelFormat::Rgb24) {
             const uint8_t *px = row + static_cast<std::size_t>(x) * 3;
             return toGray(px[0], px[1], px[2]) < kCropThreshold;
         }
-        if (fmt == poppler::image::format_gray8) {
+        if (fmt == PixelFormat::Gray8) {
             return row[x] < kCropThreshold;
         }
         return false;
@@ -200,7 +243,7 @@ CropBox detectCropBox(const poppler::image &img) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt, const CropBox &box,
+bool writePngRows(const uint8_t *base, std::ptrdiff_t bpr, PixelFormat fmt, const CropBox &box,
                   int outW, int outH, bool isEink4, bool isEink8, std::vector<uint8_t> &out,
                   uint8_t *rowBuf, std::size_t rowBytes) {
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -240,13 +283,13 @@ bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt,
             std::fill_n(rowBuf, rowBytes, static_cast<uint8_t>(0));
             for (int x = 0; x < outW; ++x) {
                 uint8_t g = 255;
-                if (fmt == poppler::image::format_argb32) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 4;
+                if (fmt == PixelFormat::Bgra32) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 4;
                     g = (px[3] < 16) ? 255 : toGray(px[2], px[1], px[0]);
-                } else if (fmt == poppler::image::format_rgb24) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 3;
+                } else if (fmt == PixelFormat::Rgb24) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 3;
                     g = toGray(px[0], px[1], px[2]);
-                } else if (fmt == poppler::image::format_gray8) {
+                } else if (fmt == PixelFormat::Gray8) {
                     g = srcRow[box.x0 + x];
                 }
                 uint8_t q4 = static_cast<uint8_t>((g + 8) / 17);
@@ -260,13 +303,13 @@ bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt,
         } else if (isEink8) {
             for (int x = 0; x < outW; ++x) {
                 uint8_t g = 255;
-                if (fmt == poppler::image::format_argb32) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 4;
+                if (fmt == PixelFormat::Bgra32) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 4;
                     g = (px[3] < 16) ? 255 : toGray(px[2], px[1], px[0]);
-                } else if (fmt == poppler::image::format_rgb24) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 3;
+                } else if (fmt == PixelFormat::Rgb24) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 3;
                     g = toGray(px[0], px[1], px[2]);
-                } else if (fmt == poppler::image::format_gray8) {
+                } else if (fmt == PixelFormat::Gray8) {
                     g = srcRow[box.x0 + x];
                 }
                 rowBuf[x] = g;
@@ -274,19 +317,19 @@ bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt,
         } else {
             for (int x = 0; x < outW; ++x) {
                 uint8_t r = 255, g = 255, b = 255;
-                if (fmt == poppler::image::format_argb32) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 4;
+                if (fmt == PixelFormat::Bgra32) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 4;
                     if (px[3] >= 16) {
                         r = px[2];
                         g = px[1];
                         b = px[0];
                     }
-                } else if (fmt == poppler::image::format_rgb24) {
-                    const uint8_t *px = srcRow + (box.x0 + x) * 3;
+                } else if (fmt == PixelFormat::Rgb24) {
+                    const uint8_t *px = srcRow + static_cast<std::size_t>(box.x0 + x) * 3;
                     r = px[0];
                     g = px[1];
                     b = px[2];
-                } else if (fmt == poppler::image::format_gray8) {
+                } else if (fmt == PixelFormat::Gray8) {
                     r = g = b = srcRow[box.x0 + x];
                 }
                 rowBuf[x * 3 + 0] = r;
@@ -302,10 +345,10 @@ bool writePngRows(const uint8_t *base, int bpr, poppler::image::format_enum fmt,
     return true;
 }
 
-bool encodePng(const poppler::image &img, const CropBox &box, const std::string &mode,
+bool encodePng(const PixelView &img, const CropBox &box, const std::string &mode,
                std::vector<uint8_t> &out) {
-    const int imgW = img.width();
-    const int imgH = img.height();
+    const int imgW = img.width;
+    const int imgH = img.height;
     if (imgW <= 0 || imgH <= 0) {
         return false;
     }
@@ -318,10 +361,10 @@ bool encodePng(const poppler::image &img, const CropBox &box, const std::string 
         return false;
     }
 
-    const int bpr = img.bytes_per_row();
-    const auto fmt = img.format();
+    const std::ptrdiff_t bpr = img.bytesPerRow;
+    const auto fmt = img.format;
     const int pxBytes = pixelBytesForFormat(fmt);
-    const uint8_t *base = reinterpret_cast<const uint8_t *>(img.const_data());
+    const uint8_t *base = img.data;
     if (!base || pxBytes <= 0 || bpr <= 0 ||
         static_cast<std::size_t>(bpr) < static_cast<std::size_t>(imgW) * static_cast<std::size_t>(pxBytes)) {
         return false;
@@ -345,6 +388,259 @@ bool encodePng(const poppler::image &img, const CropBox &box, const std::string 
                         rowBytes);
 }
 
+#ifdef LUMBRE_HAVE_MUPDF
+constexpr std::size_t kMuPdfMaxStore = static_cast<std::size_t>(64) * 1024u * 1024u;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+fz_context *mupdfCreateContext() {
+    fz_context *ctx = fz_new_context(nullptr, nullptr, kMuPdfMaxStore);
+    if (!ctx) {
+        return nullptr;
+    }
+    volatile int ok = 0;
+    fz_try(ctx) {
+        fz_register_document_handlers(ctx);
+        fz_set_aa_level(ctx, 8);
+        ok = 1;
+    }
+    fz_catch(ctx) {
+        ok = 0;
+    }
+    if (!ok) {
+        fz_drop_context(ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+fz_document *mupdfOpenDoc(fz_context *ctx, const char *path) {
+    fz_document *volatile doc = nullptr;
+    fz_try(ctx) {
+        doc = fz_open_document(ctx, path);
+        if (doc && fz_needs_password(ctx, doc)) {
+            fz_drop_document(ctx, doc);
+            doc = nullptr;
+        }
+    }
+    fz_catch(ctx) {
+        fz_drop_document(ctx, doc);
+        doc = nullptr;
+    }
+    return doc;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+fz_pixmap *mupdfRenderToPixmap(fz_context *ctx, fz_document *doc, int page0, int scaleTo,
+                               bool useGray, int maxDim, bool *outOutOfRange,
+                               bool *outBadPageCount) {
+    fz_page *volatile page = nullptr;
+    fz_pixmap *volatile pix = nullptr;
+    volatile int outOfRange = 0;
+    volatile int badPageCount = 0;
+
+    fz_try(ctx) {
+        const int pageCount = fz_count_pages(ctx, doc);
+        if (pageCount <= 0) {
+            badPageCount = 1;
+        } else if (page0 < 0 || page0 >= pageCount) {
+            outOfRange = 1;
+        } else {
+            page = fz_load_page(ctx, doc, page0);
+            const fz_rect bbox = fz_bound_page(ctx, page);
+            const double rectW = static_cast<double>(bbox.x1 - bbox.x0);
+            const double rectH = static_cast<double>(bbox.y1 - bbox.y0);
+            if (std::isfinite(rectW) && std::isfinite(rectH) && rectW > 0.0 && rectH > 0.0) {
+                const double maxDimPt = std::max(rectW, rectH);
+                const double dpi =
+                    (maxDimPt > 1.0) ? (static_cast<double>(scaleTo) * 72.0 / maxDimPt) : 150.0;
+                if (std::isfinite(dpi) && dpi > 0.0) {
+                    const float zoom = static_cast<float>(dpi / 72.0);
+                    const fz_matrix ctm = fz_scale(zoom, zoom);
+                    const fz_irect ibox = fz_round_rect(fz_transform_rect(bbox, ctm));
+                    const int estW = ibox.x1 - ibox.x0;
+                    const int estH = ibox.y1 - ibox.y0;
+                    if (estW > 0 && estH > 0 && estW <= maxDim && estH <= maxDim) {
+                        fz_colorspace *cs = useGray ? fz_device_gray(ctx) : fz_device_rgb(ctx);
+                        pix = fz_new_pixmap_from_page(ctx, page, ctm, cs, 0);
+                    }
+                }
+            }
+        }
+    }
+    fz_always(ctx) {
+        fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx) {
+        fz_drop_pixmap(ctx, pix);
+        pix = nullptr;
+    }
+
+    if (outOutOfRange) *outOutOfRange = (outOfRange != 0);
+    if (outBadPageCount) *outBadPageCount = (badPageCount != 0);
+    return pix;
+}
+
+enum class MuPdfStatus {
+    Rendered,
+    OutOfRange,
+    Fallback,
+};
+
+struct CachedMuPdfDoc {
+    std::string path;
+    ino_t ino = 0;
+    time_t mtime_sec = 0;
+    long mtime_nsec = 0;
+    off_t size = 0;
+    fz_document *doc = nullptr;
+};
+
+class MuPdfDocCache {
+public:
+    MuPdfDocCache() : ctx_(mupdfCreateContext()) {}
+    MuPdfDocCache(const MuPdfDocCache &) = delete;
+    MuPdfDocCache &operator=(const MuPdfDocCache &) = delete;
+
+    ~MuPdfDocCache() {
+        for (auto &entry : items_) {
+            if (ctx_ && entry.doc) {
+                fz_drop_document(ctx_, entry.doc);
+            }
+            entry.doc = nullptr;
+        }
+        items_.clear();
+        index_.clear();
+        if (ctx_) {
+            fz_drop_context(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    fz_context *context() const { return ctx_; }
+
+    fz_document *get(const std::string &path) {
+        if (!ctx_) {
+            return nullptr;
+        }
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0) {
+            return nullptr;
+        }
+        auto it = index_.find(path);
+        if (it != index_.end()) {
+            if (it->second->ino == st.st_ino &&
+                it->second->mtime_sec == st.st_mtim.tv_sec &&
+                it->second->mtime_nsec == st.st_mtim.tv_nsec &&
+                it->second->size == st.st_size) {
+                items_.splice(items_.begin(), items_, it->second);
+                return it->second->doc;
+            }
+            evictIt(it);
+        }
+        fz_document *doc = mupdfOpenDoc(ctx_, path.c_str());
+        if (!doc) {
+            return nullptr;
+        }
+        CachedMuPdfDoc entry;
+        entry.path = path;
+        entry.ino = st.st_ino;
+        entry.mtime_sec = st.st_mtim.tv_sec;
+        entry.mtime_nsec = st.st_mtim.tv_nsec;
+        entry.size = st.st_size;
+        entry.doc = doc;
+        items_.push_front(std::move(entry));
+        index_[path] = items_.begin();
+        while (items_.size() > kMaxOpenDocs) {
+            auto last = items_.end();
+            --last;
+            fz_drop_document(ctx_, last->doc);
+            index_.erase(last->path);
+            items_.erase(last);
+        }
+        return items_.front().doc;
+    }
+
+    void evict(const std::string &path) {
+        auto it = index_.find(path);
+        if (it != index_.end()) {
+            evictIt(it);
+        }
+    }
+
+private:
+    void evictIt(std::unordered_map<std::string, std::list<CachedMuPdfDoc>::iterator>::iterator it) {
+        if (ctx_ && it->second->doc) {
+            fz_drop_document(ctx_, it->second->doc);
+        }
+        items_.erase(it->second);
+        index_.erase(it);
+    }
+
+    fz_context *ctx_ = nullptr;
+    std::list<CachedMuPdfDoc> items_;
+    std::unordered_map<std::string, std::list<CachedMuPdfDoc>::iterator> index_;
+};
+
+MuPdfStatus renderWithMuPdf(MuPdfDocCache &cache, const std::string &path, int page1, int scaleTo,
+                            const std::string &mode, bool crop, std::vector<uint8_t> &pngBuf) {
+    fz_context *ctx = cache.context();
+    if (!ctx) {
+        return MuPdfStatus::Fallback;
+    }
+    fz_document *doc = cache.get(path);
+    if (!doc) {
+        return MuPdfStatus::Fallback;
+    }
+    const bool useGray = (mode == "eink" || mode == "eink4" || mode == "eink8");
+    bool outOfRange = false;
+    bool badPageCount = false;
+    fz_pixmap *pix =
+        mupdfRenderToPixmap(ctx, doc, page1 - 1, scaleTo, useGray, kMaxRenderedDim, &outOfRange,
+                            &badPageCount);
+    if (badPageCount) {
+        cache.evict(path);
+        return MuPdfStatus::Fallback;
+    }
+    if (outOfRange) {
+        return MuPdfStatus::OutOfRange;
+    }
+    if (!pix) {
+        return MuPdfStatus::Fallback;
+    }
+
+    const int w = fz_pixmap_width(ctx, pix);
+    const int h = fz_pixmap_height(ctx, pix);
+    const std::ptrdiff_t stride = fz_pixmap_stride(ctx, pix);
+    const int n = fz_pixmap_components(ctx, pix);
+    const int alpha = fz_pixmap_alpha(ctx, pix);
+    const uint8_t *samples = fz_pixmap_samples(ctx, pix);
+
+    bool ok = false;
+    if (samples && alpha == 0 && w > 0 && h > 0 && w <= kMaxRenderedDim && h <= kMaxRenderedDim &&
+        stride > 0 && (n == 1 || n == 3) &&
+        static_cast<std::size_t>(stride) >= static_cast<std::size_t>(w) * static_cast<std::size_t>(n)) {
+        PixelView view;
+        view.data = samples;
+        view.width = w;
+        view.height = h;
+        view.bytesPerRow = stride;
+        view.format = (n == 1) ? PixelFormat::Gray8 : PixelFormat::Rgb24;
+        const CropBox box = crop ? detectCropBox(view) : CropBox{0, 0, w, h};
+        ok = encodePng(view, box, mode, pngBuf);
+    }
+
+    fz_drop_pixmap(ctx, pix);
+    return ok ? MuPdfStatus::Rendered : MuPdfStatus::Fallback;
+}
+#endif  // LUMBRE_HAVE_MUPDF
+
 }  // namespace
 
 int main() {
@@ -352,6 +648,9 @@ int main() {
     std::cin.tie(nullptr);
 
     DocCache cache;
+#ifdef LUMBRE_HAVE_MUPDF
+    MuPdfDocCache muCache;
+#endif
     poppler::page_renderer renderer;
     renderer.set_render_hint(poppler::page_renderer::antialiasing, true);
     renderer.set_render_hint(poppler::page_renderer::text_antialiasing, true);
@@ -370,6 +669,14 @@ int main() {
         }
         if (line == "PING") {
             std::cout << "PONG\n" << std::flush;
+            continue;
+        }
+        if (line == "INFO") {
+#ifdef LUMBRE_HAVE_MUPDF
+            std::cout << "INFO backend=mupdf fallback=poppler\n" << std::flush;
+#else
+            std::cout << "INFO backend=poppler\n" << std::flush;
+#endif
             continue;
         }
         if (line.rfind("RENDER ", 0) == 0) {
@@ -400,6 +707,23 @@ int main() {
                 std::cout << "ERR invalid-format\n" << std::flush;
                 continue;
             }
+
+#ifdef LUMBRE_HAVE_MUPDF
+            const MuPdfStatus muStatus =
+                renderWithMuPdf(muCache, path, page1, scaleTo, mode, cropFlag != 0, pngBuf);
+            if (muStatus == MuPdfStatus::Rendered) {
+                std::cout << "OK " << pngBuf.size() << "\n";
+                std::cout.write(reinterpret_cast<const char *>(pngBuf.data()),
+                                static_cast<std::streamsize>(pngBuf.size()));
+                std::cout.flush();
+                continue;
+            }
+            if (muStatus == MuPdfStatus::OutOfRange) {
+                std::cout << "ERR page-out-of-range\n" << std::flush;
+                continue;
+            }
+#endif
+
             poppler::document *doc = cache.get(path);
             if (!doc) {
                 std::cout << "ERR open-failed\n" << std::flush;
@@ -439,8 +763,13 @@ int main() {
                 std::cout << "ERR rendered-dimension-limit\n" << std::flush;
                 continue;
             }
-            CropBox box = cropFlag ? detectCropBox(img) : CropBox{0, 0, img.width(), img.height()};
-            if (!encodePng(img, box, mode, pngBuf)) {
+            PixelView view;
+            if (!toPixelView(img, view)) {
+                std::cout << "ERR render-failed\n" << std::flush;
+                continue;
+            }
+            CropBox box = cropFlag ? detectCropBox(view) : CropBox{0, 0, view.width, view.height};
+            if (!encodePng(view, box, mode, pngBuf)) {
                 std::cout << "ERR png-encode-failed\n" << std::flush;
                 continue;
             }

@@ -156,6 +156,84 @@ class MemorySSOTTests(unittest.TestCase):
         self.assertEqual(memory_mod.search_memory(FailingConn(), 'entropia'), [])
         self.assertEqual(memory_mod.search_memory(FailingConn(), 'entropia', book_slug='demo'), [])
 
+    def test_resolve_removes_stale_unresolved_entry_and_fts_row(self):
+        memory_mod.apply_delta(self.conn, self.mem_dir, {
+            'scope': 'dudas',
+            'op': 'append',
+            'content': 'Qué significa entropía cruzada en clasificación',
+        })
+        r_res = memory_mod.apply_delta(self.conn, self.mem_dir, {
+            'scope': 'dudas',
+            'op': 'resolve',
+            'content': 'Qué significa entropía cruzada en clasificación',
+        })
+        self.conn.commit()
+
+        entries = memory_mod.list_entries(self.conn, scope='dudas')
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['id'], r_res['entry_id'])
+        self.assertTrue(entries[0]['content'].startswith('[resuelta]'))
+
+        hits = memory_mod.search_memory(self.conn, 'entropia cruzada')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['id'], r_res['entry_id'])
+        self.assertTrue(hits[0]['content'].startswith('[resuelta]'))
+
+    def test_perfil_upsert_replaces_stale_entry_and_fts_row(self):
+        memory_mod.apply_delta(self.conn, self.mem_dir, {
+            'scope': 'perfil',
+            'op': 'upsert',
+            'content': 'Perfil inicial: prefiere resúmenes cortos y lenguaje técnico.',
+        })
+        r2 = memory_mod.apply_delta(self.conn, self.mem_dir, {
+            'scope': 'perfil',
+            'op': 'upsert',
+            'content': 'Perfil actualizado: prefiere analogías cotidianas y lenguaje directo.',
+        })
+        self.conn.commit()
+
+        entries = memory_mod.list_entries(self.conn, scope='perfil')
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['id'], r2['entry_id'])
+        self.assertIn('Perfil actualizado', entries[0]['content'])
+
+        self.assertEqual(memory_mod.search_memory(self.conn, 'resúmenes cortos'), [])
+        hits = memory_mod.search_memory(self.conn, 'analogías cotidianas')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['id'], r2['entry_id'])
+
+    def test_apply_delta_db_error_leaves_markdown_unchanged(self):
+        memory_mod.apply_delta(self.conn, self.mem_dir, {
+            'scope': 'dudas',
+            'op': 'append',
+            'content': 'Duda persistida inicialmente.',
+        })
+        self.conn.commit()
+
+        dudas_path = self.mem_dir / 'dudas.md'
+        before_text = dudas_path.read_text(encoding='utf-8')
+
+        class FailingWriteConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+
+            def execute(self, sql, params=()):
+                if 'INSERT INTO memory_deltas' in sql:
+                    raise sqlite3.OperationalError('disk full on memory_deltas')
+                return self._conn.execute(sql, params)
+
+        with self.assertRaises(sqlite3.OperationalError):
+            memory_mod.apply_delta(FailingWriteConn(self.conn), self.mem_dir, {
+                'scope': 'dudas',
+                'op': 'append',
+                'content': 'Duda que falla al persistir en SQLite.',
+            })
+        self.conn.rollback()
+
+        self.assertEqual(dudas_path.read_text(encoding='utf-8'), before_text)
+        self.assertEqual(len(memory_mod.list_entries(self.conn, scope='dudas')), 1)
+        self.assertEqual(memory_mod.search_memory(self.conn, 'falla al persistir'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

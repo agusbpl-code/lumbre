@@ -491,6 +491,88 @@ class NotebooksAndOpdsTests(unittest.TestCase):
         )
         self.assertEqual(s5['position'], 40)
 
+    def test_sync_reading_state_multidevice_lww_keeps_latest_book_position(self):
+        self.conn.execute(
+            'INSERT INTO books (id, book, position) VALUES (?, ?, ?)',
+            ('book-multi', json.dumps({'id': 'book-multi', 'title': 'Multi', 'parts': []}), 0),
+        )
+        # Newer tablet state: 14:00+02:00 == 12:00 UTC
+        t_res = stats_mod.sync_reading_state(
+            self.conn, 'book-multi', 'tablet', position=80, page=8, percent=80.0,
+            updated_at='2026-06-01T14:00:00+02:00',
+        )
+        self.assertEqual(t_res['position'], 80)
+        self.assertEqual(
+            self.conn.execute('SELECT position FROM books WHERE id = ?', ('book-multi',)).fetchone()[0],
+            80,
+        )
+
+        # Older kindle state with larger wall-clock string: 15:30+04:00 == 11:30 UTC
+        k_res = stats_mod.sync_reading_state(
+            self.conn, 'book-multi', 'kindle', position=5, page=1, percent=5.0,
+            updated_at='2026-06-01T15:30:00+04:00',
+        )
+        self.assertEqual(k_res['position'], 5)
+        # books.position must remain at winning tablet position 80
+        self.assertEqual(
+            self.conn.execute('SELECT position FROM books WHERE id = ?', ('book-multi',)).fetchone()[0],
+            80,
+        )
+        winner = stats_mod._latest_book_state(self.conn, 'book-multi')
+        self.assertIsNotNone(winner)
+        self.assertEqual(winner['device_id'], 'tablet')
+        self.assertEqual(winner['position'], 80)
+
+        # Tie on UTC instant (12:00Z == 14:00+02:00) resolves deterministically
+        tie_res = stats_mod.sync_reading_state(
+            self.conn, 'book-multi', 'ereader', position=80, page=8, percent=80.0,
+            updated_at='2026-06-01T12:00:00Z',
+        )
+        self.assertEqual(tie_res['position'], 80)
+        tie_winner = stats_mod._latest_book_state(self.conn, 'book-multi')
+        self.assertEqual(tie_winner['device_id'], 'tablet')
+
+        # Unparseable timestamp does not beat a valid UTC timestamp
+        bad_ts_res = stats_mod.sync_reading_state(
+            self.conn, 'book-multi', 'legacy', position=2, page=1, percent=2.0,
+            updated_at='zzzz-not-a-date',
+        )
+        self.assertEqual(bad_ts_res['position'], 2)
+        self.assertEqual(
+            self.conn.execute('SELECT position FROM books WHERE id = ?', ('book-multi',)).fetchone()[0],
+            80,
+        )
+
+        # Truly newer kindle state advances books.position
+        k_new = stats_mod.sync_reading_state(
+            self.conn, 'book-multi', 'kindle', position=90, page=9, percent=90.0,
+            updated_at='2026-06-01T12:05:00Z',
+        )
+        self.assertEqual(k_new['position'], 90)
+        self.assertEqual(
+            self.conn.execute('SELECT position FROM books WHERE id = ?', ('book-multi',)).fetchone()[0],
+            90,
+        )
+
+        # Fallback string compare when all timestamps are unparseable
+        self.conn.execute(
+            'INSERT INTO books (id, book, position) VALUES (?, ?, ?)',
+            ('book-fallback', json.dumps({'id': 'book-fallback', 'title': 'Fallback', 'parts': []}), 0),
+        )
+        stats_mod.sync_reading_state(
+            self.conn, 'book-fallback', 'dev-a', position=33, page=3, percent=33.0,
+            updated_at='rev-002',
+        )
+        stats_mod.sync_reading_state(
+            self.conn, 'book-fallback', 'dev-b', position=11, page=1, percent=11.0,
+            updated_at='rev-001',
+        )
+        self.assertEqual(
+            self.conn.execute('SELECT position FROM books WHERE id = ?', ('book-fallback',)).fetchone()[0],
+            33,
+        )
+        self.assertIsNone(stats_mod._latest_book_state(self.conn, 'nonexistent-book'))
+
     def test_ingest_stats_duration_upsert_keeps_max(self):
         now = int(time.time())
         r1 = stats_mod.ingest_stats(self.conn, {
@@ -1018,6 +1100,54 @@ class SyncHttpServerTests(unittest.TestCase):
         self.assertIn('pulled_states', sync_act_res)
         self.assertIn('synced_notebooks', sync_act_res)
         self.assertIn('pushed_stats', sync_act_res)
+
+    def test_hub_sync_multiple_devices_desc_order_keeps_newest_position(self):
+        demo = app.read_book('demo')
+        newest_pos = len(demo['parts']) - 1
+        # Warm catalog cache before syncing
+        app._list_catalog()
+
+        # Hub returns states in DESC order (newest first, oldest last), including mixed TZ offsets
+        holder = {
+            'remote_states': [
+                {
+                    'book_id': 'demo',
+                    'device_id': 'tablet',
+                    'position': newest_pos,
+                    'page': demo['parts'][newest_pos]['page'],
+                    'percent': 100.0,
+                    'updated_at': '2030-01-01T14:00:00+02:00',  # 12:00 UTC (winner)
+                },
+                {
+                    'book_id': 'demo',
+                    'device_id': 'kindle',
+                    'position': 0,
+                    'page': 1,
+                    'percent': 0.0,
+                    'updated_at': '2030-01-01T15:30:00+04:00',  # 11:30 UTC (older despite larger wall clock)
+                },
+                {
+                    'book_id': 'demo',
+                    'device_id': 'ereader',
+                    'position': 1 if newest_pos > 1 else 0,
+                    'page': 1,
+                    'percent': 10.0,
+                    'updated_at': '2025-01-01T00:00:00Z',  # oldest
+                },
+            ],
+        }
+        hub_url, _ = self._start_mock_hub([], state_holder=holder)
+
+        result = app._sync_with_hub(hub_url)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['pulled_states'], 3)
+
+        # Both books.position and _CATALOG_CACHE must hold the winning tablet position
+        with app.database() as conn:
+            db_pos = conn.execute('SELECT position FROM books WHERE id = ?', ('demo',)).fetchone()[0]
+        self.assertEqual(db_pos, newest_pos)
+        demo_cat = next(item for item in app._list_catalog() if item['id'] == 'demo')
+        self.assertEqual(demo_cat['position'], newest_pos)
 
     def test_device_queue_enriches_download_url(self):
         sub_dir = app.LIBRARY / 'ensayos'

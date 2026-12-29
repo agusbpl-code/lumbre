@@ -203,9 +203,11 @@ def apply_delta(conn: Any, mem_dir: Path | str, delta: dict[str, Any]) -> dict[s
     blocks = _split_blocks(body)
     seen_hashes = {normalize_hash(b) for b in blocks}
 
+    old_hash: str | None = None
     if op == 'resolve':
+        old_hash = normalize_hash(raw_content.strip()[:16000])
         resolved_block = content if '[resuelta]' in content.lower() else f'[resuelta] {content}'
-        target_needle = normalize_hash(content)
+        target_needle = old_hash
         replaced = False
         new_blocks = []
         for b in blocks:
@@ -225,7 +227,17 @@ def apply_delta(conn: Any, mem_dir: Path | str, delta: dict[str, Any]) -> dict[s
         if content_hash not in seen_hashes:
             blocks.append(content)
 
-    _write_memory_file(target, scope, book_slug, blocks, timestamp)
+    # Execute SQLite writes before updating the Markdown file so DB errors never leave disk ahead of DB.
+    if op == 'resolve' and old_hash is not None:
+        conn.execute(
+            'DELETE FROM memory_fts WHERE entry_id IN ('
+            'SELECT id FROM memory_entries WHERE scope = ? AND book_slug = ? AND content_hash = ?)',
+            (scope, book_slug, old_hash),
+        )
+        conn.execute(
+            'DELETE FROM memory_entries WHERE scope = ? AND book_slug = ? AND content_hash = ?',
+            (scope, book_slug, old_hash),
+        )
 
     conn.execute(
         '''
@@ -243,6 +255,15 @@ def apply_delta(conn: Any, mem_dir: Path | str, delta: dict[str, Any]) -> dict[s
         ''',
         (entry_id, scope, book_slug, title, tags, content, content_hash, device_id, timestamp),
     )
+    if op == 'upsert' and scope == 'perfil':
+        conn.execute(
+            "DELETE FROM memory_fts WHERE scope = 'perfil' AND entry_id != ?",
+            (entry_id,),
+        )
+        conn.execute(
+            "DELETE FROM memory_entries WHERE scope = 'perfil' AND id != ?",
+            (entry_id,),
+        )
     _index_entry_fts(conn, entry_id, scope, book_slug, title, tags, content)
 
     payload_json = json.dumps(
@@ -268,6 +289,7 @@ def apply_delta(conn: Any, mem_dir: Path | str, delta: dict[str, Any]) -> dict[s
         ''',
         (delta_id, device_id, timestamp, scope, book_slug, op, payload_json, content_hash),
     )
+    _write_memory_file(target, scope, book_slug, blocks, timestamp)
     return {
         'status': 'applied',
         'id': delta_id,

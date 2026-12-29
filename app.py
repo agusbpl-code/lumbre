@@ -789,6 +789,7 @@ def _sync_with_hub(hub_url):
             remote_state_payload = json.load(resp)
         remote_states = remote_state_payload.get('states', [])
         if isinstance(remote_states, list) and remote_states:
+            affected_books = set()
             updated_progress = []
             with database() as conn:
                 for item in remote_states:
@@ -813,7 +814,11 @@ def _sync_with_hub(hub_url):
                     )
                     if before is None or res['position'] != before[0] or res['updated_at'] != before[1]:
                         pulled_states += 1
-                        updated_progress.append((res['book_id'], res['position']))
+                        affected_books.add(res['book_id'])
+                for bid in sorted(affected_books):
+                    latest = stats_mod._latest_book_state(conn, bid)
+                    if latest is not None:
+                        updated_progress.append((bid, latest['position']))
             for bid, pos in updated_progress:
                 _update_catalog_progress(bid, pos)
 

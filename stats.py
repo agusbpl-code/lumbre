@@ -194,6 +194,27 @@ def update_queue_item(conn: Any, device_id: str, item_id: str, status: str) -> b
     return cur.rowcount > 0
 
 
+def _latest_book_state(conn: Any, book_id: str) -> dict[str, Any] | None:
+    """Return the winning sync_state row for book_id across all devices (LWW in UTC)."""
+    rows = conn.execute(
+        'SELECT book_id, device_id, position, page, percent, updated_at '
+        'FROM sync_state WHERE book_id = ?',
+        (book_id,),
+    ).fetchall()
+    if not rows:
+        return None
+
+    def _sort_key(row: Any) -> tuple[Any, ...]:
+        dt = _parse_iso_utc(row[5])
+        pos = int(row[2] or 0)
+        dev_id = str(row[1] or '')
+        if dt is not None:
+            return (1, dt, pos, dev_id)
+        return (0, str(row[5] or ''), pos, dev_id)
+
+    return _state_row(max(rows, key=_sort_key))
+
+
 def sync_reading_state(
     conn: Any,
     book_id: str,
@@ -244,8 +265,10 @@ def sync_reading_state(
         ''',
         (book_id, dev_id, pos, pg, pct, ts),
     )
-    # Mirror latest progress into `books` when book exists locally
-    conn.execute('UPDATE books SET position = ? WHERE id = ?', (pos, book_id))
+    # Mirror winning progress across all devices into `books` when book exists locally
+    latest = _latest_book_state(conn, book_id)
+    if latest is not None:
+        conn.execute('UPDATE books SET position = ? WHERE id = ?', (latest['position'], book_id))
     return {
         'book_id': book_id,
         'device_id': dev_id,

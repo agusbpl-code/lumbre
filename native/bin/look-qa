@@ -19,6 +19,14 @@ mkdir -p "$out_dir"
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/lumbre-look-qa.XXXXXX")"
 trap 'rm -rf "$tmp_root"' EXIT
 
+# Isolated backend directories so look-qa never collides with a running instance lock
+# or touches the user's real database, library, memory, or notebooks.
+data_dir="$tmp_root/data"
+library_dir="$tmp_root/library"
+memory_dir="$tmp_root/memory"
+notebooks_dir="$tmp_root/notebooks"
+mkdir -p "$data_dir" "$library_dir" "$memory_dir" "$notebooks_dir"
+
 # Pre-seed isolated XDG_CONFIG_HOME directories for QSettings(IniFormat, UserScope, "Lumbre", "lector-native").
 for theme in dark sepia paper; do
     cfg_dir="$tmp_root/$theme/Lumbre"
@@ -42,6 +50,10 @@ capture() {
     if ! env \
         QT_QPA_PLATFORM=offscreen \
         XDG_CONFIG_HOME="$xdg_dir" \
+        LECTOR_DATA="$data_dir" \
+        LECTOR_LIBRARY="$library_dir" \
+        LECTOR_MEMORY="$memory_dir" \
+        LECTOR_NOTEBOOKS="$notebooks_dir" \
         OMARCHY_LOOK_SCREENSHOT="$out_path" \
         OMARCHY_LOOK_SIZE="$size" \
         OMARCHY_LOOK_KEYS="$keys" \

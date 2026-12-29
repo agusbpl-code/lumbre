@@ -154,17 +154,75 @@ def _is_symlink(info: zipfile.ZipInfo) -> bool:
     return mode_type == stat.S_IFLNK
 
 
-def _atomic_replace_file(src: Path, dst: Path, allowed_root: Path | None = None) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
+def _validate_restore_target(dst: Path, allowed_root: Path | None = None) -> None:
+    """Validate that `dst` is a safe regular-file target inside `allowed_root`."""
     if allowed_root is not None:
+        root_abs = Path(os.path.abspath(allowed_root))
+        dst_abs = Path(os.path.abspath(dst))
+        try:
+            rel_parts = dst_abs.relative_to(root_abs).parts
+        except ValueError as exc:
+            raise ValueError(f'Ruta de destino fuera del directorio permitido: "{dst}".') from exc
+
+        cur = root_abs
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(
+                    f'El destino o un directorio padre es un enlace simbólico no permitido: "{dst}".'
+                )
+
         resolved_root = allowed_root.resolve()
         resolved_parent = dst.parent.resolve()
         try:
             resolved_parent.relative_to(resolved_root)
         except ValueError as exc:
             raise ValueError(f'Ruta de destino fuera del directorio permitido: "{dst}".') from exc
-        if dst.is_symlink():
-            raise ValueError(f'El destino es un enlace simbólico no permitido: "{dst}".')
+        resolved_dst = dst.resolve()
+        try:
+            resolved_dst.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(f'Ruta de destino fuera del directorio permitido: "{dst}".') from exc
+
+    if dst.is_symlink():
+        raise ValueError(f'El destino es un enlace simbólico no permitido: "{dst}".')
+    if dst.is_dir():
+        raise ValueError(f'El destino es un directorio existente no permitido: "{dst}".')
+
+
+def _copy_file_bytes(src: Path, dst: Path, *, fsync: bool = False) -> None:
+    with src.open('rb') as in_fh, dst.open('wb') as out_fh:
+        while True:
+            chunk = in_fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            out_fh.write(chunk)
+        if fsync:
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+
+
+def _restore_file_from_backup(backup_path: Path, dst: Path) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix='.restore-rb-', suffix='.tmp')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as out_fh, backup_path.open('rb') as in_fh:
+            while True:
+                chunk = in_fh.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_replace_file(src: Path, dst: Path, allowed_root: Path | None = None) -> None:
+    _validate_restore_target(dst, allowed_root=allowed_root)
+    dst.parent.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix='.restore-', suffix='.tmp')
     tmp_path = Path(tmp_name)
@@ -374,29 +432,80 @@ def restore_backup_zip(
             restored_library = 0
             skipped_library = 0
 
+            commit_ops: list[tuple[str, Path, Path, Path]] = []
             for canonical, parsed, staged_path in staged_files:
                 if canonical == DB_ARCHIVE_NAME:
-                    db_dest.parent.mkdir(parents=True, exist_ok=True)
-                    _atomic_replace_file(staged_path, db_dest)
-                    for suffix in ('-wal', '-shm'):
-                        sidecar = db_dest.with_name(db_dest.name + suffix)
-                        sidecar.unlink(missing_ok=True)
-                    restored_db = True
+                    commit_ops.append((DB_ARCHIVE_NAME, staged_path, db_dest, db_dest.parent))
                 elif parsed.parts[0] == 'memoria':
                     rel = Path(*parsed.parts[1:])
-                    _atomic_replace_file(staged_path, mem_dest / rel, allowed_root=mem_dest)
-                    restored_memory += 1
+                    commit_ops.append(('memoria', staged_path, mem_dest / rel, mem_dest))
                 elif parsed.parts[0] == 'notebooks':
                     rel = Path(*parsed.parts[1:])
-                    _atomic_replace_file(staged_path, nb_dest / rel, allowed_root=nb_dest)
-                    restored_notebooks += 1
+                    commit_ops.append(('notebooks', staged_path, nb_dest / rel, nb_dest))
                 elif parsed.parts[0] == 'library':
                     if lib_dest is None:
                         skipped_library += 1
                     else:
                         rel = Path(*parsed.parts[1:])
-                        _atomic_replace_file(staged_path, lib_dest / rel, allowed_root=lib_dest)
-                        restored_library += 1
+                        commit_ops.append(('library', staged_path, lib_dest / rel, lib_dest))
+
+            # Pre-validate ALL destination paths (and DB sidecars) before any write or unlink.
+            for category, _staged_path, dst_path, allowed_root in commit_ops:
+                _validate_restore_target(dst_path, allowed_root=allowed_root)
+                if category == DB_ARCHIVE_NAME:
+                    for suffix in ('-wal', '-shm'):
+                        sidecar = dst_path.with_name(dst_path.name + suffix)
+                        _validate_restore_target(sidecar, allowed_root=allowed_root)
+
+            rollback_dir = stage_root / '_rollback'
+            rollback_entries: list[tuple[str, Path, Path | None]] = []
+
+            def _backup_existing(target: Path) -> None:
+                if target.is_file() and not target.is_symlink():
+                    rollback_dir.mkdir(parents=True, exist_ok=True)
+                    bak_path = rollback_dir / f'{len(rollback_entries):06d}.bak'
+                    _copy_file_bytes(target, bak_path, fsync=False)
+                    rollback_entries.append(('restore', target, bak_path))
+                else:
+                    rollback_entries.append(('unlink', target, None))
+
+            try:
+                for category, staged_path, dst_path, allowed_root in commit_ops:
+                    if category == DB_ARCHIVE_NAME:
+                        _backup_existing(dst_path)
+                        _atomic_replace_file(staged_path, dst_path, allowed_root=allowed_root)
+                        for suffix in ('-wal', '-shm'):
+                            sidecar = dst_path.with_name(dst_path.name + suffix)
+                            if sidecar.is_file() and not sidecar.is_symlink():
+                                rollback_dir.mkdir(parents=True, exist_ok=True)
+                                bak_path = rollback_dir / f'{len(rollback_entries):06d}.bak'
+                                _copy_file_bytes(sidecar, bak_path, fsync=False)
+                                rollback_entries.append(('restore', sidecar, bak_path))
+                            sidecar.unlink(missing_ok=True)
+                        restored_db = True
+                    else:
+                        _backup_existing(dst_path)
+                        _atomic_replace_file(staged_path, dst_path, allowed_root=allowed_root)
+                        if category == 'memoria':
+                            restored_memory += 1
+                        elif category == 'notebooks':
+                            restored_notebooks += 1
+                        elif category == 'library':
+                            restored_library += 1
+            except BaseException:
+                for action, target, bak_path in reversed(rollback_entries):
+                    try:
+                        if action == 'restore' and bak_path is not None and bak_path.is_file():
+                            _restore_file_from_backup(bak_path, target)
+                        elif action == 'unlink':
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                for _action, _target, bak_path in rollback_entries:
+                    if bak_path is not None:
+                        bak_path.unlink(missing_ok=True)
 
     return {
         'ok': True,
