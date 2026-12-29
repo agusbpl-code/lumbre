@@ -571,6 +571,139 @@ class LocateTests(unittest.TestCase):
         finally:
             books.DEFAULT_PAGE_CACHE.clear()
 
+    def test_png_crop_box_reads_pillow_cropped_and_returns_none_for_uncropped(self):
+        import io
+        from PIL import Image, ImageDraw
+
+        img = Image.new('RGB', (200, 300), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((50, 80, 149, 219), fill=(0, 0, 0))
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        raw_png = buf.getvalue()
+
+        # Uncropped PNG has no lumbre:crop chunk
+        self.assertIsNone(books.png_crop_box(raw_png))
+        self.assertIsNone(books.png_crop_box(b''))
+        self.assertIsNone(books.png_crop_box(b'not a png'))
+
+        cropped_png = books.postprocess_png(raw_png, fmt='rgb', crop=True)
+        cb = books.png_crop_box(cropped_png)
+        self.assertIsNotNone(cb)
+        # Ink bbox is (50, 80, 150, 220); +/- 12px padding -> (38, 68, 162, 232)
+        self.assertAlmostEqual(cb['x'], 38 / 200, places=5)
+        self.assertAlmostEqual(cb['y'], 68 / 300, places=5)
+        self.assertAlmostEqual(cb['w'], 124 / 200, places=5)
+        self.assertAlmostEqual(cb['h'], 164 / 300, places=5)
+        self.assertEqual(books.png_size(cropped_png), (124, 164))
+
+        # Full-bleed image -> not strictly smaller -> no lumbre:crop chunk
+        full_img = Image.new('RGB', (200, 300), (0, 0, 0))
+        full_buf = io.BytesIO()
+        full_img.save(full_buf, format='PNG')
+        full_processed = books.postprocess_png(full_buf.getvalue(), fmt='rgb', crop=True)
+        self.assertIsNone(books.png_crop_box(full_processed))
+
+    def test_remap_norm_rect_and_words_crop_endpoint(self):
+        import io
+        import os
+        import threading
+        from PIL import Image, PngImagePlugin
+        import app as app_mod
+        import db as db_mod
+
+        cb = {'x': 0.1, 'y': 0.2, 'w': 0.5, 'h': 0.5}
+        # Interior rect
+        r_in = app_mod._remap_norm_rect_to_crop({'x': 0.2, 'y': 0.3, 'w': 0.1, 'h': 0.1}, cb)
+        self.assertEqual(r_in, {'x': 0.2, 'y': 0.2, 'w': 0.2, 'h': 0.2})
+        # Partially clipped at left/top
+        r_lt = app_mod._remap_norm_rect_to_crop({'x': 0.05, 'y': 0.1, 'w': 0.1, 'h': 0.2}, cb)
+        self.assertEqual(r_lt, {'x': 0.0, 'y': 0.0, 'w': 0.1, 'h': 0.2})
+        # Partially clipped at right/bottom
+        r_rb = app_mod._remap_norm_rect_to_crop({'x': 0.55, 'y': 0.65, 'w': 0.2, 'h': 0.2}, cb)
+        self.assertEqual(r_rb, {'x': 0.9, 'y': 0.9, 'w': 0.1, 'h': 0.1})
+        # Completely outside
+        r_out = app_mod._remap_norm_rect_to_crop({'x': 0.8, 'y': 0.8, 'w': 0.05, 'h': 0.05}, cb)
+        self.assertEqual(r_out, {'x': 1.0, 'y': 1.0, 'w': 0.0, 'h': 0.0})
+
+        # Build a synthetic cropped PNG with lumbre:crop metadata
+        img = Image.new('RGB', (500, 600), (255, 255, 255))
+        info = PngImagePlugin.PngInfo()
+        info.add_text('lumbre:crop', '0.050000,0.050000,0.800000,0.800000')
+        buf = io.BytesIO()
+        img.save(buf, format='PNG', pnginfo=info)
+        cropped_png = buf.getvalue()
+        expected_cb = {'x': 0.05, 'y': 0.05, 'w': 0.8, 'h': 0.8}
+
+        tmp = tempfile.TemporaryDirectory(prefix='lector-crop-words-')
+        root = Path(tmp.name)
+        orig = (app_mod.DATA, app_mod.DB_PATH, app_mod.LIBRARY, app_mod.MEMORY_DIR, app_mod.NOTEBOOKS_DIR)
+        app_mod.DATA = root / 'data'
+        app_mod.DB_PATH = app_mod.DATA / 'library.sqlite3'
+        app_mod.LIBRARY = root / 'library'
+        app_mod.MEMORY_DIR = root / 'memory'
+        app_mod.NOTEBOOKS_DIR = root / 'notebooks'
+        app_mod.LIBRARY.mkdir(parents=True, exist_ok=True)
+        app_mod.initialize()
+        books.DEFAULT_PAGE_CACHE.clear()
+
+        pdf_file = app_mod.LIBRARY / 'crop_words.pdf'
+        pdf_file.write_bytes(self.pdf)
+        old_ts = time.time() - 10
+        os.utime(pdf_file, (old_ts, old_ts))
+        app_mod.refresh_library()
+
+        server = app_mod.ReusableThreadingHTTPServer(('127.0.0.1', 0), app_mod.Handler)
+        server.hub_mode = False
+        server.run_mode = 'hub-gui'
+        server.hub_url = ''
+        server.device_id = 'test-crop-words'
+        base = f'http://127.0.0.1:{server.server_port}'
+        thr = threading.Thread(target=server.serve_forever, daemon=True)
+        thr.start()
+        try:
+            with urllib.request.urlopen(base + '/books', timeout=5) as http_resp:
+                catalog = json.loads(http_resp.read())
+            book_id = next(b['id'] for b in catalog if b['id'] != 'demo')
+
+            with urllib.request.urlopen(f'{base}/books/{book_id}/page/1/words', timeout=15) as resp_full:
+                etag_full = resp_full.headers.get('ETag')
+                words_full = json.loads(resp_full.read())
+            self.assertNotIn('cropBox', words_full)
+            self.assertTrue(words_full['words'])
+
+            with mock.patch.object(books.DEFAULT_PAGE_CACHE, 'render_page', return_value=cropped_png):
+                with urllib.request.urlopen(f'{base}/books/{book_id}/page/1/words?crop=1', timeout=15) as resp_crop:
+                    etag_crop = resp_crop.headers.get('ETag')
+                    words_crop = json.loads(resp_crop.read())
+                with urllib.request.urlopen(f'{base}/books/{book_id}/page/1/locate?position=0&crop=1', timeout=15) as resp_loc:
+                    loc_crop = json.loads(resp_loc.read())
+
+            self.assertEqual(words_crop['cropBox'], expected_cb)
+            self.assertNotEqual(etag_full, etag_crop)
+            self.assertEqual(len(words_crop['words']), len(words_full['words']))
+            first_expected = app_mod._remap_norm_rect_to_crop(words_full['words'][0], expected_cb)
+            self.assertEqual(words_crop['words'][0]['x'], first_expected['x'])
+            self.assertEqual(words_crop['words'][0]['y'], first_expected['y'])
+            self.assertEqual(words_crop['words'][0]['w'], first_expected['w'])
+            self.assertEqual(words_crop['words'][0]['h'], first_expected['h'])
+
+            self.assertTrue(loc_crop['locatable'])
+            self.assertEqual(loc_crop['cropBox'], expected_cb)
+            self.assertEqual(loc_crop['imageSize'], {'width': 500, 'height': 600})
+            self.assertEqual(loc_crop['imageWidth'], 500)
+            self.assertEqual(loc_crop['imageHeight'], 600)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thr.join(timeout=2)
+            db_mod.close_all(app_mod.DB_PATH)
+            app_mod.read_book.cache_clear()
+            app_mod.book_pdf.cache_clear()
+            books.DEFAULT_PAGE_CACHE.clear()
+            app_mod.DATA, app_mod.DB_PATH, app_mod.LIBRARY, app_mod.MEMORY_DIR, app_mod.NOTEBOOKS_DIR = orig
+            tmp.cleanup()
+
 
 if __name__ == '__main__':
     unittest.main()

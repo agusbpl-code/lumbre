@@ -2269,8 +2269,13 @@ void Controller::toggleEinkMode() {
 void Controller::toggleAutocrop() {
     m_autocrop = !m_autocrop;
     readerSettings().setValue(QStringLiteral("autocrop"), m_autocrop);
+    m_pageWordsCache.clear();
+    m_inflightPageWords.clear();
     emit renderOptionsChanged();
+    emit pageWordsChanged();
     refreshCurrentPageUrl();
+    fetchVisiblePageWords();
+    requestHighlight(page(), m_position);
 }
 
 void Controller::setReadingTheme(const QString &theme) {
@@ -3504,8 +3509,9 @@ void Controller::requestHighlight(int page, int position) {
         m_highlightReply = nullptr;
         stale->abort();
     }
-    QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2/locate?position=%3")
-        .arg(QString::fromUtf8(QUrl::toPercentEncoding(m_bookId))).arg(page).arg(position)));
+    const QString cropQuery = m_autocrop ? QStringLiteral("&crop=1") : QString();
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2/locate?position=%3%4")
+        .arg(QString::fromUtf8(QUrl::toPercentEncoding(m_bookId))).arg(page).arg(position).arg(cropQuery)));
     QNetworkRequest request(url);
     request.setTransferTimeout(15000);
     request.setRawHeader("Origin", m_base.toString().toUtf8());
@@ -4148,18 +4154,20 @@ void Controller::fetchPageWords(int pageNum) {
     if (m_inflightPageWords.contains(targetPage))
         return;
     const QString book = m_bookId;
+    const bool crop = m_autocrop;
     m_inflightPageWords.insert(targetPage);
-    const QString path = QStringLiteral("/books/%1/page/%2/words")
+    const QString path = QStringLiteral("/books/%1/page/%2/words%3")
         .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)))
-        .arg(targetPage);
+        .arg(targetPage)
+        .arg(crop ? QStringLiteral("?crop=1") : QString());
     QNetworkRequest request(m_base.resolved(QUrl(path)));
     request.setTransferTimeout(15000);
     QNetworkReply *reply = m_network->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, book, targetPage] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book, targetPage, crop] {
         reply->deleteLater();
-        if (book == m_bookId)
+        if (book == m_bookId && crop == m_autocrop)
             m_inflightPageWords.remove(targetPage);
-        if (!m_ready || book != m_bookId)
+        if (!m_ready || book != m_bookId || crop != m_autocrop)
             return;
         if (reply->error() != QNetworkReply::NoError)
             return;

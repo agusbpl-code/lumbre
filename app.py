@@ -438,6 +438,28 @@ def provider(name, auth=None):
     raise ValueError(f'Proveedor desconocido: {canonical}.')
 
 
+def _remap_norm_rect_to_crop(rect_dict, cb):
+    """Remap a normalized {x, y, w, h} rect from full-page space into cropped-page space."""
+    cx = float(cb['x'])
+    cy = float(cb['y'])
+    cw = float(cb['w'])
+    ch = float(cb['h'])
+    x = float(rect_dict['x'])
+    y = float(rect_dict['y'])
+    w = float(rect_dict['w'])
+    h = float(rect_dict['h'])
+    x0 = max(0.0, min(1.0, (x - cx) / cw))
+    y0 = max(0.0, min(1.0, (y - cy) / ch))
+    x1 = max(0.0, min(1.0, (x + w - cx) / cw))
+    y1 = max(0.0, min(1.0, (y + h - cy) / ch))
+    return {
+        'x': round(x0, 6),
+        'y': round(y0, 6),
+        'w': round(max(0.0, x1 - x0), 6),
+        'h': round(max(0.0, y1 - y0), 6),
+    }
+
+
 def _normalize_page_words(source, page_num, identifier):
     norm_fn = getattr(books_mod, 'page_words_normalized', None)
     if callable(norm_fn):
@@ -2071,9 +2093,24 @@ class Handler(BaseHTTPRequestHandler):
                 pdf_source = _book_pdf_source_or_none(identifier)
                 if pdf_source is None:
                     return self.output({'error': 'No se encontró el PDF del libro.'}, status=404)
+                crop = (query.get('crop') == ['1'])
                 payload = _normalize_page_words(pdf_source, page_num, identifier)
+                if crop:
+                    png = books_mod.DEFAULT_PAGE_CACHE.render_page(
+                        identifier, lambda: pdf_source, page_num, dpi=1500, fmt='rgb', crop=True
+                    )
+                    cb = books_mod.png_crop_box(png)
+                    if cb is not None:
+                        remapped_words = []
+                        for w in payload.get('words', []):
+                            nr = _remap_norm_rect_to_crop(w, cb)
+                            item = dict(w)
+                            item.update(nr)
+                            remapped_words.append(item)
+                        payload = dict(payload, words=remapped_words, cropBox=cb)
                 body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                etag = f'"{hashlib.sha256(body).hexdigest()[:16]}"'
+                etag_src = (b'crop:1\n' if crop else b'crop:0\n') + body
+                etag = f'"{hashlib.sha256(etag_src).hexdigest()[:16]}"'
                 cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
                 if _etag_matches(self.headers.get('If-None-Match'), etag):
                     return self.output(b'', 'application/json; charset=utf-8', status=304, headers=cache_headers)
@@ -2082,6 +2119,7 @@ class Handler(BaseHTTPRequestHandler):
             locate_match = _RE_LOCATE.fullmatch(path)
             if locate_match:
                 identifier, page = locate_match.groups()
+                crop = (query.get('crop') == ['1'])
                 try:
                     position = int(query.get('position', ['-1'])[0])
                 except (TypeError, ValueError):
@@ -2090,7 +2128,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 <= position < len(book['parts']):
                     raise ValueError('Posición de fragmento inválida.')
                 part = book['parts'][position]
-                location = book_fragment_location(book_pdf_source(identifier), part['page'], part['text'], book_id=identifier)
+                pdf_source = book_pdf_source(identifier)
+                location = book_fragment_location(pdf_source, part['page'], part['text'], book_id=identifier)
                 if location is None:
                     return self.output({'locatable': False})
                 payload = dict(location, locatable=True)
@@ -2110,6 +2149,45 @@ class Handler(BaseHTTPRequestHandler):
                     payload['rects'] = [dict(payload['rect'])]
                 if 'normRects' not in payload:
                     payload['normRects'] = []
+                if crop:
+                    png = books_mod.DEFAULT_PAGE_CACHE.render_page(
+                        identifier, lambda: pdf_source, part['page'], dpi=1500, fmt='rgb', crop=True
+                    )
+                    cb = books_mod.png_crop_box(png)
+                    if cb is not None:
+                        img_w, img_h = books_mod.png_size(png)
+                        remapped_norm = [_remap_norm_rect_to_crop(nr, cb) for nr in payload['normRects']]
+                        remapped_rects = [
+                            {
+                                'x': nr['x'] * img_w,
+                                'y': nr['y'] * img_h,
+                                'width': nr['w'] * img_w,
+                                'height': nr['h'] * img_h,
+                            }
+                            for nr in remapped_norm
+                        ]
+                        payload['normRects'] = remapped_norm
+                        payload['rects'] = remapped_rects
+                        payload['imageWidth'] = img_w
+                        payload['imageHeight'] = img_h
+                        payload['imageSize'] = {'width': img_w, 'height': img_h}
+                        payload['cropBox'] = cb
+                        if remapped_rects:
+                            ux0 = min(r['x'] for r in remapped_rects)
+                            uy0 = min(r['y'] for r in remapped_rects)
+                            ux1 = max(r['x'] + r['width'] for r in remapped_rects)
+                            uy1 = max(r['y'] + r['height'] for r in remapped_rects)
+                            union_box = {
+                                'x': ux0,
+                                'y': uy0,
+                                'width': max(0.0, ux1 - ux0),
+                                'height': max(0.0, uy1 - uy0),
+                            }
+                            payload['x'] = union_box['x']
+                            payload['y'] = union_box['y']
+                            payload['width'] = union_box['width']
+                            payload['height'] = union_box['height']
+                            payload['rect'] = union_box
                 return self.output(payload)
 
             return self.output({'error': 'Ruta desconocida.'}, status=404)

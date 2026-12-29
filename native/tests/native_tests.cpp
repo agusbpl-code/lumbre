@@ -2911,7 +2911,7 @@ private slots:
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scrubEnd.toPoint());
         QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 2, 3000);
 
-        // Verify highlight strips use translucent accent color (NOT opaque grey).
+        // Verify read-aloud guide uses subtle neutral wash + accent reading rail (distinct from highlights).
         QTRY_VERIFY_WITH_TIMEOUT(controller.highlight().contains(QStringLiteral("normRects")), 3000);
         QTRY_VERIFY_WITH_TIMEOUT(window->property("highlightStripsModel").toList().size() == 2, 3000);
         auto *hlOverlay = item(window->contentItem(), QStringLiteral("highlightOverlay"));
@@ -2920,13 +2920,16 @@ private slots:
         QQuickItem *stripItem = nullptr;
         QTRY_VERIFY_WITH_TIMEOUT((stripItem = item(hlOverlay, QStringLiteral("highlightStrip"))) != nullptr, 3000);
         const QColor stripColor = stripItem->property("color").value<QColor>();
-        QVERIFY2(stripColor.alphaF() > 0.05 && stripColor.alphaF() < 0.5,
-                 qPrintable(QStringLiteral("Expected translucent highlight alpha, got %1").arg(stripColor.alphaF())));
-        const QColor accent = theme.property("accent").value<QColor>();
-        QVERIFY(qAbs(stripColor.red() - accent.red()) <= 2);
-        QVERIFY(qAbs(stripColor.green() - accent.green()) <= 2);
-        QVERIFY(qAbs(stripColor.blue() - accent.blue()) <= 2);
+        QVERIFY2(stripColor.alphaF() > 0.03 && stripColor.alphaF() < 0.25,
+                 qPrintable(QStringLiteral("Expected subtle neutral reading wash alpha, got %1").arg(stripColor.alphaF())));
         QCOMPARE(stripItem->property("border").value<QObject *>()->property("width").toInt(), 0);
+        auto *readingRail = item(hlOverlay, QStringLiteral("pdfReadingRail"));
+        QVERIFY(readingRail);
+        const QColor railColor = readingRail->property("color").value<QColor>();
+        const QColor accent = theme.property("accent").value<QColor>();
+        QVERIFY(qAbs(railColor.red() - accent.red()) <= 2);
+        QVERIFY(qAbs(railColor.green() - accent.green()) <= 2);
+        QVERIFY(qAbs(railColor.blue() - accent.blue()) <= 2);
 
         // Library dialog opens with Ctrl+L, filters, closes with Escape restoring prior focus,
         // and clicking a book card switches backend.bookId before closing.

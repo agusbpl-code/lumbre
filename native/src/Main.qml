@@ -307,6 +307,39 @@ ApplicationWindow {
         return { x0: x0, y0: y0, x1: x1, y1: y1, line: lineVal, block: blockVal, text: String(w.text || "") };
     }
 
+    function uncropNormRect(r, cb) {
+        if (!cb || !(Number(cb.w) > 0) || !(Number(cb.h) > 0))
+            return { x: Number(r.x || 0), y: Number(r.y || 0), w: Number(r.w || 0), h: Number(r.h || 0) };
+        const cx = Number(cb.x || 0);
+        const cy = Number(cb.y || 0);
+        const cw = Number(cb.w);
+        const ch = Number(cb.h);
+        return {
+            x: cx + Number(r.x || 0) * cw,
+            y: cy + Number(r.y || 0) * ch,
+            w: Number(r.w || 0) * cw,
+            h: Number(r.h || 0) * ch
+        };
+    }
+
+    function cropNormRect(r, cb) {
+        if (!cb || !(Number(cb.w) > 0) || !(Number(cb.h) > 0))
+            return { x: Number(r.x || 0), y: Number(r.y || 0), w: Number(r.w || 0), h: Number(r.h || 0) };
+        const cx = Number(cb.x || 0);
+        const cy = Number(cb.y || 0);
+        const cw = Number(cb.w);
+        const ch = Number(cb.h);
+        const rx = Number(r.x || 0);
+        const ry = Number(r.y || 0);
+        const rw = Number(r.w || 0);
+        const rh = Number(r.h || 0);
+        const x0 = Math.max(0, Math.min(1, (rx - cx) / cw));
+        const y0 = Math.max(0, Math.min(1, (ry - cy) / ch));
+        const x1 = Math.max(x0, Math.min(1, (rx + rw - cx) / cw));
+        const y1 = Math.max(y0, Math.min(1, (ry + rh - cy) / ch));
+        return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    }
+
     function updateVimWordSelection() {
         if (!view.showingPdf || win.vimWordAnchor < 0 || win.vimWordCursor < 0)
             return;
@@ -381,15 +414,23 @@ ApplicationWindow {
                    : (pageImage.sourceSize.width > 0 ? Number(pageImage.sourceSize.width) : pw);
         const imgH = (layout.imageSize && layout.imageSize.height > 0) ? Number(layout.imageSize.height)
                    : (pageImage.sourceSize.height > 0 ? Number(pageImage.sourceSize.height) : ph);
+        const cb = (layout && layout.cropBox && Number(layout.cropBox.w) > 0 && Number(layout.cropBox.h) > 0)
+            ? layout.cropBox : null;
+        const savedNormRects = cb
+            ? normRects.map(function(nr) { return win.uncropNormRect(nr, cb); })
+            : normRects;
+        const savedUnion = cb
+            ? win.uncropNormRect({ x: unionX0, y: unionY0, w: unionX1 - unionX0, h: unionY1 - unionY0 }, cb)
+            : { x: unionX0, y: unionY0, w: unionX1 - unionX0, h: unionY1 - unionY0 };
         const rectObj = {
             locatable: true,
-            x: unionX0 * imgW,
-            y: unionY0 * imgH,
-            width: Math.max(1, (unionX1 - unionX0) * imgW),
-            height: Math.max(1, (unionY1 - unionY0) * imgH),
+            x: savedUnion.x * imgW,
+            y: savedUnion.y * imgH,
+            width: Math.max(1, savedUnion.w * imgW),
+            height: Math.max(1, savedUnion.h * imgH),
             imageWidth: imgW,
             imageHeight: imgH,
-            normRects: normRects
+            normRects: savedNormRects
         };
         win.pdfSelectedPage = pg;
         win.pdfSelectedRects = scaledRects;
@@ -446,6 +487,14 @@ ApplicationWindow {
         }
         win.vimWordCursor = idx;
         win.updateVimWordSelection();
+        const pw = pageImage.paintedWidth > 0 ? pageImage.paintedWidth : pageImage.width;
+        const ph = pageImage.paintedHeight > 0 ? pageImage.paintedHeight : pageImage.height;
+        const w = win.normalizedPdfWord(words[idx], lw, lh);
+        const wordY = view.pageMargin + pageImage.y + w.y0 * ph;
+        if (wordY < view.contentY + 24)
+            view.smoothScrollTo(Math.max(0, wordY - 40));
+        else if (wordY + (w.y1 - w.y0) * ph > view.contentY + view.height - 40)
+            view.smoothScrollTo(Math.max(0, wordY - Math.round(view.height * 0.6)));
     }
 
     function toggleVisualMode() {
@@ -455,20 +504,37 @@ ApplicationWindow {
             win.visualMode = false;
             win.vimWordAnchor = -1;
             win.vimWordCursor = -1;
+            if (!view.showingPdf && fragment.selectedText.length > 0)
+                fragment.deselect();
         } else {
+            win.visualMode = true;
             win.visualAnchor = backend.position;
             win.visualEnd = backend.position;
             const pg = win.currentPdfWordsPage();
             const layout = view.showingPdf ? backend.pageWordsFor(pg) : null;
             if (layout && layout.words && layout.words.length > 0) {
-                win.vimWordAnchor = 0;
-                win.vimWordCursor = 0;
+                const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
+                const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
+                const ph = pageImage.paintedHeight > 0 ? pageImage.paintedHeight : pageImage.height;
+                let startWord = 0;
+                for (let i = 0; i < layout.words.length; ++i) {
+                    const nw = win.normalizedPdfWord(layout.words[i], lw, lh);
+                    if (nw.y0 * ph + view.pageMargin + pageImage.y >= view.contentY + 12) {
+                        startWord = i;
+                        break;
+                    }
+                }
+                win.vimWordAnchor = startWord;
+                win.vimWordCursor = startWord;
                 win.updateVimWordSelection();
             } else {
                 win.vimWordAnchor = -1;
                 win.vimWordCursor = -1;
+                if (!view.showingPdf && backend.activeFragmentStart >= 0 && backend.activeFragmentEnd > backend.activeFragmentStart) {
+                    fragment.select(Math.max(0, backend.activeFragmentStart),
+                                    Math.min(fragment.length, backend.activeFragmentEnd));
+                }
             }
-            win.visualMode = true;
         }
         if (commandPaletteDialog.opened)
             win.rebuildCommandCache();
@@ -478,6 +544,17 @@ ApplicationWindow {
         if (!win.visualMode || backend.size <= 0)
             return;
         win.visualEnd = Math.max(0, Math.min(backend.size - 1, win.visualEnd + delta));
+        if (!view.showingPdf && fragment.length > 0) {
+            const snippet = backend.rangeText(win.visualRangeStart(), win.visualRangeEnd()).trim();
+            if (snippet.length > 0) {
+                const plain = fragment.getText(0, fragment.length);
+                const idx = plain.indexOf(snippet.slice(0, Math.min(snippet.length, 48)));
+                if (idx >= 0) {
+                    const endIdx = Math.min(fragment.length, idx + snippet.length);
+                    fragment.select(idx, endIdx);
+                }
+            }
+        }
     }
 
     function commitVisualHighlightWithColor(color) {
@@ -566,7 +643,7 @@ ApplicationWindow {
     }
 
     function readingHighlightBg() {
-        return win.blendHex(win.readingBgColor(), theme.accent, backend.readingTheme === "dark" ? 0.30 : 0.24);
+        return win.blendHex(win.readingBgColor(), win.readingTextColor(), backend.readingTheme === "dark" ? 0.11 : 0.07);
     }
 
     function closeSelectionBar(clearNativeSelection) {
@@ -831,15 +908,23 @@ ApplicationWindow {
                    : (pageImage.sourceSize.width > 0 ? Number(pageImage.sourceSize.width) : targetW);
         const imgH = (layout.imageSize && layout.imageSize.height > 0) ? Number(layout.imageSize.height)
                    : (pageImage.sourceSize.height > 0 ? Number(pageImage.sourceSize.height) : targetH);
+        const cb = (layout && layout.cropBox && Number(layout.cropBox.w) > 0 && Number(layout.cropBox.h) > 0)
+            ? layout.cropBox : null;
+        const savedNormRects = cb
+            ? normRects.map(function(nr) { return win.uncropNormRect(nr, cb); })
+            : normRects;
+        const savedUnion = cb
+            ? win.uncropNormRect({ x: unionX0, y: unionY0, w: unionX1 - unionX0, h: unionY1 - unionY0 }, cb)
+            : { x: unionX0, y: unionY0, w: unionX1 - unionX0, h: unionY1 - unionY0 };
         const rectObj = {
             locatable: true,
-            x: unionX0 * imgW,
-            y: unionY0 * imgH,
-            width: Math.max(1, (unionX1 - unionX0) * imgW),
-            height: Math.max(1, (unionY1 - unionY0) * imgH),
+            x: savedUnion.x * imgW,
+            y: savedUnion.y * imgH,
+            width: Math.max(1, savedUnion.w * imgW),
+            height: Math.max(1, savedUnion.h * imgH),
             imageWidth: imgW,
             imageHeight: imgH,
-            normRects: normRects
+            normRects: savedNormRects
         };
         return {
             quote: tokens.join(" ").replace(/\s+/g, " ").trim(),
@@ -1049,6 +1134,9 @@ ApplicationWindow {
             return [];
         const padX = targetImg.x + (targetImg.width - pw) * 0.5;
         const padY = targetImg.y;
+        const layout = backend.pageWordsFor(pageNum);
+        const cb = (backend.autocrop && layout && layout.cropBox && Number(layout.cropBox.w) > 0 && Number(layout.cropBox.h) > 0)
+            ? layout.cropBox : null;
         const items = backend.annotations || [];
         const result = [];
         for (let i = 0; i < items.length; ++i) {
@@ -1087,20 +1175,34 @@ ApplicationWindow {
                 let sx = 0, sy = 0, sw = 0, sh = 0;
                 const isNorm = rawList.normalized || (r.w !== undefined && r.h !== undefined && !(r.imageWidth > 0));
                 if (isNorm) {
-                    const nw = r.w !== undefined ? Number(r.w) : Number(r.width || 0);
-                    const nh = r.h !== undefined ? Number(r.h) : Number(r.height || 0);
-                    sx = padX + Number(r.x || 0) * pw;
-                    sy = padY + Number(r.y || 0) * ph;
-                    sw = nw * pw;
-                    sh = nh * ph;
+                    let nr = {
+                        x: Number(r.x || 0),
+                        y: Number(r.y || 0),
+                        w: r.w !== undefined ? Number(r.w) : Number(r.width || 0),
+                        h: r.h !== undefined ? Number(r.h) : Number(r.height || 0)
+                    };
+                    if (cb)
+                        nr = win.cropNormRect(nr, cb);
+                    sx = padX + nr.x * pw;
+                    sy = padY + nr.y * ph;
+                    sw = nr.w * pw;
+                    sh = nr.h * ph;
                 } else {
                     const rw = r.imageWidth > 0 ? Number(r.imageWidth) : imgW;
                     const rh = r.imageHeight > 0 ? Number(r.imageHeight) : imgH;
                     if (rw <= 0 || rh <= 0) continue;
-                    sx = padX + (Number(r.x || 0) / rw) * pw;
-                    sy = padY + (Number(r.y || 0) / rh) * ph;
-                    sw = (Number(r.width || 0) / rw) * pw;
-                    sh = (Number(r.height || 0) / rh) * ph;
+                    let nr = {
+                        x: Number(r.x || 0) / rw,
+                        y: Number(r.y || 0) / rh,
+                        w: Number(r.width || 0) / rw,
+                        h: Number(r.height || 0) / rh
+                    };
+                    if (cb)
+                        nr = win.cropNormRect(nr, cb);
+                    sx = padX + nr.x * pw;
+                    sy = padY + nr.y * ph;
+                    sw = nr.w * pw;
+                    sh = nr.h * ph;
                 }
                 if (sw <= 0 || sh <= 0) continue;
                 annStrips.push({
@@ -2285,7 +2387,7 @@ ApplicationWindow {
                         }
                     }
                     onSelectedTextChanged: {
-                        if (view.showingPdf)
+                        if (view.showingPdf || win.visualMode)
                             return;
                         const trimmed = selectedText.replace(/\u2029+/g, " ").replace(/\s+/g, " ").trim();
                         if (trimmed.length > 0) {
@@ -2379,6 +2481,8 @@ ApplicationWindow {
                         Repeater {
                             model: {
                                 const _anns = backend.annotations;
+                                const _crop = backend.autocrop;
+                                const _pwWords = backend.pageWords;
                                 const _pw = pageImage.paintedWidth;
                                 const _ph = pageImage.paintedHeight;
                                 const _w = pageImage.width;
@@ -2433,9 +2537,48 @@ ApplicationWindow {
                                 width: modelData.width
                                 height: modelData.height
                                 radius: 2
-                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.28)
-                                border.width: 0
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, win.visualMode ? 0.34 : 0.26)
+                                border.width: win.visualMode ? 1 : 0
+                                border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.72)
                             }
+                        }
+
+                        // Crisp vertical caret in PDF Visual mode
+                        Rectangle {
+                            id: vimVisualCaret
+                            objectName: "vimVisualCaret"
+                            z: 3
+                            visible: win.visualMode && view.showingPdf && win.vimWordCursor >= 0 && geom.valid
+                            readonly property var geom: {
+                                if (!win.visualMode || !view.showingPdf || win.vimWordCursor < 0)
+                                    return { valid: false, x: 0, y: 0, h: 16 };
+                                const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
+                                const layout = backend.pageWordsFor(pg);
+                                const words = (layout && layout.words) ? layout.words : [];
+                                if (!words.length)
+                                    return { valid: false, x: 0, y: 0, h: 16 };
+                                const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
+                                const lh = (layout && layout.height > 0) ? Number(layout.height) : 0;
+                                const pw = pageImage.paintedWidth > 0 ? pageImage.paintedWidth : pageImage.width;
+                                const ph = pageImage.paintedHeight > 0 ? pageImage.paintedHeight : pageImage.height;
+                                const padX = pageImage.x + (pageImage.width - pw) * 0.5;
+                                const padY = pageImage.y;
+                                const idx = Math.max(0, Math.min(words.length - 1, win.vimWordCursor));
+                                const w = win.normalizedPdfWord(words[idx], lw, lh);
+                                const xPos = win.vimWordCursor >= win.vimWordAnchor ? w.x1 : w.x0;
+                                return {
+                                    valid: true,
+                                    x: padX + xPos * pw,
+                                    y: padY + w.y0 * ph,
+                                    h: Math.max(10, (w.y1 - w.y0) * ph)
+                                };
+                            }
+                            x: geom.x
+                            y: geom.y
+                            width: 2
+                            height: geom.h
+                            radius: 1
+                            color: theme.accent
                         }
 
                         MouseArea {
@@ -2589,6 +2732,8 @@ ApplicationWindow {
                         Repeater {
                             model: {
                                 const _anns = backend.annotations;
+                                const _crop = backend.autocrop;
+                                const _pwWords = backend.pageWords;
                                 const _pw = pageImageRight.paintedWidth;
                                 const _ph = pageImageRight.paintedHeight;
                                 const _w = pageImageRight.width;
@@ -2645,8 +2790,9 @@ ApplicationWindow {
                                 width: modelData.width
                                 height: modelData.height
                                 radius: 2
-                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.28)
-                                border.width: 0
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, win.visualMode ? 0.34 : 0.26)
+                                border.width: win.visualMode ? 1 : 0
+                                border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.72)
                             }
                         }
 
@@ -2759,38 +2905,49 @@ ApplicationWindow {
                     }
                 }
 
-                Label {
-                    objectName: "page"
-                    Layout.fillWidth: true
-                    visible: !win.focusMode && backend.size > 0
-                    text: {
-                        const pct = backend.size > 0 ? Math.round(((backend.position + 1) / backend.size) * 100) : 0;
-                        let s = qsTr("Página %1 de %2 · %3% · Fragmento %4 de %5")
-                                .arg(backend.page)
-                                .arg(backend.pages)
-                                .arg(pct)
-                                .arg(backend.position + 1)
-                                .arg(backend.size);
-                        const ch = win.currentChapterTitle();
-                        if (ch.length > 0)
-                            s += " · " + ch;
-                        const eta = win.estimatedMinutesLeft();
-                        if (eta > 0)
-                            s += qsTr(" · ~%1 min").arg(eta);
-                        return s;
-                    }
-                    color: backend.readingTheme === "sepia" ? "#6b5a42"
-                         : (backend.readingTheme === "paper" ? "#5a5a55" : (theme.colors.muted || theme.foreground))
-                }
             }
 
-            // Resaltado del pasaje que se está leyendo sobre la página PDF.
-            // Vive en coordenadas de contenido del Flickable, por eso se mueve
-            // con el desplazamiento y el recorte del viewport.
+            // Indicador discreto de lectura activa en EPUB/Reflow (riel vertical).
+            Rectangle {
+                id: epubReadingRail
+                objectName: "epubReadingRail"
+                visible: !view.showingPdf && backend.size > 0 && backend.activeFragmentStart >= 0 && fragment.length > 0
+                readonly property rect activeRect: {
+                    const _s = backend.activeFragmentStart;
+                    const _e = backend.activeFragmentEnd;
+                    const _p = backend.activeFragmentDocPos;
+                    const _w = fragment.width;
+                    const _h = fragment.height;
+                    if (!visible)
+                        return Qt.rect(0, 0, 0, 16);
+                    const docPos = Math.max(0, Math.min(fragment.length, _p));
+                    return fragment.positionToRectangle(docPos);
+                }
+                x: Math.max(4, reading.x + fragment.x - 10)
+                y: reading.y + fragment.y + activeRect.y + 2
+                width: 3
+                height: Math.max(16, activeRect.height - 4)
+                radius: 1.5
+                color: theme.accent
+            }
+
+            // Guía de lectura en voz alta sobre la página PDF (fondo neutro muy sutil
+            // + línea inferior de acento + riel vertical, distinta de los resaltados).
             Item {
                 id: highlightOverlay
                 objectName: "highlightOverlay"
                 visible: win.highlightStripsModel.length > 0
+
+                Rectangle {
+                    id: pdfReadingRail
+                    objectName: "pdfReadingRail"
+                    x: -8
+                    y: 0
+                    width: 3
+                    height: parent.height
+                    radius: 1.5
+                    color: theme.accent
+                }
 
                 Repeater {
                     model: win.highlightStripsModel
@@ -2801,9 +2958,17 @@ ApplicationWindow {
                         y: modelData.y
                         width: modelData.width
                         height: modelData.height
-                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22)
+                        color: Qt.rgba(0.12, 0.14, 0.18, 0.08)
                         border.width: 0
                         radius: 2
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: 1.5
+                            color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.55)
+                        }
                     }
                 }
             }
@@ -3229,47 +3394,50 @@ ApplicationWindow {
                 visible: win.visualMode && backend.size > 0
                 anchors.bottom: parent.bottom
                 anchors.horizontalCenter: parent.horizontalCenter
-                anchors.bottomMargin: 12
+                anchors.bottomMargin: 10
                 z: 10
-                radius: 12
-                color: theme.colors.selection || theme.background
+                radius: 8
+                color: theme.colors.lighter_background || theme.background
                 border.color: theme.accent
                 border.width: 1
-                readonly property int maxBannerWidth: Math.max(120, parent.width - 24)
-                implicitWidth: Math.min(maxBannerWidth, Math.max(visualModeLabel.implicitWidth, visualModePreview.implicitWidth) + 24)
-                implicitHeight: visualModeCol.implicitHeight + 12
+                readonly property int maxBannerWidth: Math.max(180, parent.width - 24)
+                implicitWidth: Math.min(maxBannerWidth, visualModeRow.implicitWidth + 20)
+                implicitHeight: 32
                 width: implicitWidth
 
-                ColumnLayout {
-                    id: visualModeCol
-                    anchors.centerIn: parent
-                    width: Math.max(0, parent.width - 24)
-                    spacing: 2
+                RowLayout {
+                    id: visualModeRow
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    spacing: 8
 
                     Label {
-                        id: visualModeLabel
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        elide: Text.ElideRight
-                        text: qsTr("Selección #%1–#%2 · Y guardar · Esc cancelar")
-                              .arg(win.visualRangeStart() + 1)
-                              .arg(win.visualRangeEnd() + 1)
-                        color: theme.accent
+                        text: "VISUAL"
+                        font.family: "monospace"
                         font.bold: true
-                        font.pixelSize: 12
+                        font.pixelSize: 10
+                        color: theme.accent
                     }
 
                     Label {
                         id: visualModePreview
                         objectName: "visualModePreview"
                         Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
+                        Layout.minimumWidth: 0
                         elide: Text.ElideMiddle
                         visible: text.length > 0
                         text: win.visualMode ? win.visualPreviewText() : ""
                         color: theme.foreground
-                        opacity: 0.88
+                        opacity: 0.85
                         font.pixelSize: 11
+                    }
+
+                    Label {
+                        text: qsTr("1–5 color · y · a nota · Esc")
+                        color: theme.foreground
+                        opacity: 0.65
+                        font.pixelSize: 10
                     }
                 }
             }
@@ -4266,6 +4434,7 @@ ApplicationWindow {
                     Rectangle {
                         id: vimModeIndicator
                         objectName: "vimModeIndicator"
+                        visible: !win.visualMode
                         Layout.alignment: Qt.AlignVCenter
                         implicitWidth: vimModeLabelText.implicitWidth + 14
                         implicitHeight: 24

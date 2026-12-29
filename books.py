@@ -1416,29 +1416,68 @@ PDF_WORKER = PdfWorkerClient()
 atexit.register(PDF_WORKER.close)
 
 
+def png_crop_box(png_bytes):
+    """Return {'x': cx, 'y': cy, 'w': cw, 'h': ch} from a PNG lumbre:crop tEXt chunk, or None."""
+    if not png_bytes or len(png_bytes) < 8 or png_bytes[:8] != b'\x89PNG\r\n\x1a\n':
+        return None
+    offset = 8
+    total = len(png_bytes)
+    prefix = b'lumbre:crop\x00'
+    while offset + 12 <= total:
+        length = struct.unpack_from('>I', png_bytes, offset)[0]
+        chunk_type = png_bytes[offset + 4:offset + 8]
+        data_start = offset + 8
+        data_end = data_start + length
+        if data_end + 4 > total:
+            return None
+        if chunk_type == b'tEXt' and png_bytes[data_start:data_end].startswith(prefix):
+            raw_val = png_bytes[data_start + len(prefix):data_end].decode('latin-1', errors='replace')
+            parts = raw_val.split(',')
+            if len(parts) != 4:
+                return None
+            try:
+                cx, cy, cw, ch = (float(p.strip()) for p in parts)
+            except ValueError:
+                return None
+            if 0.0 <= cx < 1.0 and 0.0 <= cy < 1.0 and 0.0 < cw <= 1.0 and 0.0 < ch <= 1.0:
+                return {'x': cx, 'y': cy, 'w': cw, 'h': ch}
+            return None
+        if chunk_type in (b'IDAT', b'IEND'):
+            return None
+        offset = data_end + 4
+    return None
+
+
 def postprocess_png(png_bytes, fmt='rgb', crop=False):
     """Fallback autocrop & E-Ink quantization (8-bit or 4-bit 16-level gray) using Pillow."""
     norm_fmt = normalize_render_format(fmt)
     if norm_fmt == 'rgb' and not crop:
         return png_bytes
     try:
-        from PIL import Image
+        from PIL import Image, PngImagePlugin
     except ImportError:
         return png_bytes
     with Image.open(io.BytesIO(png_bytes)) as img:
+        pnginfo = None
         if crop:
             gray = img.convert('L')
             # Threshold white margins (< 245 is ink)
             mask = gray.point(lambda p: 255 if p < 245 else 0)
             bbox = mask.getbbox()
             if bbox:
-                w, h = img.size
+                orig_w, orig_h = img.size
                 x0 = max(0, bbox[0] - 12)
                 y0 = max(0, bbox[1] - 12)
-                x1 = min(w, bbox[2] + 12)
-                y1 = min(h, bbox[3] + 12)
-                if (x1 - x0) >= int(w * 0.3) and (y1 - y0) >= int(h * 0.3):
-                    img = img.crop((x0, y0, x1, y1))
+                x1 = min(orig_w, bbox[2] + 12)
+                y1 = min(orig_h, bbox[3] + 12)
+                if (x1 - x0) >= int(orig_w * 0.3) and (y1 - y0) >= int(orig_h * 0.3):
+                    if x0 > 0 or y0 > 0 or x1 < orig_w or y1 < orig_h:
+                        img = img.crop((x0, y0, x1, y1))
+                        pnginfo = PngImagePlugin.PngInfo()
+                        pnginfo.add_text(
+                            'lumbre:crop',
+                            f'{x0/orig_w:.6f},{y0/orig_h:.6f},{(x1-x0)/orig_w:.6f},{(y1-y0)/orig_h:.6f}',
+                        )
         if norm_fmt == 'eink8':
             img = img.convert('L')
         elif norm_fmt == 'eink4':
@@ -1446,7 +1485,10 @@ def postprocess_png(png_bytes, fmt='rgb', crop=False):
             img = img.convert('L').point(lambda p: ((p + 8) // 17) * 17)
             img = img.convert('P', palette=Image.Palette.ADAPTIVE, colors=16)
         buf = io.BytesIO()
-        img.save(buf, format='PNG', optimize=False, compress_level=3)
+        save_kwargs = {'format': 'PNG', 'optimize': False, 'compress_level': 3}
+        if pnginfo is not None:
+            save_kwargs['pnginfo'] = pnginfo
+        img.save(buf, **save_kwargs)
         return buf.getvalue()
 
 

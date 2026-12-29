@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -240,12 +242,28 @@ CropBox detectCropBox(const PixelView &img) {
     return {x0, y0, x1, y1};
 }
 
+std::string formatCropText(const CropBox &box, int fullW, int fullH) {
+    if (fullW <= 0 || fullH <= 0) {
+        return {};
+    }
+    if (box.x0 <= 0 && box.y0 <= 0 && box.x1 >= fullW && box.y1 >= fullH) {
+        return {};
+    }
+    const double cx = static_cast<double>(box.x0) / static_cast<double>(fullW);
+    const double cy = static_cast<double>(box.y0) / static_cast<double>(fullH);
+    const double cw = static_cast<double>(box.x1 - box.x0) / static_cast<double>(fullW);
+    const double ch = static_cast<double>(box.y1 - box.y0) / static_cast<double>(fullH);
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%.6f,%.6f,%.6f,%.6f", cx, cy, cw, ch);
+    return std::string(buf);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
 bool writePngRows(const uint8_t *base, std::ptrdiff_t bpr, PixelFormat fmt, const CropBox &box,
                   int outW, int outH, bool isEink4, bool isEink8, std::vector<uint8_t> &out,
-                  uint8_t *rowBuf, std::size_t rowBytes) {
+                  uint8_t *rowBuf, std::size_t rowBytes, char *cropTextMut) {
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png_ptr) return false;
     png_infop info_ptr = png_create_info_struct(png_ptr);
@@ -274,6 +292,17 @@ bool writePngRows(const uint8_t *base, std::ptrdiff_t bpr, PixelFormat fmt, cons
     png_set_IHDR(png_ptr, info_ptr, static_cast<png_uint_32>(outW), static_cast<png_uint_32>(outH),
                  bit_depth, color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                  PNG_FILTER_TYPE_DEFAULT);
+    if (cropTextMut && cropTextMut[0] != '\0') {
+        static const char kCropKey[] = "lumbre:crop";
+        char keyBuf[sizeof(kCropKey)];
+        std::memcpy(keyBuf, kCropKey, sizeof(kCropKey));
+        png_text textChunk{};
+        textChunk.compression = PNG_TEXT_COMPRESSION_NONE;
+        textChunk.key = keyBuf;
+        textChunk.text = cropTextMut;
+        textChunk.text_length = std::strlen(cropTextMut);
+        png_set_text(png_ptr, info_ptr, &textChunk, 1);
+    }
     png_write_info(png_ptr, info_ptr);
 
     for (int y = 0; y < outH; ++y) {
@@ -346,7 +375,7 @@ bool writePngRows(const uint8_t *base, std::ptrdiff_t bpr, PixelFormat fmt, cons
 }
 
 bool encodePng(const PixelView &img, const CropBox &box, const std::string &mode,
-               std::vector<uint8_t> &out) {
+               std::vector<uint8_t> &out, const std::string &cropText = std::string()) {
     const int imgW = img.width;
     const int imgH = img.height;
     if (imgW <= 0 || imgH <= 0) {
@@ -384,8 +413,9 @@ bool encodePng(const PixelView &img, const CropBox &box, const std::string &mode
     out.clear();
     out.reserve(static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH) / (isEink4 ? 4 : 2));
 
+    std::string cropTextCopy = cropText;
     return writePngRows(base, bpr, fmt, box, outW, outH, isEink4, isEink8, out, rowBuf.data(),
-                        rowBytes);
+                        rowBytes, cropTextCopy.empty() ? nullptr : &cropTextCopy[0]);
 }
 
 #ifdef LUMBRE_HAVE_MUPDF
@@ -633,7 +663,8 @@ MuPdfStatus renderWithMuPdf(MuPdfDocCache &cache, const std::string &path, int p
         view.bytesPerRow = stride;
         view.format = (n == 1) ? PixelFormat::Gray8 : PixelFormat::Rgb24;
         const CropBox box = crop ? detectCropBox(view) : CropBox{0, 0, w, h};
-        ok = encodePng(view, box, mode, pngBuf);
+        const std::string cropText = crop ? formatCropText(box, w, h) : std::string();
+        ok = encodePng(view, box, mode, pngBuf, cropText);
     }
 
     fz_drop_pixmap(ctx, pix);
@@ -769,7 +800,9 @@ int main() {
                 continue;
             }
             CropBox box = cropFlag ? detectCropBox(view) : CropBox{0, 0, view.width, view.height};
-            if (!encodePng(view, box, mode, pngBuf)) {
+            const std::string cropText =
+                cropFlag ? formatCropText(box, view.width, view.height) : std::string();
+            if (!encodePng(view, box, mode, pngBuf, cropText)) {
                 std::cout << "ERR png-encode-failed\n" << std::flush;
                 continue;
             }
