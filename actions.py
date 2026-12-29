@@ -36,7 +36,30 @@ VALID_ACTION_TYPES = frozenset({
     'search',
     'set_speed',
     'playback',
+    'send_to_device',
+    'sync_devices',
+    'undo_last_action',
 })
+ORDINALS = {
+    'primer': 0, 'primero': 0, 'primera': 0, '1er': 0, '1ro': 0, '1ra': 0,
+    'segundo': 1, 'segunda': 1, '2do': 1, '2da': 1,
+    'tercer': 2, 'tercero': 2, 'tercera': 2, '3er': 2, '3ro': 2, '3ra': 2,
+    'cuarto': 3, 'cuarta': 3, '4to': 3, '4ta': 3,
+    'quinto': 4, 'quinta': 4, '5to': 4, '5ta': 4,
+    'ultimo': -1, 'ultima': -1, 'último': -1, 'última': -1,
+}
+DEVICE_ALIASES = {
+    'tablet': 'tablet',
+    'la tablet': 'tablet',
+    'm740': 'tablet',
+    'kindle': 'kindle',
+    'el kindle': 'kindle',
+    'kindle4': 'kindle',
+    'kindle 4': 'kindle',
+    'pc': 'pc',
+    'netbook': 'netbook',
+    'atom': 'netbook',
+}
 FILLER_WORDS = frozenset({
     'el', 'la', 'los', 'las', 'de', 'del', 'un', 'una', 'unos', 'unas',
     'pdf', 'epub', 'libro', 'documento', 'archivo', 'apunte', 'texto', 'en',
@@ -145,12 +168,60 @@ def _parse_color_and_clean(text):
     return color, text
 
 
-def parse_local_command(text, book=None, position=0, catalog=None, toc=None, current_speed=1.0):
-    """Deterministic <1ms Spanish command router.
+def _resolve_ordinal_fragment(book, page, ordinal_word, fallback_pos):
+    parts = book.get('parts', []) if book else []
+    page_indices = [i for i, p in enumerate(parts) if int(p.get('page', 0) or 0) == page]
+    if not page_indices:
+        return fallback_pos
+    idx = ORDINALS.get((ordinal_word or '').lower())
+    if idx is None:
+        return page_indices[0]
+    if idx < 0:
+        return page_indices[-1]
+    if idx < len(page_indices):
+        return page_indices[idx]
+    return page_indices[-1]
 
-    Returns (actions, answer) when the input is an explicit reader command,
-    or (None, None) when it should be treated as a normal question for the LLM.
-    """
+
+def _normalize_device_target(raw_target):
+    cleaned = _norm(raw_target).strip()
+    if cleaned in DEVICE_ALIASES:
+        return DEVICE_ALIASES[cleaned]
+    for alias, canonical in DEVICE_ALIASES.items():
+        if alias in cleaned:
+            return canonical
+    slug = re.sub(r'[^a-zA-Z0-9._-]+', '-', cleaned).strip('-._')
+    return slug[:48] or 'tablet'
+
+
+def extract_study_intent(text, catalog=None):
+    """Detect prompts asking to pull highlights/notes from a book for debate/review."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if re.match(r'^(?:anot[aá]|nota\s*:|agreg[aá]\s+(?:una\s+)?nota|guard[aá]\s+(?:una\s+)?nota|subray[aá]|resalt[aá])', stripped, flags=re.IGNORECASE):
+        return None
+    norm = _norm(stripped)
+    if not any(k in norm for k in ('subrayad', 'anotacion', 'resaltad', 'debate', 'repaso')):
+        return None
+    if not any(k in norm for k in ('trae', 'dame', 'mostra', 'usa', 'revisa', 'arma', 'debate', 'repasa', 'pregunta')):
+        return None
+    m = re.search(
+        r'(?:subrayados?|anotaciones?|notas?|resaltados?)\s+(?:de|del)\s+([^,;]+?)(?:\s+y\s+|\s*$)',
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    book_match = None
+    if m and catalog:
+        query = m.group(1).strip().strip('"\'«»')
+        matches = fuzzy_match_books(query, catalog)
+        if matches:
+            book_match = matches[0][1]
+    return {'book': book_match, 'include_annotations': True, 'include_memory': True}
+
+
+def _parse_single_command(text, book=None, position=0, catalog=None, toc=None, current_speed=1.0):
+    """Parse a single atomic Spanish reader command."""
     if not isinstance(text, str):
         return None, None
     raw = text.strip()
@@ -161,6 +232,39 @@ def parse_local_command(text, book=None, position=0, catalog=None, toc=None, cur
     current_page = int(part.get('page', 1) or 1)
     quote = part.get('text', '')
     pages_total = int(book.get('pages', 0) or 0) if book else 0
+
+    # 0. Multi-device / undo commands
+    if re.fullmatch(r'(?:deshac[eé]|deshacer)(?:\s+(?:la\s+)?[uú]ltima\s+acci[oó]n)?|revert[ií]\s+(?:la\s+)?[uú]ltima\s+acci[oó]n', raw.strip('.,!?¿¡ '), flags=re.IGNORECASE):
+        return ([{'type': 'undo_last_action'}], 'Deshaciendo la última acción.')
+
+    if re.fullmatch(r'(?:sincroniz[aá]|sincronizar)(?:\s+(?:los\s+)?(?:dispositivos|biblioteca|todo|memoria|notebooks?))?', raw.strip('.,!?¿¡ '), flags=re.IGNORECASE):
+        return ([{'type': 'sync_devices'}], 'Sincronizando dispositivos y memoria.')
+
+    send_match = re.match(
+        r'^(?:mand[aá](?:le|me)?|envi[aá](?:le|me)?|pas[aá](?:le|me)?)\s+(.+?)\s+(?:a|al|hacia)\s+(?:la\s+|el\s+)?([a-zA-Z0-9._\- ]+)$',
+        raw.strip('.,!?¿¡ '),
+        flags=re.IGNORECASE,
+    )
+    if send_match:
+        subject = send_match.group(1).strip().strip('"\'«»')
+        target_raw = send_match.group(2).strip()
+        target = _normalize_device_target(target_raw)
+        if re.fullmatch(r'(?:este\s+libro|el\s+libro\s+actual|esto|el\s+pdf\s+actual|este\s+pdf|este\s+epub)', subject, flags=re.IGNORECASE):
+            book_id = book.get('id', 'demo') if book else 'demo'
+            title = book.get('title', 'Libro actual') if book else 'Libro actual'
+            return (
+                [{'type': 'send_to_device', 'book_id': book_id, 'title': title, 'target': target}],
+                f'Encolando «{title}» para {target}.',
+            )
+        cleaned = re.sub(r'^(?:el\s+|la\s+)?(?:pdf|epub|libro|documento)\s+(?:de\s+|del\s+)?', '', subject, flags=re.IGNORECASE).strip()
+        matches = fuzzy_match_books(cleaned or subject, catalog or [])
+        if matches:
+            chosen = matches[0][1]
+            return (
+                [{'type': 'send_to_device', 'book_id': chosen['id'], 'title': chosen['title'], 'target': target}],
+                f'Encolando «{chosen["title"]}» para {target}.',
+            )
+        return [], f'No encontré ningún libro que coincida con «{cleaned or subject}».'
 
     # 1. Open book: «Abrí el PDF de ...», «Abrime ...», «Cambiá al libro ...»
     open_match = re.match(
@@ -238,26 +342,34 @@ def parse_local_command(text, book=None, position=0, catalog=None, toc=None, cur
         prev_page = max(1, current_page - 1)
         return ([{'type': 'go_to_page', 'page': prev_page}], f'Volviendo a la página {prev_page}.')
 
-    # 4. Highlight: «Subrayá este párrafo [en amarillo/cian/rosa]», «Resaltá esto en cian»
+    # 4. Highlight: «Subrayá este/el segundo párrafo [en cian] [con nota: ...]»
     hl_match = re.match(
-        r'^(?:subray[aá]|resalt[aá]|marc[aá])(?:\s+(?:este\s+p[aá]rrafo|este\s+fragmento|esto|esta\s+frase|el\s+p[aá]rrafo|el\s+fragmento))?(?:\s+(?:en\s+)?(amarill[oa]|cian|cyan|celeste|azul|rosa|rosad[oa]|rojo|verde|naranja))?(?:\s*[:\-]\s*(.+))?$',
+        r'^(?:subray[aá]|resalt[aá]|marc[aá])'
+        r'(?:\s+(?:este\s+|el\s+|la\s+)?(?:(primer|primero|primera|1er|1ro|1ra|segundo|segunda|2do|2da|tercer|tercero|tercera|3er|3ro|3ra|cuarto|cuarta|4to|4ta|quinto|quinta|5to|5ta|[uú]ltimo|[uú]ltima)\s+)?(?:p[aá]rrafo|fragmento|frase|esto))?'
+        r'(?:\s+(?:en\s+)?(amarill[oa]|cian|cyan|celeste|azul|rosa|rosad[oa]|rojo|verde|naranja))?'
+        r'(?:\s+(?:con\s+)?nota\s*[:\-]\s*(.+)|\s*[:\-]\s*(.+))?$',
         raw.strip('.,!?¿¡ '),
         flags=re.IGNORECASE,
     )
     if hl_match and not re.match(r'^marc[aá]\s+(?:un\s+)?marcador', raw, flags=re.IGNORECASE):
-        color = normalize_color(hl_match.group(1) or 'yellow')
-        note = (hl_match.group(2) or '').strip()
+        ordinal = hl_match.group(1)
+        color = normalize_color(hl_match.group(2) or 'yellow')
+        note = (hl_match.group(3) or hl_match.group(4) or '').strip()
+        target_pos = _resolve_ordinal_fragment(book, current_page, ordinal, position) if ordinal else position
+        target_part = _current_part(book, target_pos)
+        target_quote = target_part.get('text', quote)
+        target_page = int(target_part.get('page', current_page) or current_page)
         color_label = {'yellow': 'amarillo', 'cyan': 'cian', 'pink': 'rosa', 'green': 'verde', 'orange': 'naranja'}.get(color, color)
         return (
             [{
                 'type': 'highlight',
-                'fragment_idx': position,
-                'page': current_page,
-                'quote': quote,
+                'fragment_idx': target_pos,
+                'page': target_page,
+                'quote': target_quote,
                 'note': note,
                 'color': color,
             }],
-            f'Subrayado en {color_label} (página {current_page}).',
+            f'Subrayado en {color_label} (página {target_page}).',
         )
 
     # 5. Note: «Anotá: ...», «Nota: ...», «Agregá una nota: ...»
@@ -343,6 +455,60 @@ def parse_local_command(text, book=None, position=0, catalog=None, toc=None, cur
         return ([{'type': 'playback', 'command': 'next'}], 'Avanzando al siguiente fragmento.')
     if re.fullmatch(r'(?:anterior|volv[eé]|atr[aá]s|retroced[eé])(?:\s+(?:fragmento|p[aá]rrafo|frase))?', norm):
         return ([{'type': 'playback', 'command': 'prev'}], 'Volviendo al fragmento anterior.')
+
+    return None, None
+
+
+def parse_local_command(text, book=None, position=0, catalog=None, toc=None, current_speed=1.0):
+    """Deterministic <1ms Spanish command router supporting compound commands.
+
+    Returns (actions, answer) when the input is an explicit reader command,
+    or (None, None) when it should be treated as a normal question for the LLM.
+    """
+    if not isinstance(text, str):
+        return None, None
+    raw = text.strip()
+    if not raw:
+        return None, None
+
+    # Study/debate prompts involving highlights always flow to the LLM with injected context.
+    if extract_study_intent(raw, catalog) is not None:
+        return None, None
+
+    # First try atomic match
+    single_actions, single_answer = _parse_single_command(
+        raw, book=book, position=position, catalog=catalog, toc=toc, current_speed=current_speed
+    )
+    if single_actions is not None:
+        return single_actions, single_answer
+
+    # Compound command split on explicit Spanish connectors (" y ", " después ", " luego ", "; ")
+    clauses = [c.strip() for c in re.split(r'\s*(?:;|\b(?:despu[eé]s|luego|y)\b)\s*', raw, flags=re.IGNORECASE) if c.strip()]
+    if 2 <= len(clauses) <= 5:
+        combined_actions = []
+        answers = []
+        virtual_pos = position
+        virtual_speed = current_speed
+        for clause in clauses:
+            acts, ans = _parse_single_command(
+                clause, book=book, position=virtual_pos, catalog=catalog, toc=toc, current_speed=virtual_speed
+            )
+            if acts is None:
+                return None, None
+            combined_actions.extend(acts)
+            if ans:
+                answers.append(ans)
+            for act in acts:
+                if act.get('type') == 'go_to_page':
+                    first_idx = _first_fragment_for_page(book, int(act['page']))
+                    if first_idx is not None:
+                        virtual_pos = first_idx
+                elif act.get('type') == 'go_to_fragment':
+                    virtual_pos = int(act['position'])
+                elif act.get('type') == 'set_speed':
+                    virtual_speed = float(act['rate'])
+        if combined_actions:
+            return combined_actions, ' '.join(answers)
 
     return None, None
 
@@ -453,6 +619,21 @@ def validate_actions(raw_actions, book=None, position=0, catalog=None):
             cmd = item.get('command')
             if isinstance(cmd, str) and cmd.lower() in VALID_PLAYBACK:
                 validated.append({'type': 'playback', 'command': cmd.lower()})
+        elif kind == 'send_to_device':
+            target = _normalize_device_target(item.get('target', 'tablet'))
+            book_id = str(item.get('book_id') or (book.get('id', '') if book else '')).strip()
+            title = str(item.get('title') or (book.get('title', '') if book else book_id)).strip()[:200]
+            if book_id:
+                validated.append({
+                    'type': 'send_to_device',
+                    'book_id': book_id,
+                    'title': title,
+                    'target': target,
+                })
+        elif kind == 'sync_devices':
+            validated.append({'type': 'sync_devices'})
+        elif kind == 'undo_last_action':
+            validated.append({'type': 'undo_last_action'})
 
     return validated
 

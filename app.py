@@ -7,28 +7,41 @@ import json
 import mimetypes
 import os
 import re
+import socket
+import subprocess
 import sys
+from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request, urlopen
 
 import actions as action_router
 import annotations as annotation_store
 import books as books_mod
 import db as db_mod
+import memory as memory_mod
+import notebooks as notebooks_mod
+import opds as opds_mod
 import shelf
+import stats as stats_mod
 from books import DEMO, command, extract, fragments, fragment_location as book_fragment_location
 from narration import NarrationCache
-from providers import MockProvider, OpenAIProvider, context
+from providers import MockProvider, OllamaProvider, OpenAIProvider, context
 from voice import VoiceBusy, can_listen, can_wake, cloud_speech, speak, transcribe, transcribe_pcm, wake_feed, wake_stop
 
 WEB = Path(__file__).resolve().parent / 'web'
 DEFAULT_PORT = 8765
+HUB_DEFAULT_PORT = 8788
 DATA = Path(os.environ.get('LECTOR_DATA', Path.home() / '.local/share/lector-omarchy'))
 DB_PATH = DATA / 'library.sqlite3'
 LIBRARY = shelf.root(DATA)
+MEMORY_DIR = memory_mod.memory_root(DATA, LIBRARY)
+NOTEBOOKS_DIR = notebooks_mod.notebooks_root(DATA, LIBRARY)
+HUB_URL = os.environ.get('LUMBRE_HUB_URL', '').strip()
+DEVICE_ID = stats_mod.sanitize_device_name(os.environ.get('LUMBRE_DEVICE_ID') or socket.gethostname())
 NARRATION = NarrationCache(DATA / 'narration')
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.mjs': 'app.mjs', '/flow.mjs': 'flow.mjs'}
 BOOK_ID_RE = r'demo|[a-f0-9]{64}'
@@ -37,6 +50,7 @@ BOOK_ID_RE = r'demo|[a-f0-9]{64}'
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
 
 def database():
@@ -82,10 +96,13 @@ def _store_toc_safe(conn, identifier, name, data):
 def initialize():
     DATA.mkdir(parents=True, exist_ok=True)
     db_mod.initialize(DB_PATH)
+    memory_mod.ensure_memory_layout(MEMORY_DIR)
+    NOTEBOOKS_DIR.mkdir(parents=True, exist_ok=True)
     with database() as conn:
         demo = dict(id='demo', title='Una pregunta cambia la lectura', kind='demo', pages=len(DEMO), parts=fragments(DEMO))
         conn.execute('INSERT OR IGNORE INTO books (id, book) VALUES (?, ?)', ('demo', json.dumps(demo)))
         _index_if_needed(conn, 'demo', demo)
+        memory_mod.sync_from_disk(conn, MEMORY_DIR)
 
 
 def refresh_library():
@@ -215,6 +232,89 @@ def _slugify(text):
     return slug[:80] or 'libro'
 
 
+def _utc_now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _record_undo(conn, book_id, action_type, undo_payload):
+    conn.execute(
+        'INSERT INTO action_history (book_id, action_type, undo_json, created_at) VALUES (?, ?, ?, ?)',
+        (book_id, action_type, json.dumps(undo_payload, ensure_ascii=False), _utc_now()),
+    )
+
+
+def _sync_book_notebook_safe(conn, identifier, book_title):
+    try:
+        items = annotation_store.list_annotations(conn, identifier)
+        notebooks_mod.sync_annotations_to_notebook(NOTEBOOKS_DIR, book_title, items)
+    except OSError:
+        pass
+
+
+def _try_fallback_delivery(book_id, title, target):
+    """Best-effort optional LAN delivery via LocalSend HTTP or `adb push` if configured."""
+    localsend_url = os.environ.get('LECTOR_LOCALSEND_URL', '').strip()
+    if localsend_url:
+        try:
+            payload = json.dumps({'book_id': book_id, 'title': title, 'target': target}).encode('utf-8')
+            req = Request(localsend_url.rstrip('/') + '/api/localsend/v2/prepare-upload', payload,
+                          {'Content-Type': 'application/json'})
+            with urlopen(req, timeout=3):
+                return 'localsend'
+        except Exception:
+            pass
+    if target == 'tablet' and os.environ.get('LECTOR_ENABLE_ADB_PUSH') == '1':
+        try:
+            with database() as conn:
+                row = conn.execute('SELECT source FROM books WHERE id=?', (book_id,)).fetchone()
+            if row and row[0] and shelf.contained(LIBRARY, row[0]):
+                subprocess.run(['adb', 'push', row[0], '/sdcard/Books/'], capture_output=True, timeout=15, check=True)
+                return 'adb'
+        except Exception:
+            pass
+    return 'native'
+
+
+def _sync_with_hub(hub_url):
+    """Push/pull memory deltas and reading state with a remote Lumbre hub."""
+    base = (hub_url or '').strip().rstrip('/')
+    if not base:
+        return {'ok': False, 'reason': 'no_hub_url'}
+    with database() as conn:
+        deltas = memory_mod.list_deltas_since(conn, 0, limit=200)
+        states = stats_mod.get_reading_states(conn)
+    pushed_deltas = 0
+    pulled_deltas = 0
+    try:
+        if deltas:
+            req = Request(
+                base + '/api/sync/memory',
+                json.dumps({'deltas': deltas, 'device_id': DEVICE_ID}, ensure_ascii=False).encode('utf-8'),
+                {'Content-Type': 'application/json'},
+            )
+            with urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+                pushed_deltas = int(data.get('applied', 0))
+        with urlopen(base + '/api/sync/memory?since=0', timeout=10) as resp:
+            remote = json.load(resp)
+            with database() as conn:
+                for d in remote.get('deltas', []):
+                    res = memory_mod.apply_delta(conn, MEMORY_DIR, d)
+                    if res.get('status') == 'applied':
+                        pulled_deltas += 1
+        for st in states[:20]:
+            req = Request(
+                base + '/api/sync/state',
+                json.dumps(st, ensure_ascii=False).encode('utf-8'),
+                {'Content-Type': 'application/json'},
+            )
+            with urlopen(req, timeout=10):
+                pass
+    except Exception as exc:
+        return {'ok': False, 'error': str(exc)}
+    return {'ok': True, 'hub': base, 'pushed_deltas': pushed_deltas, 'pulled_deltas': pulled_deltas}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -246,8 +346,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('El envío quedó incompleto.')
         return data
 
-    def read_json(self):
-        result = json.loads(self.body(24576))
+    def read_json(self, limit=24576):
+        result = json.loads(self.body(limit))
         if not isinstance(result, dict):
             raise ValueError('Se esperaba un objeto JSON.')
         return result
@@ -268,19 +368,47 @@ class Handler(BaseHTTPRequestHandler):
             voice=can_listen(),
             wake=can_wake(),
             openai=bool(os.environ.get('OPENAI_API_KEY')),
+            ollama=bool(os.environ.get('LECTOR_OLLAMA_URL')),
             chatgpt=self.server.auth.status(),
             library=str(LIBRARY),
+            memory=str(MEMORY_DIR),
+            notebooks=str(NOTEBOOKS_DIR),
+            hub_url=getattr(self.server, 'hub_url', HUB_URL),
+            mode=getattr(self.server, 'run_mode', 'hub-gui'),
+            device_id=getattr(self.server, 'device_id', DEVICE_ID),
             playback_speed=speed,
         )
 
     def dispatch(self, method):
-        origin = f'http://127.0.0.1:{self.server.server_port}'
+        path = urlsplit(self.path).path
+        hub_mode = bool(getattr(self.server, 'hub_mode', False))
+        is_sync_or_opds = (
+            path.startswith('/api/sync/')
+            or path == '/api/status'
+            or path == '/api/devices'
+            or path.startswith('/api/devices/')
+            or path.startswith('/opds')
+            or path.startswith('/download/')
+            or path.startswith('/cover/')
+        )
+        host = (self.headers.get('Host') or '').strip()
+        expected_origin = f'http://127.0.0.1:{self.server.server_port}'
+        req_origin = self.headers.get('Origin')
         try:
-            if self.headers.get('Host') != origin.removeprefix('http://'):
-                return self.output({'error': 'Servidor local.'}, status=403)
-            if method in ('POST', 'DELETE') and self.headers.get('Origin') != origin:
-                return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
-            self.route(urlsplit(self.path).path, method)
+            if hub_mode:
+                if not host:
+                    return self.output({'error': 'Host inválido.'}, status=403)
+                if method in ('POST', 'DELETE') and req_origin is not None and req_origin != f'http://{host}':
+                    return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
+            else:
+                if host != expected_origin.removeprefix('http://'):
+                    return self.output({'error': 'Servidor local.'}, status=403)
+                if method in ('POST', 'DELETE'):
+                    if is_sync_or_opds and req_origin is None:
+                        pass
+                    elif req_origin != expected_origin:
+                        return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
+            self.route(path, method)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (ValueError, KeyError, TypeError) as exc:
@@ -300,9 +428,22 @@ class Handler(BaseHTTPRequestHandler):
                 identifier, aid = del_match.groups()
                 with database() as conn:
                     deleted = annotation_store.delete_annotation(conn, identifier, aid)
+                    if deleted:
+                        try:
+                            _sync_book_notebook_safe(conn, identifier, read_book(identifier).get('title', identifier))
+                        except ValueError:
+                            pass
                 if not deleted:
                     return self.output({'error': 'No se encontró la anotación.'}, status=404)
                 return self.output({'ok': True, 'id': aid})
+            q_del = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue/([a-f0-9]{32})', path)
+            if q_del:
+                dev_id, item_id = q_del.groups()
+                with database() as conn:
+                    ok = stats_mod.update_queue_item(conn, dev_id, item_id, 'cancelled')
+                if not ok:
+                    return self.output({'error': 'Ítem no encontrado.'}, status=404)
+                return self.output({'ok': True, 'id': item_id})
             return self.output({'error': 'Ruta desconocida.'}, status=404)
 
         # ---- GET routes ----
@@ -312,8 +453,112 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'text/javascript')
             if path == '/config':
                 return self.output(self._config_payload())
+            if path == '/api/status':
+                with database() as conn:
+                    mem_count = conn.execute('SELECT COUNT(*) FROM memory_entries').fetchone()[0]
+                    dev_count = len(stats_mod.list_devices(conn))
+                    latest_mem_seq = memory_mod.latest_seq(conn)
+                return self.output({
+                    'ok': True,
+                    'service': 'lumbre',
+                    'mode': getattr(self.server, 'run_mode', 'hub-gui'),
+                    'device_id': getattr(self.server, 'device_id', DEVICE_ID),
+                    'hub_url': getattr(self.server, 'hub_url', HUB_URL),
+                    'books_catalog': len(_list_catalog()),
+                    'books_disk': len(opds_mod.list_library_books(LIBRARY)),
+                    'notebooks': len(notebooks_mod.list_notebooks(NOTEBOOKS_DIR)),
+                    'memory_entries': mem_count,
+                    'memory_seq': latest_mem_seq,
+                    'devices': dev_count,
+                })
+            if path == '/api/sync/state':
+                book_id = (query.get('book_id', [''])[0] or '').strip() or None
+                dev_id = (query.get('device_id', [''])[0] or '').strip() or None
+                with database() as conn:
+                    return self.output({'states': stats_mod.get_reading_states(conn, book_id=book_id, device_id=dev_id)})
+            if path == '/api/sync/notebooks':
+                return self.output({'notebooks': notebooks_mod.list_notebooks(NOTEBOOKS_DIR)})
+            if path.startswith('/api/sync/notebooks/'):
+                nb_name = unquote(path.removeprefix('/api/sync/notebooks/'))
+                try:
+                    content = notebooks_mod.read_notebook(NOTEBOOKS_DIR, nb_name)
+                except FileNotFoundError:
+                    return self.output({'error': 'Notebook no encontrado.'}, status=404)
+                return self.output({'name': nb_name, 'content': content})
+            if path == '/api/sync/memory':
+                q = (query.get('q', [''])[0] or '').strip()
+                scope = (query.get('scope', [''])[0] or '').strip() or None
+                slug = (query.get('book_slug', [''])[0] or '').strip() or None
+                since_raw = query.get('since', ['0'])[0]
+                try:
+                    since = max(0, int(since_raw))
+                except (TypeError, ValueError):
+                    since = 0
+                with database() as conn:
+                    if q:
+                        results = memory_mod.search_memory(conn, q, book_slug=slug, limit=16)
+                        return self.output({'query': q, 'results': results, 'latest_seq': memory_mod.latest_seq(conn)})
+                    if 'since' in query:
+                        return self.output({
+                            'deltas': memory_mod.list_deltas_since(conn, since_seq=since),
+                            'latest_seq': memory_mod.latest_seq(conn),
+                        })
+                    return self.output({
+                        'entries': memory_mod.list_entries(conn, scope=scope, book_slug=slug),
+                        'latest_seq': memory_mod.latest_seq(conn),
+                    })
+            if path == '/api/sync/stats':
+                try:
+                    days = int(query.get('days', ['30'])[0])
+                except (TypeError, ValueError):
+                    days = 30
+                dev = (query.get('device', [''])[0] or '').strip() or None
+                with database() as conn:
+                    return self.output(stats_mod.get_stats_summary(conn, days=days, device=dev))
+            if path == '/api/devices':
+                with database() as conn:
+                    devices = stats_mod.list_devices(conn)
+                    for d in devices:
+                        d['pending_queue'] = len(stats_mod.list_device_queue(conn, d['device_id'], status='pending'))
+                return self.output({'devices': devices})
+            q_get = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue', path)
+            if q_get:
+                dev_id = q_get.group(1)
+                status_filter = (query.get('status', [''])[0] or '').strip() or None
+                with database() as conn:
+                    return self.output({'device_id': dev_id, 'queue': stats_mod.list_device_queue(conn, dev_id, status=status_filter)})
+            if path == '/opds':
+                base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
+                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url), 'application/atom+xml; charset=utf-8')
+            if path == '/opds/opensearch.xml':
+                base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
+                return self.output(opds_mod.build_opensearch_xml(base_url=base_url), 'application/opensearchdescription+xml; charset=utf-8')
+            if path == '/opds/search':
+                q = (query.get('q', [''])[0] or '').strip()
+                base_url = f'http://{self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}'
+                return self.output(opds_mod.build_opds_feed(LIBRARY, base_url=base_url, title=f'Lumbre: {q}', query=q), 'application/atom+xml; charset=utf-8')
+            if path.startswith('/download/'):
+                rel = path.removeprefix('/download/')
+                try:
+                    target = opds_mod.resolve_library_file(LIBRARY, rel)
+                except FileNotFoundError:
+                    return self.output({'error': 'Archivo no encontrado.'}, status=404)
+                mime = opds_mod.MIME_MAP.get(target.suffix.lower(), 'application/octet-stream')
+                return self.output(target.read_bytes(), mime, headers={'Content-Disposition': f'attachment; filename="{target.name}"'})
+            if path.startswith('/cover/'):
+                rel = path.removeprefix('/cover/')
+                try:
+                    target = opds_mod.resolve_library_file(LIBRARY, rel)
+                except FileNotFoundError:
+                    return self.output({'error': 'Archivo no encontrado.'}, status=404)
+                cover = opds_mod.extract_cover(target)
+                if not cover:
+                    return self.output({'error': 'Sin portada.'}, status=404)
+                return self.output(cover[0], cover[1], headers={'Cache-Control': 'private, max-age=3600'})
             if path == '/models/api':
                 return self.output(list(OpenAIProvider.models))
+            if path == '/models/ollama':
+                return self.output(list(OllamaProvider.models))
             if path == '/models/chatgpt':
                 return self.output(self.server.auth.models())
             if path == '/auth/callback':
@@ -443,7 +688,79 @@ class Handler(BaseHTTPRequestHandler):
             wake_stop(self.read_json().get('session'))
             return self.output({'ok': True})
 
-        data = self.read_json()
+        data = self.read_json(limit=512 * 1024 if path.startswith('/api/sync/') else 24576)
+
+        if path == '/api/sync/state':
+            book_id = data.get('book_id') or data.get('id')
+            dev_id = data.get('device_id') or getattr(self.server, 'device_id', DEVICE_ID)
+            position = data.get('position', 0)
+            page = data.get('page', 1)
+            percent = data.get('percent', 0.0)
+            updated_at = data.get('updated_at')
+            with database() as conn:
+                res = stats_mod.sync_reading_state(conn, book_id, dev_id, position, page=page, percent=percent, updated_at=updated_at)
+                stats_mod.register_device(conn, dev_id, name=dev_id)
+            return self.output(res)
+
+        if path == '/api/sync/notebooks':
+            name = data.get('name', '')
+            content = data.get('content', '')
+            if not isinstance(content, str):
+                raise ValueError('Contenido de notebook inválido.')
+            status_word = notebooks_mod.sync_notebook_content(NOTEBOOKS_DIR, name, content)
+            return self.output({'name': name, 'status': status_word})
+
+        if path == '/api/sync/memory':
+            deltas = data.get('deltas') if isinstance(data.get('deltas'), list) else [data]
+            applied = 0
+            unchanged = 0
+            results = []
+            with database() as conn:
+                for d in deltas[:200]:
+                    res = memory_mod.apply_delta(conn, MEMORY_DIR, d)
+                    results.append(res)
+                    if res.get('status') == 'applied':
+                        applied += 1
+                    else:
+                        unchanged += 1
+                seq = memory_mod.latest_seq(conn)
+            return self.output({'applied': applied, 'unchanged': unchanged, 'latest_seq': seq, 'results': results})
+
+        if path == '/api/sync/stats':
+            with database() as conn:
+                return self.output(stats_mod.ingest_stats(conn, data))
+
+        if path == '/api/sync/trigger':
+            hub_url = data.get('hub_url') or getattr(self.server, 'hub_url', HUB_URL)
+            return self.output(_sync_with_hub(hub_url))
+
+        if path == '/api/devices':
+            dev_id = data.get('device_id') or data.get('id')
+            if not dev_id:
+                raise ValueError('`device_id` es requerido.')
+            with database() as conn:
+                dev = stats_mod.register_device(
+                    conn,
+                    dev_id,
+                    name=data.get('name'),
+                    platform=data.get('platform', 'unknown'),
+                    metadata=data.get('metadata'),
+                )
+            return self.output(dev)
+
+        q_post = re.fullmatch(r'/api/devices/([A-Za-z0-9._-]{1,48})/queue', path)
+        if q_post:
+            dev_id = q_post.group(1)
+            book_id = str(data.get('book_id') or '').strip()
+            title = str(data.get('title') or book_id).strip()
+            if 'item_id' in data and 'status' in data:
+                with database() as conn:
+                    ok = stats_mod.update_queue_item(conn, dev_id, str(data['item_id']), str(data['status']))
+                return self.output({'ok': ok})
+            transport = _try_fallback_delivery(book_id, title, dev_id)
+            with database() as conn:
+                item = stats_mod.enqueue_book_for_device(conn, dev_id, book_id, title, transport=transport)
+            return self.output(item, status=201)
 
         if path == '/config':
             with database() as conn:
@@ -482,6 +799,8 @@ class Handler(BaseHTTPRequestHandler):
                     rect_json=rect_json,
                     pdf_bytes=pdf_bytes,
                 )
+                _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
+                _sync_book_notebook_safe(conn, identifier, book.get('title', identifier))
             return self.output(created, status=201)
 
         if path in ('/speak', '/narration'):
@@ -546,7 +865,12 @@ class Handler(BaseHTTPRequestHandler):
                 answer = local_answer or ''
                 act_list = action_router.validate_actions(local_actions, book=book, position=index, catalog=catalog)
             else:
-                available = {'mock': MockProvider(), 'api': OpenAIProvider(), 'chatgpt': self.server.auth}
+                available = {
+                    'mock': MockProvider(),
+                    'api': OpenAIProvider(),
+                    'chatgpt': self.server.auth,
+                    'ollama': OllamaProvider(),
+                }
                 provider_name = data.get('provider', 'mock')
                 provider = available[provider_name]
                 history = data.get('history', [])[-4:]
@@ -555,12 +879,19 @@ class Handler(BaseHTTPRequestHandler):
                 model = data.get('model', '')
                 if not isinstance(model, str):
                     raise ValueError('Modelo inválido.')
-                excerpts = context(book, index, question)
-                if model and provider_name in ('api', 'chatgpt'):
+                study_intent = action_router.extract_study_intent(question, catalog)
+                with database() as conn:
+                    mem_hits = memory_mod.search_memory(conn, question, book_slug=_slugify(book.get('title', '')), limit=4)
+                    ann_hits = []
+                    if study_intent:
+                        target_bid = (study_intent.get('book') or {}).get('id') or identifier
+                        ann_hits = annotation_store.list_annotations(conn, target_bid)
+                excerpts = context(book, index, question, memory_snippets=mem_hits, annotations=ann_hits)
+                if model and provider_name in ('api', 'chatgpt', 'ollama'):
                     raw_answer = provider.answer(question, excerpts, history, model=model)
                 else:
                     raw_answer = provider.answer(question, excerpts, history)
-                if provider_name in ('api', 'chatgpt'):
+                if provider_name in ('api', 'chatgpt', 'ollama'):
                     answer, act_list = action_router.extract_llm_response(
                         raw_answer, book=book, position=index, catalog=catalog
                     )
@@ -574,36 +905,59 @@ class Handler(BaseHTTPRequestHandler):
                     for act in act_list:
                         kind = act['type']
                         if kind == 'highlight':
-                            created_annotations.append(
-                                annotation_store.create_annotation(
-                                    conn,
-                                    identifier,
-                                    act['fragment_idx'],
-                                    act['page'],
-                                    act['quote'],
-                                    note=act.get('note', ''),
-                                    color=act.get('color', 'yellow'),
-                                    source='agent',
-                                    pdf_bytes=pdf_bytes,
-                                )
+                            created = annotation_store.create_annotation(
+                                conn,
+                                identifier,
+                                act['fragment_idx'],
+                                act['page'],
+                                act['quote'],
+                                note=act.get('note', ''),
+                                color=act.get('color', 'yellow'),
+                                source='agent',
+                                pdf_bytes=pdf_bytes,
                             )
+                            created_annotations.append(created)
+                            _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
+                            _sync_book_notebook_safe(conn, identifier, book.get('title', identifier))
                         elif kind == 'bookmark':
                             part = book['parts'][act['fragment_idx']]
-                            created_annotations.append(
-                                annotation_store.create_annotation(
-                                    conn,
-                                    identifier,
-                                    act['fragment_idx'],
-                                    act['page'],
-                                    part.get('text', ''),
-                                    note=act.get('label', f"Página {act['page']}"),
-                                    color='cyan',
-                                    source='bookmark',
-                                    pdf_bytes=pdf_bytes,
-                                )
+                            created = annotation_store.create_annotation(
+                                conn,
+                                identifier,
+                                act['fragment_idx'],
+                                act['page'],
+                                part.get('text', ''),
+                                note=act.get('label', f"Página {act['page']}"),
+                                color='cyan',
+                                source='bookmark',
+                                pdf_bytes=pdf_bytes,
                             )
+                            created_annotations.append(created)
+                            _record_undo(conn, identifier, 'create_annotation', {'annotation_id': created['id']})
+                            _sync_book_notebook_safe(conn, identifier, book.get('title', identifier))
                         elif kind == 'set_speed':
+                            prev_speed = _get_playback_speed(conn)
                             _set_playback_speed(conn, act['rate'])
+                            _record_undo(conn, identifier, 'set_speed', {'rate': prev_speed})
+                        elif kind == 'send_to_device':
+                            transport = _try_fallback_delivery(act['book_id'], act['title'], act['target'])
+                            stats_mod.enqueue_book_for_device(conn, act['target'], act['book_id'], act['title'], transport=transport)
+                        elif kind == 'sync_devices':
+                            _sync_with_hub(getattr(self.server, 'hub_url', HUB_URL))
+                        elif kind == 'undo_last_action':
+                            last = conn.execute(
+                                'SELECT id, book_id, action_type, undo_json FROM action_history ORDER BY id DESC LIMIT 1'
+                            ).fetchone()
+                            if last:
+                                payload = json.loads(last[3] or '{}')
+                                if last[2] == 'create_annotation' and payload.get('annotation_id'):
+                                    annotation_store.delete_annotation(conn, last[1], payload['annotation_id'])
+                                elif last[2] == 'set_speed' and 'rate' in payload:
+                                    _set_playback_speed(conn, payload['rate'])
+                                conn.execute('DELETE FROM action_history WHERE id = ?', (last[0],))
+                                answer = 'Última acción revertida.'
+                            else:
+                                answer = 'No hay acciones recientes para deshacer.'
 
             return self.output(dict(
                 answer=answer[:4000],
@@ -615,12 +969,23 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     from chatgpt import ChatGPTProvider
-    parser = argparse.ArgumentParser(description='Lector local de PDF y EPUB')
+    parser = argparse.ArgumentParser(description='Lector local / Hub multi-dispositivo de PDF y EPUB')
     startup = parser.add_mutually_exclusive_group()
-    startup.add_argument('--port', type=int, default=DEFAULT_PORT)
+    startup.add_argument('--port', type=int, default=None)
     startup.add_argument('--desktop', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--hub', action='store_true', help='Ejecutar como hub headless multi-dispositivo (0.0.0.0:8788)')
+    parser.add_argument('--mode', choices=('hub-gui', 'headless', 'device'), default=None)
+    parser.add_argument('--host', default=None)
+    parser.add_argument('--hub-url', default=HUB_URL)
+    parser.add_argument('--device-id', default=DEVICE_ID)
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535:
+
+    run_mode = 'headless' if args.hub else (args.mode or ('device' if args.hub_url else 'hub-gui'))
+    hub_mode = bool(args.hub or run_mode == 'headless')
+    host = args.host or ('0.0.0.0' if args.hub else '127.0.0.1')
+    port = args.port if args.port is not None else (HUB_DEFAULT_PORT if args.hub else DEFAULT_PORT)
+
+    if not 0 <= port <= 65535:
         parser.exit(2, 'El puerto debe estar entre 0 y 65535.\n')
     os.umask(0o077)
     DATA.mkdir(parents=True, exist_ok=True)
@@ -634,8 +999,7 @@ def main():
         except BlockingIOError:
             parser.exit(1, 'Ya hay un lector usando esta biblioteca.\n')
         initialize()
-        with ReusableThreadingHTTPServer(('127.0.0.1', args.port), Handler, bind_and_activate=False) as server:
-            port = args.port
+        with ReusableThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
             try:
                 try:
                     server.server_bind()
@@ -643,7 +1007,7 @@ def main():
                     if not args.desktop or exc.errno != errno.EADDRINUSE:
                         raise
                     port = 0
-                    server.server_address = ('127.0.0.1', port)
+                    server.server_address = (host, port)
                     server.server_bind()
                 server.server_activate()
             except OSError as exc:
@@ -651,7 +1015,11 @@ def main():
                     parser.exit(1, f'El puerto {port} está ocupado.\n')
                 parser.exit(1, f'No se pudo abrir el servidor local (puerto {port}, error {exc.errno}).\n')
             server.auth = ChatGPTProvider(DATA)
-            print(f'http://127.0.0.1:{server.server_port}', flush=True)
+            server.hub_mode = hub_mode
+            server.run_mode = run_mode
+            server.hub_url = (args.hub_url or '').strip()
+            server.device_id = stats_mod.sanitize_device_name(args.device_id)
+            print(f'http://{host}:{server.server_port}', flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

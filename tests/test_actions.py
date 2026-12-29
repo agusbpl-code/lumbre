@@ -250,6 +250,93 @@ class ActionRouterTests(unittest.TestCase):
         elapsed_ms = (time.perf_counter() - t0) * 1000 / (50 * len(samples))
         self.assertLess(elapsed_ms, 5.0, f'Local router took {elapsed_ms:.3f} ms/cmd')
 
+    def test_compound_command_with_ordinal_and_note(self):
+        book = {
+            'id': 'c' * 64,
+            'title': 'Demo',
+            'kind': 'pdf',
+            'pages': 10,
+            'parts': [
+                {'page': 1, 'text': 'Intro.'},
+                {'page': 5, 'text': 'Primer párrafo de la página cinco.'},
+                {'page': 5, 'text': 'Segundo párrafo clave de la página cinco.'},
+            ],
+        }
+        acts, ans = actions.parse_local_command(
+            'andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave',
+            book=book,
+            position=0,
+            catalog=SAMPLE_CATALOG,
+        )
+        self.assertEqual(len(acts), 2)
+        self.assertEqual(acts[0], {'type': 'go_to_page', 'page': 5})
+        self.assertEqual(acts[1]['type'], 'highlight')
+        self.assertEqual(acts[1]['fragment_idx'], 2)
+        self.assertEqual(acts[1]['page'], 5)
+        self.assertEqual(acts[1]['color'], 'cyan')
+        self.assertEqual(acts[1]['note'], 'clave')
+        self.assertIn('página 5', ans.lower())
+
+    def test_multi_device_and_undo_commands(self):
+        acts, _ = actions.parse_local_command(
+            'mandale este libro a la tablet',
+            book=SAMPLE_BOOK,
+            position=0,
+            catalog=SAMPLE_CATALOG,
+        )
+        self.assertEqual(acts[0]['type'], 'send_to_device')
+        self.assertEqual(acts[0]['target'], 'tablet')
+
+        acts, _ = actions.parse_local_command(
+            'pasale fisica cuantica al kindle',
+            book=SAMPLE_BOOK,
+            position=0,
+            catalog=SAMPLE_CATALOG,
+        )
+        self.assertEqual(acts[0]['type'], 'send_to_device')
+        self.assertEqual(acts[0]['target'], 'kindle')
+        self.assertEqual(acts[0]['book_id'], 'b' * 64)
+
+        acts, _ = actions.parse_local_command('sincronizá los dispositivos')
+        self.assertEqual(acts, [{'type': 'sync_devices'}])
+
+        acts, _ = actions.parse_local_command('deshacé la última acción')
+        self.assertEqual(acts, [{'type': 'undo_last_action'}])
+
+    def test_study_intent_flows_to_llm_and_ollama_provider(self):
+        intent = actions.extract_study_intent(
+            'traé mis subrayados de fisica cuantica y armame un debate difícil',
+            SAMPLE_CATALOG,
+        )
+        self.assertIsNotNone(intent)
+        self.assertEqual(intent['book']['id'], 'b' * 64)
+        acts, ans = actions.parse_local_command(
+            'traé mis subrayados de fisica cuantica y armame un debate difícil',
+            book=SAMPLE_BOOK,
+            catalog=SAMPLE_CATALOG,
+        )
+        self.assertIsNone(acts)
+        self.assertIsNone(ans)
+
+        # Verify OllamaProvider talks cleanly to a mock HTTP endpoint
+        import io
+        from unittest.mock import patch
+        from providers import OllamaProvider
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        with patch('providers.urlopen', return_value=FakeResp(b'{"message": {"content": "Respuesta local"}}')) as mock_open:
+            prov = OllamaProvider(base_url='http://127.0.0.1:11434', default_model='llama3.2')
+            out = prov.answer('¿Qué dice?', 'Pág. 1: Texto.', [])
+            self.assertEqual(out, 'Respuesta local')
+            req = mock_open.call_args[0][0]
+            self.assertEqual(req.full_url, 'http://127.0.0.1:11434/api/chat')
+
 
 if __name__ == '__main__':
     unittest.main()

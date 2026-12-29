@@ -153,6 +153,112 @@ def init_schema(conn):
         'key TEXT PRIMARY KEY, '
         'value TEXT NOT NULL)'
     )
+    # Persistent SSOT agent memory + delta log + FTS5 index
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS memory_entries ('
+        'id TEXT PRIMARY KEY, '
+        'scope TEXT NOT NULL, '
+        "book_slug TEXT NOT NULL DEFAULT '', "
+        "title TEXT NOT NULL DEFAULT '', "
+        "tags TEXT NOT NULL DEFAULT '', "
+        'content TEXT NOT NULL, '
+        'content_hash TEXT NOT NULL, '
+        "device_id TEXT NOT NULL DEFAULT 'local', "
+        'updated_at TEXT NOT NULL)'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_memory_scope_slug_hash '
+        'ON memory_entries (scope, book_slug, content_hash)'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS memory_deltas ('
+        'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'delta_id TEXT UNIQUE NOT NULL, '
+        'device_id TEXT NOT NULL, '
+        'timestamp TEXT NOT NULL, '
+        'scope TEXT NOT NULL, '
+        "book_slug TEXT NOT NULL DEFAULT '', "
+        'op TEXT NOT NULL, '
+        'payload_json TEXT NOT NULL, '
+        'content_hash TEXT NOT NULL)'
+    )
+    conn.execute(
+        'CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5('
+        'entry_id UNINDEXED, '
+        'scope UNINDEXED, '
+        'book_slug UNINDEXED, '
+        'title, '
+        'tags, '
+        'content, '
+        "tokenize='unicode61 remove_diacritics 2')"
+    )
+    # Multi-device sync state, reading stats, devices, send queue, undo log
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS sync_state ('
+        'book_id TEXT NOT NULL, '
+        'device_id TEXT NOT NULL, '
+        'position INTEGER NOT NULL DEFAULT 0, '
+        'page INTEGER NOT NULL DEFAULT 1, '
+        'percent REAL NOT NULL DEFAULT 0.0, '
+        'updated_at TEXT NOT NULL, '
+        'PRIMARY KEY (book_id, device_id))'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS reading_stats_books ('
+        'book_key TEXT PRIMARY KEY, '
+        "book_id TEXT DEFAULT '', "
+        "title TEXT NOT NULL DEFAULT '', "
+        "authors TEXT NOT NULL DEFAULT '', "
+        'pages INTEGER DEFAULT 0, '
+        'current_page INTEGER DEFAULT 0, '
+        'percent_finished REAL DEFAULT 0.0, '
+        'total_read_time INTEGER DEFAULT 0, '
+        'total_read_pages INTEGER DEFAULT 0, '
+        'last_open INTEGER DEFAULT 0, '
+        "last_device TEXT DEFAULT '')"
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS reading_page_events ('
+        'book_key TEXT NOT NULL, '
+        'device TEXT NOT NULL, '
+        'page INTEGER NOT NULL, '
+        'start_time INTEGER NOT NULL, '
+        'duration INTEGER NOT NULL DEFAULT 0, '
+        'PRIMARY KEY (book_key, page, start_time))'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS sync_devices ('
+        'device_id TEXT PRIMARY KEY, '
+        'name TEXT NOT NULL, '
+        "platform TEXT NOT NULL DEFAULT 'unknown', "
+        'last_sync TEXT NOT NULL, '
+        'books_count INTEGER DEFAULT 0, '
+        'events_count INTEGER DEFAULT 0, '
+        "metadata_json TEXT NOT NULL DEFAULT '{}')"
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS device_queue ('
+        'id TEXT PRIMARY KEY, '
+        'device_id TEXT NOT NULL, '
+        'book_id TEXT NOT NULL, '
+        'title TEXT NOT NULL, '
+        "status TEXT NOT NULL DEFAULT 'pending', "
+        "transport TEXT NOT NULL DEFAULT 'native', "
+        'created_at TEXT NOT NULL, '
+        'updated_at TEXT NOT NULL)'
+    )
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_device_queue_dev_status '
+        'ON device_queue (device_id, status)'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS action_history ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'book_id TEXT NOT NULL, '
+        'action_type TEXT NOT NULL, '
+        'undo_json TEXT NOT NULL, '
+        'created_at TEXT NOT NULL)'
+    )
     conn.commit()
     return conn
 

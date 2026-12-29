@@ -3,6 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 python=python3
 if [[ -x .venv/bin/python ]]; then python=.venv/bin/python; fi
+if [[ ${1:-} == --mcp ]]; then
+  shift
+  exec "$python" mcp_server.py "$@"
+fi
+if [[ ${1:-} == --hub ]]; then
+  shift
+  exec "$python" app.py --hub "$@"
+fi
 if [[ ${1:-} == --servidor ]]; then
   shift
   exec "$python" app.py "$@"

@@ -22,7 +22,10 @@ INSTRUCTIONS = (
     '{"type":"bookmark","fragment_idx":int,"page":int,"label":str}, '
     '{"type":"search","query":str}, '
     '{"type":"set_speed","rate":float}, '
-    '{"type":"playback","command":"play|pause|next|prev"}. '
+    '{"type":"playback","command":"play|pause|next|prev"}, '
+    '{"type":"send_to_device","book_id":str,"title":str,"target":str}, '
+    '{"type":"sync_devices"}, '
+    '{"type":"undo_last_action"}. '
     'Si no se requiere ninguna acción, respondé texto plano o JSON con "actions": [].'
 )
 STOP = set('como qué que cual cuál cuales cuáles esta este esto para sobre una uno del los las por con donde'.split())
@@ -33,7 +36,7 @@ def terms(text):
     return {word for word in re.findall(r'[a-z0-9]{3,}', text) if word not in STOP}
 
 
-def context(book, index, question):
+def context(book, index, question, memory_snippets=None, annotations=None):
     parts = book['parts']
     local = range(max(0, index - 2), min(len(parts), index + 2))
     query = terms(question)
@@ -41,7 +44,25 @@ def context(book, index, question):
                     key=lambda i: (len(query & terms(parts[i]['text'])), i), reverse=True)
     chosen = sorted(set(local) | {i for i in ranked[:5] if query & terms(parts[i]['text'])})
     label = 'Página' if book['kind'] == 'pdf' else 'Sección'
-    return '\n'.join(f"{label} {parts[i]['page']}: {parts[i]['text']}" for i in chosen)
+    blocks = [f"{label} {parts[i]['page']}: {parts[i]['text']}" for i in chosen]
+    if annotations:
+        blocks.append('--- Subrayados relevantes ---')
+        for ann in list(annotations)[:12]:
+            pg = ann.get('page')
+            q = (ann.get('quote') or '').strip()
+            note = (ann.get('note') or '').strip()
+            line = f"Pág. {pg}: «{q}»" if pg else f"«{q}»"
+            if note:
+                line += f" (Nota: {note})"
+            blocks.append(line)
+    if memory_snippets:
+        blocks.append('--- Memoria del lector ---')
+        for item in list(memory_snippets)[:6]:
+            scope = item.get('scope', 'memoria')
+            content = (item.get('content') or '').strip()
+            if content:
+                blocks.append(f"[{scope}] {content}")
+    return '\n'.join(blocks)
 
 
 class LLMProvider(Protocol):
@@ -53,6 +74,42 @@ class MockProvider:
         lines = excerpts.splitlines()
         best = max(lines, key=lambda line: len(terms(question) & terms(line)))
         return f'Modo de prueba. El fragmento relacionado dice: {best}'
+
+
+class OllamaProvider:
+    """Optional local LLM provider speaking Ollama's /api/chat HTTP endpoint."""
+    models = ('llama3.2', 'qwen2.5:7b', 'mistral')
+
+    def __init__(self, base_url=None, default_model=None):
+        self.base_url = (base_url or os.environ.get('LECTOR_OLLAMA_URL', 'http://127.0.0.1:11434')).rstrip('/')
+        self.default_model = default_model or os.environ.get('LECTOR_OLLAMA_MODEL', 'llama3.2')
+
+    def answer(self, question, excerpts, history, model=''):
+        chosen_model = (model or self.default_model).strip()
+        if not chosen_model:
+            raise ValueError('Configurá un modelo de Ollama válido.')
+        messages = [{'role': 'system', 'content': INSTRUCTIONS}]
+        for turn in (history or [])[-4:]:
+            role = turn.get('role')
+            content = turn.get('content') or turn.get('text') or ''
+            if role in ('user', 'assistant') and content:
+                messages.append({'role': role, 'content': str(content)[:2000]})
+        messages.append({
+            'role': 'user',
+            'content': json.dumps(dict(question=question, excerpts=excerpts), ensure_ascii=False),
+        })
+        payload = dict(model=chosen_model, stream=False, messages=messages)
+        request = Request(
+            self.base_url + '/api/chat',
+            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            {'Content-Type': 'application/json'},
+        )
+        with urlopen(request, timeout=60) as response:
+            result = json.load(response)
+        answer = ((result.get('message') or {}).get('content') or result.get('response') or '').strip()
+        if not answer:
+            raise ValueError('Ollama no devolvió una respuesta de texto.')
+        return answer
 
 
 class OpenAIProvider:
