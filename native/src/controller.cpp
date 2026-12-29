@@ -20,6 +20,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QRegularExpression>
 #include <QUrlQuery>
 #include <QDesktopServices>
 #include <QAudioSource>
@@ -545,6 +546,8 @@ void Controller::openBook(const QString &id) {
     clearAudio();
     resetNarration();
     m_prefetchedPages.clear();
+    m_jumpStack.clear();
+    emit jumpHistoryChanged();
     if (!m_annotations.isEmpty()) {
         m_annotations.clear();
         emit annotationsChanged();
@@ -596,7 +599,7 @@ void Controller::loadBook(const QString &id) {
         setPosition(qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1));
         setBookId(id);
         setFormat(book.value(QStringLiteral("kind")).toString());
-        setPageImageUrl(m_base.resolved(QUrl(QString("/books/%1/page/%2").arg(m_bookId).arg(page()))));
+        setPageImageUrl(pageUrlFor(page()));
         setMode(QStringLiteral("paused"));
         if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
             m_narrationBook = id;
@@ -1669,7 +1672,7 @@ void Controller::setPosition(int position) {
     emit positionChanged();
     emit textChanged();
     emit pageChanged();
-    setPageImageUrl(m_base.resolved(QUrl(QString("/books/%1/page/%2").arg(m_bookId).arg(page()))));
+    setPageImageUrl(pageUrlFor(page()));
     scheduleProgressSave();
     if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
         requestHighlight(page(), m_position);
@@ -1740,21 +1743,231 @@ void Controller::setPageImageUrl(const QUrl &url) {
         prefetchAdjacentPages(page());
 }
 
+QUrl Controller::pageUrlFor(int pageNum) const {
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(m_bookId)))
+        .arg(pageNum)));
+    QUrlQuery query;
+    if (m_einkMode)
+        query.addQueryItem(QStringLiteral("format"), QStringLiteral("eink"));
+    if (m_autocrop)
+        query.addQueryItem(QStringLiteral("crop"), QStringLiteral("1"));
+    if (!query.isEmpty())
+        url.setQuery(query);
+    return url;
+}
+
+void Controller::refreshCurrentPageUrl() {
+    if (m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
+        return;
+    m_prefetchedPages.clear();
+    m_pageImageCache.clear();
+    const QUrl url = pageUrlFor(page());
+    m_pageImageUrl = url;
+    emit pageImageUrlChanged();
+    if (m_ready)
+        prefetchAdjacentPages(page());
+}
+
+void Controller::toggleEinkMode() {
+    m_einkMode = !m_einkMode;
+    emit renderOptionsChanged();
+    refreshCurrentPageUrl();
+}
+
+void Controller::toggleAutocrop() {
+    m_autocrop = !m_autocrop;
+    emit renderOptionsChanged();
+    refreshCurrentPageUrl();
+}
+
+bool Controller::smartJump(const QString &referenceText) {
+    const QString source = referenceText.trimmed().isEmpty() ? text() : referenceText.trimmed();
+    if (source.isEmpty() || m_parts.isEmpty())
+        return false;
+
+    int targetPos = -1;
+    static const QRegularExpression pageRefRe(
+        QStringLiteral("(?:p[aá]g(?:ina)?\\.?\\s*)(\\d{1,5})"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch pm = pageRefRe.match(source);
+    if (pm.hasMatch()) {
+        const int targetPage = pm.captured(1).toInt();
+        if (targetPage >= 1 && targetPage <= m_pages && targetPage != page()) {
+            for (int i = 0; i < m_parts.size(); ++i) {
+                if (m_parts[i].toMap().value(QStringLiteral("page")).toInt() == targetPage) {
+                    targetPos = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (targetPos < 0) {
+        static const QRegularExpression entityRe(
+            QStringLiteral("((?:fig(?:ura)?|tabla|ec(?:uaci[oó]n)?|eq)\\.?\\s*\\(?\\d+\\)?|\\[\\d+\\])"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch em = entityRe.match(source);
+        if (em.hasMatch()) {
+            const QString needle = em.captured(1).simplified();
+            for (int i = 0; i < m_parts.size(); ++i) {
+                if (i == m_position)
+                    continue;
+                const QString body = m_parts[i].toMap().value(QStringLiteral("text")).toString();
+                if (body.contains(needle, Qt::CaseInsensitive)) {
+                    targetPos = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (targetPos < 0 || targetPos == m_position)
+        return false;
+    if (m_jumpStack.size() >= 32)
+        m_jumpStack.removeFirst();
+    m_jumpStack.append(m_position);
+    emit jumpHistoryChanged();
+    seek(targetPos);
+    return true;
+}
+
+void Controller::jumpBack() {
+    if (m_jumpStack.isEmpty())
+        return;
+    const int prev = m_jumpStack.takeLast();
+    emit jumpHistoryChanged();
+    seek(prev);
+}
+
+void Controller::refreshSyncPanel() {
+    if (!m_ready)
+        return;
+
+    QNetworkReply *devReply = m_network->get(QNetworkRequest(m_base.resolved(QUrl(QStringLiteral("/api/devices")))));
+    connect(devReply, &QNetworkReply::finished, this, [this, devReply] {
+        devReply->deleteLater();
+        if (devReply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonObject obj = QJsonDocument::fromJson(devReply->readAll()).object();
+        QVariantList list;
+        for (const QJsonValue &v : obj.value(QStringLiteral("devices")).toArray())
+            list.append(v.toObject().toVariantMap());
+        m_devices = list;
+        emit syncPanelChanged();
+    });
+
+    QNetworkReply *statsReply = m_network->get(QNetworkRequest(m_base.resolved(QUrl(QStringLiteral("/api/sync/stats")))));
+    connect(statsReply, &QNetworkReply::finished, this, [this, statsReply] {
+        statsReply->deleteLater();
+        if (statsReply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonObject obj = QJsonDocument::fromJson(statsReply->readAll()).object();
+        m_readingStats = obj.toVariantMap();
+        emit syncPanelChanged();
+    });
+}
+
+void Controller::sendCurrentBookToDevice(const QString &deviceId) {
+    if (!m_ready || m_bookId.isEmpty())
+        return;
+    const QString safeDev = deviceId.trimmed().isEmpty() ? QStringLiteral("tablet") : deviceId.trimmed();
+    const QUrl url = m_base.resolved(QUrl(QStringLiteral("/api/devices/%1/queue")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(safeDev)))));
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QJsonObject payload{
+        {QStringLiteral("book_id"), m_bookId},
+        {QStringLiteral("title"), m_title},
+    };
+    QNetworkReply *reply = m_network->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, safeDev] {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            m_syncStatus = QStringLiteral("No se pudo encolar para %1.").arg(safeDev);
+        } else {
+            m_syncStatus = QStringLiteral("Encolado «%1» para %2.").arg(m_title, safeDev);
+            refreshSyncPanel();
+        }
+        emit syncPanelChanged();
+    });
+}
+
+void Controller::triggerSync() {
+    if (!m_ready)
+        return;
+    QNetworkRequest req(m_base.resolved(QUrl(QStringLiteral("/api/sync/trigger"))));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(req, QByteArrayLiteral("{}"));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            m_syncStatus = QStringLiteral("Error al sincronizar.");
+        } else {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            if (obj.value(QStringLiteral("ok")).toBool())
+                m_syncStatus = QStringLiteral("Sincronización completa.");
+            else
+                m_syncStatus = QStringLiteral("Modo local (sin hub remoto configurado).");
+        }
+        emit syncPanelChanged();
+        refreshSyncPanel();
+    });
+}
+
+void Controller::searchMemory(const QString &query) {
+    if (!m_ready)
+        return;
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty()) {
+        m_memoryResults.clear();
+        emit syncPanelChanged();
+        return;
+    }
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/api/sync/memory")));
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("q"), trimmed);
+    url.setQuery(q);
+    QNetworkReply *reply = m_network->get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+        QVariantList results;
+        for (const QJsonValue &v : obj.value(QStringLiteral("results")).toArray())
+            results.append(v.toObject().toVariantMap());
+        m_memoryResults = results;
+        emit syncPanelChanged();
+    });
+}
+
 void Controller::prefetchAdjacentPages(int currentPage) {
     if (!m_ready || m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
         return;
-    for (int target : {currentPage + 1, currentPage - 1}) {
+    for (int target : {currentPage + 1, currentPage + 2, currentPage - 1, currentPage - 2}) {
         if (target < 1 || target > m_pages || m_prefetchedPages.contains(target))
             continue;
         m_prefetchedPages.insert(target);
-        const QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2")
-            .arg(QString::fromLatin1(QUrl::toPercentEncoding(m_bookId))).arg(target)));
+        const QUrl url = pageUrlFor(target);
+        const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
+            .arg(m_bookId).arg(target).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
         QNetworkRequest request(url);
         request.setPriority(QNetworkRequest::LowPriority);
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
         request.setTransferTimeout(15000);
         QNetworkReply *reply = m_network->get(request);
-        connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, cacheKey] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError)
+                return;
+            const QByteArray bytes = reply->readAll();
+            QImage img;
+            if (img.loadFromData(bytes, "PNG"))
+                m_pageImageCache.insert(cacheKey, img);
+        });
     }
 }
 

@@ -7,7 +7,10 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
+#include <QVariantMap>
 #include <QDesktopServices>
+
+#include "pageimageprovider.h"
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -84,6 +87,14 @@ class Controller : public QObject {
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged)
     Q_PROPERTY(double playbackSpeed READ playbackSpeed NOTIFY playbackSpeedChanged)
     Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
+    Q_PROPERTY(bool einkMode READ einkMode NOTIFY renderOptionsChanged)
+    Q_PROPERTY(bool autocrop READ autocrop NOTIFY renderOptionsChanged)
+    Q_PROPERTY(bool canJumpBack READ canJumpBack NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(int jumpDepth READ jumpDepth NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(QVariantList devices READ devices NOTIFY syncPanelChanged)
+    Q_PROPERTY(QVariantList memoryResults READ memoryResults NOTIFY syncPanelChanged)
+    Q_PROPERTY(QVariantMap readingStats READ readingStats NOTIFY syncPanelChanged)
+    Q_PROPERTY(QString syncStatus READ syncStatus NOTIFY syncPanelChanged)
 
 public:
     explicit Controller(QObject *parent = nullptr);
@@ -140,6 +151,24 @@ public:
     QString searchQuery() const { return m_searchQuery; }
     double playbackSpeed() const { return m_playbackSpeed; }
     QString exportedMarkdown() const { return m_exportedMarkdown; }
+    bool einkMode() const { return m_einkMode; }
+    bool autocrop() const { return m_autocrop; }
+    bool canJumpBack() const { return !m_jumpStack.isEmpty(); }
+    int jumpDepth() const { return m_jumpStack.size(); }
+    QVariantList devices() const { return m_devices; }
+    QVariantList memoryResults() const { return m_memoryResults; }
+    QVariantMap readingStats() const { return m_readingStats; }
+    QString syncStatus() const { return m_syncStatus; }
+    PageImageCache *pageImageCache() { return &m_pageImageCache; }
+
+    Q_INVOKABLE void toggleEinkMode();
+    Q_INVOKABLE void toggleAutocrop();
+    Q_INVOKABLE bool smartJump(const QString &referenceText = QString());
+    Q_INVOKABLE void jumpBack();
+    Q_INVOKABLE void refreshSyncPanel();
+    Q_INVOKABLE void sendCurrentBookToDevice(const QString &deviceId);
+    Q_INVOKABLE void triggerSync();
+    Q_INVOKABLE void searchMemory(const QString &query);
 
     Q_INVOKABLE void toggleSaveNarration();
     Q_INVOKABLE void refreshAnnotations();
@@ -230,6 +259,9 @@ signals:
     void playbackSpeedChanged();
     void exportedMarkdownChanged();
     void searchRequested(const QString &query);
+    void renderOptionsChanged();
+    void jumpHistoryChanged();
+    void syncPanelChanged();
 
 private:
     void readReadiness();
@@ -238,6 +270,8 @@ private:
     void scheduleProgressSave();
     void saveProgress();
     void prefetchAdjacentPages(int currentPage);
+    QUrl pageUrlFor(int pageNum) const;
+    void refreshCurrentPageUrl();
     void executeActions(const QJsonArray &actions);
     void persistPlaybackSpeed(double rate);
     void requestNarration();
@@ -355,6 +389,14 @@ private:
     QTimer m_progressTimer;
     bool m_progressDirty = false;
     QSet<int> m_prefetchedPages;
+    PageImageCache m_pageImageCache;
+    bool m_einkMode = false;
+    bool m_autocrop = false;
+    QList<int> m_jumpStack;
+    QVariantList m_devices;
+    QVariantList m_memoryResults;
+    QVariantMap m_readingStats;
+    QString m_syncStatus;
     QVariantList m_annotations;
     QVariantList m_toc;
     QVariantList m_searchResults;

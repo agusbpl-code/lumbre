@@ -205,6 +205,8 @@ ApplicationWindow {
     Shortcut { sequence: "?"; enabled: !settingsDialog.opened; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+Return"; enabled: !settingsDialog.opened; onActivated: backend.ask(question.text) }
     Shortcut { sequence: "Ctrl+Shift+V"; enabled: !settingsDialog.opened; onActivated: backend.toggleConversation() }
+    Shortcut { sequence: "Ctrl+J"; enabled: !settingsDialog.opened && backend.ready; onActivated: backend.smartJump() }
+    Shortcut { sequence: "Alt+Left"; enabled: !settingsDialog.opened && backend.canJumpBack; onActivated: backend.jumpBack() }
 
     Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(-1, 0) }
     Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled; onActivated: view.pan(0, 1) }
@@ -604,11 +606,15 @@ ApplicationWindow {
                         id: studyTabs
                         Layout.fillWidth: true
                         currentIndex: win.studyTab
-                        onCurrentIndexChanged: win.studyTab = currentIndex
+                        onCurrentIndexChanged: {
+                            win.studyTab = currentIndex
+                            if (currentIndex === 3) backend.refreshSyncPanel()
+                        }
 
                         TabButton { objectName: "notesTab"; text: qsTr("Notas") }
                         TabButton { objectName: "tocTab"; text: qsTr("Índice") }
                         TabButton { objectName: "searchTab"; text: qsTr("Buscar") }
+                        TabButton { objectName: "syncTab"; text: qsTr("Sync") }
                     }
 
                     StackLayout {
@@ -816,6 +822,125 @@ ApplicationWindow {
                                             maximumLineCount: 3
                                             elide: Text.ElideRight
                                             font.pixelSize: 12
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Tab 3: Dispositivos, Sync, Vista E-Ink y Memoria SSOT
+                        ColumnLayout {
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Button {
+                                    objectName: "einkToggle"
+                                    text: backend.einkMode ? qsTr("E-Ink ✓") : qsTr("E-Ink")
+                                    onClicked: backend.toggleEinkMode()
+                                }
+                                Button {
+                                    objectName: "cropToggle"
+                                    text: backend.autocrop ? qsTr("Recorte ✓") : qsTr("Recorte")
+                                    onClicked: backend.toggleAutocrop()
+                                }
+                                Item { Layout.fillWidth: true }
+                                Button {
+                                    objectName: "jumpBackBtn"
+                                    text: qsTr("Volver")
+                                    enabled: backend.canJumpBack
+                                    onClicked: backend.jumpBack()
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Button {
+                                    objectName: "sendTabletBtn"
+                                    Layout.fillWidth: true
+                                    text: qsTr("→ Tablet")
+                                    enabled: backend.ready && backend.bookId.length > 0
+                                    onClicked: backend.sendCurrentBookToDevice("tablet")
+                                }
+                                Button {
+                                    objectName: "sendKindleBtn"
+                                    Layout.fillWidth: true
+                                    text: qsTr("→ Kindle")
+                                    enabled: backend.ready && backend.bookId.length > 0
+                                    onClicked: backend.sendCurrentBookToDevice("kindle")
+                                }
+                                Button {
+                                    objectName: "syncNowBtn"
+                                    text: qsTr("Sync")
+                                    enabled: backend.ready
+                                    onClicked: backend.triggerSync()
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: backend.syncStatus.length > 0
+                                text: backend.syncStatus
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 11
+                                color: theme.accent
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                font.pixelSize: 11
+                                color: theme.foreground
+                                opacity: 0.8
+                                text: qsTr("Racha: %1 d · Hoy: %2 min · Libros: %3")
+                                    .arg(backend.readingStats.streak_days || 0)
+                                    .arg(Math.round((backend.readingStats.today_seconds || 0) / 60))
+                                    .arg(backend.readingStats.total_books || 0)
+                            }
+
+                            TextField {
+                                id: memoryInput
+                                objectName: "memoryInput"
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Buscar memoria SSOT…")
+                                onAccepted: backend.searchMemory(text)
+                            }
+
+                            ListView {
+                                objectName: "memoryList"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 4
+                                model: backend.memoryResults.length > 0 ? backend.memoryResults : backend.devices
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    implicitHeight: syncItemCol.implicitHeight + 10
+                                    radius: 4
+                                    color: theme.background
+                                    border.color: theme.colors.selection
+                                    border.width: 1
+                                    ColumnLayout {
+                                        id: syncItemCol
+                                        anchors.fill: parent
+                                        anchors.margins: 5
+                                        spacing: 2
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.scope ? ("[" + modelData.scope + "]") : (modelData.name || modelData.device_id || "")
+                                            font.pixelSize: 11
+                                            color: theme.accent
+                                            elide: Text.ElideRight
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.content ? modelData.content : (qsTr("Pendientes: %1").arg(modelData.pending_queue || 0))
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
+                                            font.pixelSize: 11
                                         }
                                     }
                                 }

@@ -33,6 +33,7 @@
 
 #include "controller.h"
 #include "filepicker.h"
+#include "pageimageprovider.h"
 #include "theme.h"
 #include "voicecommand.h"
 #include "voiceinput.h"
@@ -1851,6 +1852,106 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(drawer->isVisible(), 3000);
         QCOMPARE(window->property("studyTab").toInt(), 2);
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void pageImageCacheEnforcesByteBudgetAndBenchmark() {
+        QImage img(50, 50, QImage::Format_ARGB32); // 10,000 bytes
+        img.fill(Qt::white);
+        const qsizetype singleBytes = img.sizeInBytes();
+        QVERIFY(singleBytes > 0);
+
+        PageImageCache cache(singleBytes * 2 + 512);
+        QVERIFY(cache.insert(QStringLiteral("p1"), img));
+        QVERIFY(cache.insert(QStringLiteral("p2"), img));
+        QCOMPARE(cache.count(), 2);
+        QVERIFY(cache.insert(QStringLiteral("p3"), img));
+        QCOMPARE(cache.count(), 2);
+        QVERIFY(cache.bytesUsed() <= cache.maxBytes());
+        QVERIFY(!cache.contains(QStringLiteral("p1")));
+        QVERIFY(cache.contains(QStringLiteral("p2")));
+        QVERIFY(cache.contains(QStringLiteral("p3")));
+
+        // Oversized single image (> maxBytes / 2) is rejected
+        QImage huge(200, 200, QImage::Format_ARGB32);
+        huge.fill(Qt::black);
+        QVERIFY(!cache.insert(QStringLiteral("huge"), huge));
+
+        // 1000 LRU lookups benchmark
+        QElapsedTimer timer;
+        timer.start();
+        for (int i = 0; i < 1000; ++i) {
+            const QString key = (i % 2 == 0) ? QStringLiteral("p2") : QStringLiteral("p3");
+            QVERIFY(!cache.get(key).isNull());
+        }
+        const qint64 elapsedMs = timer.elapsed();
+        qInfo("PageImageCache 1000 LRU hits: %lld ms", static_cast<long long>(elapsedMs));
+        QVERIFY(elapsedMs < 50);
+    }
+
+    void smartJumpAndJumpBackStack() {
+        FakeService service;
+        const QJsonObject pdfBook{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Muestra PDF")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 3},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Ver Figura 2 para el resultado.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Desarrollo intermedio.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Figura 2: curva sigmoide.")}},
+            }},
+        };
+        service.book = QJsonDocument(pdfBook).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QVERIFY(!controller.canJumpBack());
+
+        QVERIFY(controller.smartJump());
+        QCOMPARE(controller.position(), 2);
+        QVERIFY(controller.canJumpBack());
+        QCOMPARE(controller.jumpDepth(), 1);
+
+        controller.jumpBack();
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(!controller.canJumpBack());
+        controller.stop();
+    }
+
+    void einkAutocropAndRenderQueryParams() {
+        FakeService service;
+        const QJsonObject pdfBook{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Muestra PDF")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 3},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Página uno.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("Página dos.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Página tres.")}},
+            }},
+        };
+        service.book = QJsonDocument(pdfBook).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.toggleEinkMode();
+        QVERIFY(controller.einkMode());
+        QVERIFY(controller.pageImageUrl().toString().contains(QStringLiteral("format=eink")));
+
+        controller.toggleAutocrop();
+        QVERIFY(controller.autocrop());
+        QVERIFY(controller.pageImageUrl().toString().contains(QStringLiteral("crop=1")));
         controller.stop();
     }
 };
