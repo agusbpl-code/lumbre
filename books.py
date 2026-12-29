@@ -560,9 +560,176 @@ def page_words_normalized(source, page, *, book_id=None):
     return dict(page=page_num, width=width, height=height, words=normalized)
 
 
+_WORD_STRIP_CHARS = '.,;:¡¿!?()[]{}"\'`“”‘’«»…—–-*†‡§'
+_HYPHEN_ENDINGS = ('-', '\u2010', '\u2011', '\u00ad')
+_STRAY_PAGE_NUM_RE = re.compile(r'^\d{1,5}$')
+
+
 def _norm_word(word):
-    return ''.join(c for c in unicodedata.normalize('NFD', word.lower())
-                   if not unicodedata.combining(c)).strip('.,;:¡¿!?()[]"\'…')
+    cleaned = word.replace('\u00ad', '').lower()
+    return ''.join(c for c in unicodedata.normalize('NFD', cleaned)
+                   if not unicodedata.combining(c)).strip(_WORD_STRIP_CHARS)
+
+
+def _norm_word_compact(word):
+    return re.sub(r'[-\u2010\u2011\u00ad]', '', _norm_word(word))
+
+
+def _has_trailing_hyphen(raw_word):
+    stripped = raw_word.rstrip('.,;:!?)]}"\'”’»')
+    return bool(stripped) and stripped.endswith(_HYPHEN_ENDINGS)
+
+
+def _match_word_indices(words, target):
+    """Return ordered list of matched word indices in `words`, or None."""
+    n = len(words)
+    m = len(target)
+    if not n or not m:
+        return None
+    norm_words = [_norm_word(w['text']) for w in words]
+    first = target[0]
+
+    # Fast path: exact contiguous normalized subsequence.
+    for start in range(n - m + 1):
+        if norm_words[start] == first and norm_words[start:start + m] == target:
+            return list(range(start, start + m))
+
+    # Resilient path: handle hyphenated line breaks, stripped internal hyphens,
+    # and isolated stray page numbers inside multi-word fragments.
+    compact_target = [re.sub(r'[-\u2010\u2011\u00ad]', '', t) for t in target]
+    allow_skip_num = m >= 3
+    for start in range(n):
+        nw0 = norm_words[start]
+        if not nw0:
+            continue
+        cw0 = _norm_word_compact(words[start]['text'])
+        ct0 = compact_target[0]
+        if nw0 != first and cw0 != ct0 and not (
+            _has_trailing_hyphen(words[start]['text']) and ct0.startswith(cw0) and len(cw0) >= 1
+        ):
+            continue
+
+        indices = []
+        i = start
+        j = 0
+        ok = True
+        while j < m:
+            if i >= n:
+                ok = False
+                break
+            raw = words[i]['text']
+            nw = norm_words[i]
+            if not nw:
+                i += 1
+                continue
+            cw = _norm_word_compact(raw)
+            ct = compact_target[j]
+
+            # Exact or hyphen-insensitive match.
+            if nw == target[j] or (ct and cw == ct):
+                indices.append(i)
+                i += 1
+                j += 1
+                continue
+
+            # PDF hyphenated word split across two words (e.g. "prob-" + "ability").
+            if _has_trailing_hyphen(raw) and i + 1 < n and ct:
+                k = i + 1
+                combined = cw
+                part_indices = [i]
+                while k < n and len(combined) < len(ct):
+                    nxt_raw = words[k]['text']
+                    nxt_cw = _norm_word_compact(nxt_raw)
+                    if not nxt_cw:
+                        k += 1
+                        continue
+                    combined += nxt_cw
+                    part_indices.append(k)
+                    if combined == ct:
+                        break
+                    if not _has_trailing_hyphen(nxt_raw):
+                        break
+                    k += 1
+                if combined == ct:
+                    indices.extend(part_indices)
+                    i = k + 1
+                    j += 1
+                    continue
+
+            # Fragment word split across consecutive PDF words without hyphen.
+            if j + 1 < m and cw == ct0 and i == start:
+                ok = False
+                break
+
+            # Isolated stray page number inside a multi-word fragment.
+            if allow_skip_num and j > 0 and _STRAY_PAGE_NUM_RE.match(raw.strip()):
+                i += 1
+                continue
+
+            ok = False
+            break
+
+        if ok and j == m and indices:
+            return indices
+    return None
+
+
+def _cluster_word_lines(matched_words):
+    """Group matched word rects into visual lines and return (union_rect, line_rects)."""
+    ordered = sorted(
+        matched_words,
+        key=lambda w: ((w['yMin'] + w['yMax']) * 0.5, w['xMin']),
+    )
+    lines = []
+    line_mid = None
+    line_h = None
+    for w in ordered:
+        y0 = float(w['yMin'])
+        y1 = float(w['yMax'])
+        h = max(0.0, y1 - y0)
+        mid = (y0 + y1) * 0.5
+        if line_mid is None or abs(mid - line_mid) > max(2.0, min(line_h, h or line_h) * 0.6):
+            lines.append([w])
+            line_mid = mid
+            line_h = h or 10.0
+        else:
+            lines[-1].append(w)
+            line_mid = (line_mid + mid) * 0.5
+            line_h = max(line_h, h)
+
+    line_rects = [
+        dict(
+            xMin=min(float(w['xMin']) for w in line),
+            yMin=min(float(w['yMin']) for w in line),
+            xMax=max(float(w['xMax']) for w in line),
+            yMax=max(float(w['yMax']) for w in line),
+        )
+        for line in lines
+    ]
+    union_rect = dict(
+        xMin=min(r['xMin'] for r in line_rects),
+        yMin=min(r['yMin'] for r in line_rects),
+        xMax=max(r['xMax'] for r in line_rects),
+        yMax=max(r['yMax'] for r in line_rects),
+    )
+    return union_rect, line_rects
+
+
+def locate_fragment_lines(data, page, fragment, *, layout=None, book_id=None):
+    """Return (union_rect, line_rects) in PDF points, or (None, []) if not located."""
+    if layout is None:
+        layout = page_words(data, page, book_id=book_id)
+    if layout['width'] is None or not layout['words']:
+        return None, []
+    target = [norm for w in fragment.split() if (norm := _norm_word(w))]
+    if not target:
+        return None, []
+    words = layout['words']
+    indices = _match_word_indices(words, target)
+    if not indices:
+        return None, []
+    matched_words = [words[p] for p in indices]
+    return _cluster_word_lines(matched_words)
 
 
 def locate_fragment(data, page, fragment, *, layout=None, book_id=None):
@@ -573,28 +740,8 @@ def locate_fragment(data, page, fragment, *, layout=None, book_id=None):
     rectángulo que las contiene. Nunca inventa coordenadas: si el pasaje no se
     encuentra, devuelve None.
     """
-    if layout is None:
-        layout = page_words(data, page, book_id=book_id)
-    if layout['width'] is None or not layout['words']:
-        return None
-    target = [norm for w in fragment.split() if (norm := _norm_word(w))]
-    if not target:
-        return None
-    words = layout['words']
-    norm_words = [_norm_word(w['text']) for w in words]
-    span = None
-    m = len(target)
-    first = target[0]
-    for start in range(len(norm_words) - m + 1):
-        if norm_words[start] == first and norm_words[start:start + m] == target:
-            span = range(start, start + m)
-            break
-    if span is None:
-        return None
-    return dict(xMin=min(words[p]['xMin'] for p in span),
-                yMin=min(words[p]['yMin'] for p in span),
-                xMax=max(words[p]['xMax'] for p in span),
-                yMax=max(words[p]['yMax'] for p in span))
+    union_rect, _ = locate_fragment_lines(data, page, fragment, layout=layout, book_id=book_id)
+    return union_rect
 
 
 def page_layout(data, page, book_id=None):
@@ -628,17 +775,28 @@ def scale_rect(rect, layout):
                 imageHeight=layout['imageSize']['height'])
 
 
+def _normalize_rect(rect, page_w, page_h):
+    if not page_w or not page_h or page_w <= 0 or page_h <= 0:
+        return None
+    nx = max(0.0, min(1.0, float(rect['xMin']) / page_w))
+    ny = max(0.0, min(1.0, float(rect['yMin']) / page_h))
+    nw = max(0.0, min(1.0 - nx, (float(rect['xMax']) - float(rect['xMin'])) / page_w))
+    nh = max(0.0, min(1.0 - ny, (float(rect['yMax']) - float(rect['yMin'])) / page_h))
+    return dict(x=round(nx, 6), y=round(ny, 6), w=round(nw, 6), h=round(nh, 6))
+
+
 def fragment_location(data, page, fragment, book_id=None):
     """Rect del pasaje en píxeles de la imagen renderizada, o None.
 
     Devuelve dict con x, y, width, height en píxeles de la imagen de pdftoppm,
-    más imageWidth/imageHeight. Devuelve None si el pasaje no es localizable,
-    sin inventar coordenadas.
+    imageWidth/imageHeight, imageSize, rect (unión), rects (por línea en px)
+    y normRects (por línea normalizados 0.0..1.0). Devuelve None si el pasaje
+    no es localizable, sin inventar coordenadas.
     """
     cache_id = _source_cache_id(data, book_id)
     layout = page_words(data, page, book_id=cache_id)
-    rect = locate_fragment(data, page, fragment, layout=layout, book_id=cache_id)
-    if rect is None:
+    union_rect, line_rects = locate_fragment_lines(data, page, fragment, layout=layout, book_id=cache_id)
+    if union_rect is None:
         return None
     cached_layout = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
     image_size = _cached_image_size(cached_layout)
@@ -648,7 +806,37 @@ def fragment_location(data, page, fragment, book_id=None):
         DEFAULT_PAGE_CACHE.put_layout(cache_id, page, full_layout, dpi=1500)
     else:
         full_layout = dict(layout, imageSize=dict(width=image_size[0], height=image_size[1]))
-    return scale_rect(rect, full_layout)
+    scaled = scale_rect(union_rect, full_layout)
+    if scaled is None:
+        return None
+    page_w = float(full_layout['width'])
+    page_h = float(full_layout['height'])
+    scale_x = full_layout['imageSize']['width'] / page_w
+    scale_y = full_layout['imageSize']['height'] / page_h
+    union_box = dict(
+        x=scaled['x'],
+        y=scaled['y'],
+        width=scaled['width'],
+        height=scaled['height'],
+    )
+    scaled_lines = [
+        dict(
+            x=r['xMin'] * scale_x,
+            y=r['yMin'] * scale_y,
+            width=(r['xMax'] - r['xMin']) * scale_x,
+            height=(r['yMax'] - r['yMin']) * scale_y,
+        )
+        for r in line_rects
+    ]
+    norm_lines = [
+        nr for r in line_rects
+        if (nr := _normalize_rect(r, page_w, page_h)) is not None
+    ]
+    scaled['rect'] = union_box
+    scaled['rects'] = scaled_lines
+    scaled['normRects'] = norm_lines
+    scaled['imageSize'] = dict(width=scaled['imageWidth'], height=scaled['imageHeight'])
+    return scaled
 
 
 # ---------------------------------------------------------------------------

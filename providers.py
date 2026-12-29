@@ -379,7 +379,17 @@ class LocalCliProvider:
         self.timeout = max(1, min(300, int(timeout)))
 
     def answer(self, question, excerpts, history, model=''):
+        model_text = str(model or '').strip()
         cmd = self.command if self._explicit_command else os.environ.get('LECTOR_CLI_COMMAND', '').strip()
+        sub_model = model_text
+        if not cmd and model_text and model_text != 'default':
+            if ':' in model_text:
+                cand, sub = model_text.split(':', 1)
+                cmd = cand.strip()
+                sub_model = sub.strip()
+            else:
+                cmd = model_text
+                sub_model = ''
         if not cmd or any(c.isspace() or ord(c) < 32 for c in cmd):
             raise ValueError('Configurá LECTOR_CLI_COMMAND con un ejecutable válido (ej. agy o gemini).')
         binary = shutil.which(cmd)
@@ -393,11 +403,14 @@ class LocalCliProvider:
                 question=question,
                 excerpts=excerpts,
                 history=safe_history,
-                **({'model': model.strip()} if model and model.strip() else {}),
+                **({'model': sub_model} if sub_model else {}),
             ),
             ensure_ascii=False,
         )
-        argv = build_cli_args(binary, payload, mode=mode, extra_args=self.extra_args)
+        extra_args = self.extra_args
+        if sub_model and cmd == 'agy' and '--model' not in extra_args:
+            extra_args = (*extra_args, '--model', sub_model)
+        argv = build_cli_args(binary, payload, mode=mode, extra_args=extra_args)
         stdin_bytes = payload.encode('utf-8') if mode == 'stdin' else None
         try:
             proc = subprocess.run(

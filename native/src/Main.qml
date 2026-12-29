@@ -33,6 +33,7 @@ ApplicationWindow {
     property string editingNoteText: ""
     property string editingNoteColor: "yellow"
     property var annotationOverlaysModel: []
+    property var highlightStripsModel: []
     property bool selectionBarOpen: false
     property bool selectionNoteMode: false
     property string selectionQuote: ""
@@ -50,7 +51,7 @@ ApplicationWindow {
                                         || noteInput.activeFocus || memoryInput.activeFocus
                                         || selectionNoteInput.activeFocus
                                         || win.editingNoteId.length > 0
-                                        || library.popup.visible || goToPageDialog.opened
+                                        || goToPageDialog.opened
                                         || commandPaletteDialog.opened || libraryDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
                                             && !settingsDialog.opened && !help.opened
@@ -70,8 +71,8 @@ ApplicationWindow {
         Material.roundedScale: theme.radius
         focusPolicy: Qt.TabFocus
         Accessible.name: text
-        ToolTip.visible: hovered
-        ToolTip.delay: 400
+        ToolTip.visible: hovered && text.length > 0
+        ToolTip.delay: 200
         ToolTip.text: text
         background: Rectangle {
             radius: theme.radius
@@ -249,7 +250,9 @@ ApplicationWindow {
         }
     }
 
-    function computePdfWordSelection(pageNum, nx0, ny0, nx1, ny1, targetW, targetH) {
+    function computePdfWordSelection(pageNum, nx0, ny0, nx1, ny1, targetW, targetH, offsetX, offsetY) {
+        const padX = offsetX || 0;
+        const padY = offsetY || 0;
         const layout = backend.pageWordsFor(pageNum);
         const words = (layout && layout.words) ? layout.words : [];
         const lw = (layout && layout.width > 0) ? Number(layout.width) : 0;
@@ -349,8 +352,8 @@ ApplicationWindow {
         for (let i = 0; i < lineRects.length; ++i) {
             const lr = lineRects[i];
             scaledRects.push({
-                x: lr.x0 * targetW,
-                y: lr.y0 * targetH,
+                x: padX + lr.x0 * targetW,
+                y: padY + lr.y0 * targetH,
                 width: Math.max(2, (lr.x1 - lr.x0) * targetW),
                 height: Math.max(2, (lr.y1 - lr.y0) * targetH)
             });
@@ -451,18 +454,27 @@ ApplicationWindow {
         if (toc.length === 0 || pages <= 1)
             return [];
         const seen = {};
-        const out = [];
+        const all = [];
         for (let i = 0; i < toc.length; ++i) {
             const ch = toc[i];
             if (!ch) continue;
+            if (ch.level !== undefined && Number(ch.level) > 1) continue;
             const p = Math.max(1, Math.min(pages, ch.page || 1));
             if (seen[p]) continue;
             seen[p] = true;
-            out.push({
+            all.push({
                 ratio: (p - 1) / (pages - 1),
                 page: p,
                 title: ch.title || ""
             });
+        }
+        const maxTicks = 24;
+        if (all.length <= maxTicks)
+            return all;
+        const out = [];
+        const step = (all.length - 1) / (maxTicks - 1);
+        for (let i = 0; i < maxTicks; ++i) {
+            out.push(all[Math.round(i * step)]);
         }
         return out;
     }
@@ -609,25 +621,89 @@ ApplicationWindow {
         refreshAnnotationOverlays();
         const h = parsedHighlight();
         if (!h || !h.locatable || !view.showingPdf) {
+            win.highlightStripsModel = [];
             highlightOverlay.visible = false;
             return;
         }
-        const rect = h;
         const onRight = view.showingSpread && view.spreadRightPage > 0 && backend.page === view.spreadRightPage;
         const targetImg = onRight ? pageImageRight : pageImage;
-        if (rect.imageWidth <= 0 || targetImg.sourceSize.width <= 0 || targetImg.width <= 0) {
+        if (targetImg.sourceSize.width <= 0 || targetImg.width <= 0 || targetImg.height <= 0) {
+            win.highlightStripsModel = [];
             highlightOverlay.visible = false;
             return;
         }
-        const scale = targetImg.width / rect.imageWidth;
-        const rx = rect.x * scale, ry = rect.y * scale;
-        const rw = rect.width * scale, rh = rect.height * scale;
+        const pw = targetImg.paintedWidth > 0 ? targetImg.paintedWidth : targetImg.width;
+        const ph = targetImg.paintedHeight > 0 ? targetImg.paintedHeight : targetImg.height;
+        const padX = (targetImg.width - pw) * 0.5;
+        const padY = (targetImg.height - ph) * 0.5;
+        const imgW = h.imageWidth > 0 ? Number(h.imageWidth) : 0;
+        const imgH = h.imageHeight > 0 ? Number(h.imageHeight) : (imgW > 0 ? imgW * (ph / Math.max(1, pw)) : 0);
+
+        const rawList = Array.isArray(h.normRects) && h.normRects.length > 0
+            ? { items: h.normRects, normalized: true }
+            : (Array.isArray(h.rects) && h.rects.length > 0
+               ? { items: h.rects, normalized: false }
+               : { items: [h], normalized: false });
+
+        const absStrips = [];
+        for (let i = 0; i < rawList.items.length; ++i) {
+            const r = rawList.items[i];
+            if (!r) continue;
+            let sx = 0, sy = 0, sw = 0, sh = 0;
+            const isNorm = rawList.normalized || (r.w !== undefined && r.h !== undefined && !(r.imageWidth > 0));
+            if (isNorm) {
+                const nw = r.w !== undefined ? Number(r.w) : Number(r.width || 0);
+                const nh = r.h !== undefined ? Number(r.h) : Number(r.height || 0);
+                sx = padX + Number(r.x || 0) * pw;
+                sy = padY + Number(r.y || 0) * ph;
+                sw = nw * pw;
+                sh = nh * ph;
+            } else {
+                const rw = r.imageWidth > 0 ? Number(r.imageWidth) : imgW;
+                const rh = r.imageHeight > 0 ? Number(r.imageHeight) : imgH;
+                if (rw <= 0 || rh <= 0) continue;
+                sx = padX + (Number(r.x || 0) / rw) * pw;
+                sy = padY + (Number(r.y || 0) / rh) * ph;
+                sw = (Number(r.width || 0) / rw) * pw;
+                sh = (Number(r.height || 0) / rh) * ph;
+            }
+            if (sw <= 0 || sh <= 0) continue;
+            absStrips.push({ x: sx, y: sy, width: sw, height: sh });
+        }
+
+        if (absStrips.length === 0) {
+            win.highlightStripsModel = [];
+            highlightOverlay.visible = false;
+            return;
+        }
+
+        let minX = absStrips[0].x, minY = absStrips[0].y;
+        let maxX = absStrips[0].x + absStrips[0].width;
+        let maxY = absStrips[0].y + absStrips[0].height;
+        for (let i = 1; i < absStrips.length; ++i) {
+            minX = Math.min(minX, absStrips[i].x);
+            minY = Math.min(minY, absStrips[i].y);
+            maxX = Math.max(maxX, absStrips[i].x + absStrips[i].width);
+            maxY = Math.max(maxY, absStrips[i].y + absStrips[i].height);
+        }
+
+        const localStrips = [];
+        for (let i = 0; i < absStrips.length; ++i) {
+            localStrips.push({
+                x: absStrips[i].x - minX,
+                y: absStrips[i].y - minY,
+                width: absStrips[i].width,
+                height: absStrips[i].height
+            });
+        }
+
         const readingX = (view.contentWidth - reading.width) / 2;
         const offsetX = onRight ? pageFrameRight.x : 0;
-        highlightOverlay.x = readingX + offsetX + rx;
-        highlightOverlay.y = view.pageMargin + ry;
-        highlightOverlay.width = rw;
-        highlightOverlay.height = rh;
+        highlightOverlay.x = readingX + offsetX + minX;
+        highlightOverlay.y = view.pageMargin + minY;
+        highlightOverlay.width = maxX - minX;
+        highlightOverlay.height = maxY - minY;
+        win.highlightStripsModel = localStrips;
         highlightOverlay.visible = true;
     }
 
@@ -641,10 +717,15 @@ ApplicationWindow {
         const rect = h;
         const onRight = view.showingSpread && view.spreadRightPage > 0 && backend.page === view.spreadRightPage;
         const targetImg = onRight ? pageImageRight : pageImage;
-        if (rect.imageWidth <= 0 || targetImg.sourceSize.width <= 0 || targetImg.width <= 0) return;
-        const scale = targetImg.width / rect.imageWidth;
-        const rx = rect.x * scale, ry = rect.y * scale;
-        const rw = rect.width * scale, rh = rect.height * scale;
+        if (rect.imageWidth <= 0 || targetImg.sourceSize.width <= 0 || targetImg.width <= 0 || targetImg.height <= 0) return;
+        const pw = targetImg.paintedWidth > 0 ? targetImg.paintedWidth : targetImg.width;
+        const ph = targetImg.paintedHeight > 0 ? targetImg.paintedHeight : targetImg.height;
+        const padX = (targetImg.width - pw) * 0.5;
+        const padY = (targetImg.height - ph) * 0.5;
+        const scaleX = pw / rect.imageWidth;
+        const scaleY = rect.imageHeight > 0 ? ph / rect.imageHeight : scaleX;
+        const rx = padX + rect.x * scaleX, ry = padY + rect.y * scaleY;
+        const rw = rect.width * scaleX, rh = rect.height * scaleY;
         const readingX = (view.contentWidth - reading.width) / 2;
         const offsetX = onRight ? pageFrameRight.x : 0;
         const cx = readingX + offsetX + rx;
@@ -1002,25 +1083,10 @@ ApplicationWindow {
                 anchors.margins: 8
                 spacing: 4
 
-                ComboBox {
-                    id: library
-                    objectName: "library"
-                    model: backend.library
-                    textRole: "title"
-                    currentIndex: indexOfBook(backend.bookId)
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    Accessible.name: qsTr("Biblioteca")
-                    ToolTip.visible: hovered && currentText.length > 0
-                    ToolTip.delay: 400
-                    ToolTip.text: currentText
-                    onActivated: backend.openBook(model[currentIndex].id)
-                }
-
                 IconButton {
-                    objectName: "openLibrary"
-                    glyph: "page"
-                    text: qsTr("Biblioteca visual (Ctrl+L)")
+                    objectName: "library"
+                    glyph: "library"
+                    text: qsTr("Biblioteca (Ctrl+L)")
                     enabled: backend.ready
                     onClicked: win.openLibraryDialog()
                 }
@@ -1028,52 +1094,13 @@ ApplicationWindow {
                 IconButton {
                     objectName: "import"
                     glyph: "import"
-                    text: qsTr("Importar")
+                    text: qsTr("Importar PDF o EPUB")
                     enabled: backend.ready
                     onClicked: backend.importBook()
                 }
 
-                IconButton {
-                    objectName: "textMode"
-                    glyph: backend.textView ? "page" : "text"
-                    text: backend.textView ? qsTr("Ver página") : qsTr("Ver texto")
-                    visible: backend.format === "pdf" && backend.size > 0
-                    enabled: backend.ready
-                    onClicked: backend.toggleTextView()
-                }
-
-                IconButton {
-                    objectName: "spreadMode"
-                    glyph: "page"
-                    text: backend.spreadMode ? qsTr("Vista de una página (S)") : qsTr("Vista de dos páginas (S)")
-                    visible: backend.format === "pdf" && backend.size > 0 && !backend.textView && win.width >= 900
-                    followed: backend.spreadMode
-                    enabled: backend.ready && backend.pages > 1
-                    onClicked: backend.spreadMode = !backend.spreadMode
-                    contentItem: Item {
-                        implicitWidth: 22
-                        implicitHeight: 22
-                        Row {
-                            anchors.centerIn: parent
-                            spacing: 2
-                            Rectangle {
-                                width: 8
-                                height: 14
-                                radius: 1.5
-                                color: "transparent"
-                                border.width: 1.5
-                                border.color: backend.spreadMode ? theme.accentForeground : theme.foreground
-                            }
-                            Rectangle {
-                                width: 8
-                                height: 14
-                                radius: 1.5
-                                color: "transparent"
-                                border.width: 1.5
-                                border.color: backend.spreadMode ? theme.accentForeground : theme.foreground
-                            }
-                        }
-                    }
+                Item {
+                    Layout.fillWidth: true
                 }
 
                 IconButton {
@@ -1093,29 +1120,23 @@ ApplicationWindow {
                 }
 
                 IconButton {
-                    objectName: "zoomReset"
-                    glyph: "zoom-reset"
-                    text: qsTr("Restablecer zoom (0)")
-                    enabled: backend.size > 0 && view.zoomLevel !== 0
-                    onClicked: view.setZoom(0)
+                    objectName: "spreadMode"
+                    glyph: "spread"
+                    text: backend.spreadMode ? qsTr("Una página (S)") : qsTr("Doble página (S)")
+                    visible: backend.format === "pdf" && backend.size > 0 && !backend.textView && win.width >= 900
+                    followed: backend.spreadMode
+                    icon.color: backend.spreadMode ? theme.accentForeground : theme.foreground
+                    enabled: backend.ready && backend.pages > 1
+                    onClicked: backend.spreadMode = !backend.spreadMode
                 }
 
                 IconButton {
-                    objectName: "followReader"
-                    glyph: "follow"
-                    text: backend.followReader ? qsTr("Dejar de seguir lector") : qsTr("Seguir lector")
-                    followed: backend.followReader
-                    icon.color: backend.followReader ? theme.accentForeground : theme.foreground
-                    enabled: backend.size > 0 && backend.format === "pdf" && !backend.textView
-                    onClicked: backend.toggleFollowReader()
-                }
-
-                IconButton {
-                    objectName: "focusMode"
-                    glyph: "focus"
-                    text: qsTr("Modo foco (Z)")
-                    enabled: backend.size > 0
-                    onClicked: win.focusMode = true
+                    objectName: "textMode"
+                    glyph: backend.textView ? "page" : "text"
+                    text: backend.textView ? qsTr("Vista PDF") : qsTr("Vista de texto")
+                    visible: backend.format === "pdf" && backend.size > 0
+                    enabled: backend.ready
+                    onClicked: backend.toggleTextView()
                 }
 
                 IconButton {
@@ -1140,7 +1161,7 @@ ApplicationWindow {
                     Accessible.role: Accessible.Button
                     Accessible.name: qsTr("Ir a página (Ctrl+G)")
                     ToolTip.visible: pageIndicatorMouse.containsMouse
-                    ToolTip.delay: 400
+                    ToolTip.delay: 200
                     ToolTip.text: qsTr("Ir a página (Ctrl+G)")
 
                     MouseArea {
@@ -1159,10 +1180,18 @@ ApplicationWindow {
                 }
 
                 IconButton {
+                    objectName: "next"
+                    glyph: "next"
+                    text: qsTr("Página siguiente")
+                    enabled: backend.page < backend.pages
+                    onClicked: backend.nextPage()
+                }
+
+                IconButton {
                     id: playButton
                     objectName: "play"
                     glyph: backend.mode === "reading" ? "pause" : "play"
-                    text: backend.mode === "reading" ? qsTr("Pausar") : qsTr("Reproducir")
+                    text: backend.mode === "reading" ? qsTr("Pausar (Espacio)") : qsTr("Leer en voz alta (Espacio)")
                     ToolTip.text: text + " · " + win.statusLabel(backend.mode)
                     enabled: backend.ready && backend.size > 0
                     icon.color: enabled ? theme.accentForeground : theme.foreground
@@ -1177,11 +1206,13 @@ ApplicationWindow {
                 }
 
                 IconButton {
-                    objectName: "next"
-                    glyph: "next"
-                    text: qsTr("Página siguiente")
-                    enabled: backend.page < backend.pages
-                    onClicked: backend.nextPage()
+                    objectName: "studyToggle"
+                    glyph: "sidebar"
+                    followed: win.studyOpen
+                    icon.color: win.studyOpen ? theme.accentForeground : theme.foreground
+                    text: qsTr("Notas, índice y búsqueda (Ctrl+B)")
+                    enabled: backend.ready && backend.size > 0
+                    onClicked: win.studyOpen = !win.studyOpen
                 }
             }
         }
@@ -1245,11 +1276,11 @@ ApplicationWindow {
                         objectName: "scrubberTick"
                         x: Math.max(0, Math.min(scrubberTrack.width - width, modelData.ratio * scrubberTrack.width - width / 2))
                         y: -1
-                        width: 2
+                        width: 1.5
                         height: scrubberTrack.height + 2
                         radius: 1
                         color: theme.foreground
-                        opacity: 0.45
+                        opacity: 0.35
                     }
                 }
             }
@@ -1420,6 +1451,7 @@ ApplicationWindow {
             }
 
             clip: true
+            interactive: false
             contentWidth: Math.max(width, reading.width + 2 * pageMargin)
             contentHeight: reading.height + 2 * pageMargin
             boundsBehavior: Flickable.StopAtBounds
@@ -1444,24 +1476,35 @@ ApplicationWindow {
 
             WheelHandler {
                 target: null
-                enabled: view.showingPdf && backend.pages > 1
+                enabled: backend.size > 0
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function(event) {
-                    if (pageWheelCooldown.running || event.angleDelta.y === 0) {
-                        event.accepted = false
-                        return
+                    const dy = event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y * 0.5
+                    const dx = event.pixelDelta.x !== 0 ? event.pixelDelta.x : event.angleDelta.x * 0.5
+                    if (view.showingPdf && backend.pages > 1 && !pageWheelCooldown.running && event.angleDelta.y !== 0) {
+                        if (event.angleDelta.y < 0 && view.contentY + view.height >= view.contentHeight - 2) {
+                            backend.nextPage()
+                            pageWheelCooldown.start()
+                            event.accepted = true
+                            return
+                        }
+                        if (event.angleDelta.y > 0 && view.contentY <= 2) {
+                            backend.previousPage()
+                            pageWheelCooldown.start()
+                            event.accepted = true
+                            return
+                        }
                     }
-                    if (event.angleDelta.y < 0 && view.contentY + view.height >= view.contentHeight - 2) {
-                        backend.nextPage()
-                        pageWheelCooldown.start()
-                        event.accepted = true
-                    } else if (event.angleDelta.y > 0 && view.contentY <= 2) {
-                        backend.previousPage()
-                        pageWheelCooldown.start()
-                        event.accepted = true
-                    } else {
-                        event.accepted = false
+                    const maxX = Math.max(0, view.contentWidth - view.width)
+                    const maxY = Math.max(0, view.contentHeight - view.height)
+                    if (dx !== 0)
+                        view.contentX = Math.max(0, Math.min(maxX, view.contentX - dx))
+                    if (dy !== 0) {
+                        view.cancelFlick()
+                        smoothScrollAnim.stop()
+                        view.contentY = Math.max(0, Math.min(maxY, view.contentY - dy))
                     }
+                    event.accepted = true
                 }
             }
 
@@ -1602,6 +1645,7 @@ ApplicationWindow {
                             visible: view.showingPdf
                             enabled: view.showingPdf && !win.editingText
                             acceptedButtons: Qt.LeftButton
+                            preventStealing: true
                             cursorShape: Qt.IBeamCursor
                             property bool selecting: false
                             property real startX: 0
@@ -1626,12 +1670,16 @@ ApplicationWindow {
                                 if (!selecting && dx * dx + dy * dy < 25)
                                     return;
                                 selecting = true;
-                                const nx0 = Math.max(0, Math.min(1, startX / pageImage.width));
-                                const ny0 = Math.max(0, Math.min(1, startY / pageImage.height));
-                                const nx1 = Math.max(0, Math.min(1, mouse.x / pageImage.width));
-                                const ny1 = Math.max(0, Math.min(1, mouse.y / pageImage.height));
+                                const pw = pageImage.paintedWidth > 0 ? pageImage.paintedWidth : pageImage.width;
+                                const ph = pageImage.paintedHeight > 0 ? pageImage.paintedHeight : pageImage.height;
+                                const padX = (pageImage.width - pw) * 0.5;
+                                const padY = (pageImage.height - ph) * 0.5;
+                                const nx0 = Math.max(0, Math.min(1, (startX - padX) / pw));
+                                const ny0 = Math.max(0, Math.min(1, (startY - padY) / ph));
+                                const nx1 = Math.max(0, Math.min(1, (mouse.x - padX) / pw));
+                                const ny1 = Math.max(0, Math.min(1, (mouse.y - padY) / ph));
                                 const pg = (view.showingSpread && view.spreadRightPage > 0) ? view.spreadLeftPage : backend.page;
-                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pageImage.width, pageImage.height);
+                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pw, ph, padX, padY);
                                 lastResult = res;
                                 win.pdfSelectedPage = pg;
                                 win.pdfSelectedRects = res.rects;
@@ -1721,6 +1769,7 @@ ApplicationWindow {
                             visible: view.showingSpread && view.spreadRightPage > 0
                             enabled: visible && !win.editingText
                             acceptedButtons: Qt.LeftButton
+                            preventStealing: true
                             cursorShape: Qt.IBeamCursor
                             property bool selecting: false
                             property real startX: 0
@@ -1747,12 +1796,16 @@ ApplicationWindow {
                                 if (!selecting && dx * dx + dy * dy < 25)
                                     return;
                                 selecting = true;
-                                const nx0 = Math.max(0, Math.min(1, startX / pageImageRight.width));
-                                const ny0 = Math.max(0, Math.min(1, startY / pageImageRight.height));
-                                const nx1 = Math.max(0, Math.min(1, mouse.x / pageImageRight.width));
-                                const ny1 = Math.max(0, Math.min(1, mouse.y / pageImageRight.height));
+                                const pw = pageImageRight.paintedWidth > 0 ? pageImageRight.paintedWidth : pageImageRight.width;
+                                const ph = pageImageRight.paintedHeight > 0 ? pageImageRight.paintedHeight : pageImageRight.height;
+                                const padX = (pageImageRight.width - pw) * 0.5;
+                                const padY = (pageImageRight.height - ph) * 0.5;
+                                const nx0 = Math.max(0, Math.min(1, (startX - padX) / pw));
+                                const ny0 = Math.max(0, Math.min(1, (startY - padY) / ph));
+                                const nx1 = Math.max(0, Math.min(1, (mouse.x - padX) / pw));
+                                const ny1 = Math.max(0, Math.min(1, (mouse.y - padY) / ph));
                                 const pg = view.spreadRightPage;
-                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pageImageRight.width, pageImageRight.height);
+                                const res = win.computePdfWordSelection(pg, nx0, ny0, nx1, ny1, pw, ph, padX, padY);
                                 lastResult = res;
                                 win.pdfSelectedPage = pg;
                                 win.pdfSelectedRects = res.rects;
@@ -1829,14 +1882,25 @@ ApplicationWindow {
             // Resaltado del pasaje que se está leyendo sobre la página PDF.
             // Vive en coordenadas de contenido del Flickable, por eso se mueve
             // con el desplazamiento y el recorte del viewport.
-            Rectangle {
+            Item {
                 id: highlightOverlay
                 objectName: "highlightOverlay"
-                visible: false
-                color: Qt.rgba(theme.accent.red, theme.accent.green, theme.accent.blue, 0.20)
-                border.color: theme.accent
-                border.width: 2
-                radius: 3
+                visible: win.highlightStripsModel.length > 0
+
+                Repeater {
+                    model: win.highlightStripsModel
+                    delegate: Rectangle {
+                        required property var modelData
+                        objectName: "highlightStrip"
+                        x: modelData.x
+                        y: modelData.y
+                        width: modelData.width
+                        height: modelData.height
+                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22)
+                        border.width: 0
+                        radius: 2
+                    }
+                }
             }
         }
 
@@ -3065,16 +3129,6 @@ ApplicationWindow {
                     }
 
                     IconButton {
-                        objectName: "studyToggle"
-                        glyph: "page"
-                        followed: win.studyOpen
-                        icon.color: win.studyOpen ? theme.accentForeground : theme.foreground
-                        text: qsTr("Panel de estudio (Ctrl+B)")
-                        enabled: backend.ready && backend.size > 0
-                        onClicked: win.studyOpen = !win.studyOpen
-                    }
-
-                    IconButton {
                         objectName: "settings"
                         glyph: "settings"
                         text: qsTr("Configuración")
@@ -3892,6 +3946,14 @@ ApplicationWindow {
                         libraryDialog.close();
                         event.accepted = true;
                     }
+                    onAccepted: {
+                        const list = libraryGrid.model || [];
+                        if (list.length > 0 && list[0] && list[0].id) {
+                            const targetId = String(list[0].id);
+                            backend.openBook(targetId);
+                            libraryDialog.close();
+                        }
+                    }
                 }
 
                 Button {
@@ -4065,14 +4127,15 @@ ApplicationWindow {
 
                         MouseArea {
                             id: cardMouse
+                            z: 10
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
-                                const bookId = cardItem.modelData.id;
+                                const targetId = String(cardItem.modelData.id || "");
+                                if (targetId.length > 0)
+                                    backend.openBook(targetId);
                                 libraryDialog.close();
-                                if (bookId)
-                                    backend.openBook(bookId);
                             }
                         }
                     }

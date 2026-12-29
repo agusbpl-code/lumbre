@@ -285,6 +285,35 @@ def _provider_catalog(auth=None):
     ]
 
 
+def _detect_local_cli_models():
+    """Return selectable local CLI executables/models detected on PATH."""
+    found = []
+    seen = set()
+    env_cmd = (os.environ.get('LECTOR_CLI_COMMAND') or '').strip()
+    candidates = ([env_cmd] if env_cmd else []) + ['agy', 'gemini', 'claude', 'codex']
+    for name in candidates:
+        if not name or name in seen or any(c.isspace() or ord(c) < 32 for c in name):
+            continue
+        if shutil.which(name):
+            seen.add(name)
+            found.append(name)
+            if name == 'agy':
+                for sub in ('gemini-2.5-flash', 'gemini-2.5-pro'):
+                    entry = f'agy:{sub}'
+                    if entry not in seen:
+                        seen.add(entry)
+                        found.append(entry)
+    return found or list(_provider_models('LocalCliProvider', ())) or ['default']
+
+
+def _detect_openai_compat_models():
+    models = _provider_models('OpenAICompatProvider', ())
+    if models:
+        return models
+    default_model = (os.environ.get('OPENAI_COMPAT_MODEL') or 'local-model').strip()
+    return [default_model or 'local-model']
+
+
 def _get_provider_settings(conn):
     rows = conn.execute(
         "SELECT key, value FROM settings WHERE key IN ('provider', 'provider_model')"
@@ -1822,9 +1851,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/models/gemini':
                 return self.output(_provider_models('GeminiApiProvider', ('gemini-2.5-flash', 'gemini-2.5-pro')))
             if path == '/models/openai_compat':
-                return self.output(_provider_models('OpenAICompatProvider', ()))
+                return self.output(_detect_openai_compat_models())
             if path == '/models/local_cli':
-                return self.output(_provider_models('LocalCliProvider', ()))
+                return self.output(_detect_local_cli_models())
             if path == '/models/chatgpt':
                 return self.output(self.server.auth.models())
             if path == '/auth/callback':
@@ -1995,7 +2024,24 @@ class Handler(BaseHTTPRequestHandler):
                 location = book_fragment_location(book_pdf_source(identifier), part['page'], part['text'], book_id=identifier)
                 if location is None:
                     return self.output({'locatable': False})
-                return self.output(dict(location, locatable=True))
+                payload = dict(location, locatable=True)
+                if 'rect' not in payload and all(k in payload for k in ('x', 'y', 'width', 'height')):
+                    payload['rect'] = {
+                        'x': payload['x'],
+                        'y': payload['y'],
+                        'width': payload['width'],
+                        'height': payload['height'],
+                    }
+                if 'imageSize' not in payload and 'imageWidth' in payload and 'imageHeight' in payload:
+                    payload['imageSize'] = {
+                        'width': payload['imageWidth'],
+                        'height': payload['imageHeight'],
+                    }
+                if 'rects' not in payload and 'rect' in payload:
+                    payload['rects'] = [dict(payload['rect'])]
+                if 'normRects' not in payload:
+                    payload['normRects'] = []
+                return self.output(payload)
 
             return self.output({'error': 'Ruta desconocida.'}, status=404)
 

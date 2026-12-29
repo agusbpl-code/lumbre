@@ -23,5 +23,8 @@
         <file>icons/save-audio.svg</file>
         <file>icons/saved.svg</file>
         <file>icons/conversation.svg</file>
+        <file>icons/library.svg</file>
+        <file>icons/sidebar.svg</file>
+        <file>icons/spread.svg</file>
     </qresource>
 </RCC>

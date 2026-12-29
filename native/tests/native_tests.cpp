@@ -973,8 +973,7 @@ private slots:
         QVERIFY(feedback->property("text").toString().contains(QStringLiteral("Abriendo")));
         // Neither the question nor the selection is overwritten by a command.
         QCOMPARE(question->property("text").toString(), QStringLiteral("¿Qué dice el capítulo?"));
-        QTRY_COMPARE_WITH_TIMEOUT(library->property("currentText").toString(),
-                                  QStringLiteral("Cálculo I"), 3000);
+        QVERIFY(library->isVisible());
 
         // Ordinary dictation keeps the existing behavior.
         controller.handleTranscript(QStringLiteral("Hoy abrí el PDF y leí dos capítulos."));
@@ -987,8 +986,6 @@ private slots:
         service.addBook(syntheticBook(QStringLiteral("otro"), QStringLiteral("Otro Libro")));
         controller.refreshLibrary();
         QTRY_COMPARE_WITH_TIMEOUT(controller.library().size(), 3, 3000);
-        QTRY_COMPARE_WITH_TIMEOUT(library->property("currentText").toString(),
-                                  QStringLiteral("Cálculo I"), 3000);
         QCOMPARE(controller.bookId(), QStringLiteral("calculo"));
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
     }
@@ -1751,8 +1748,8 @@ private slots:
             window->resize(width, 540);
             QTRY_COMPARE(window->contentItem()->width(), qreal(width));
             for (const QStringList &row : {
-                     QStringList{"library", "import", "textMode", "zoomOut", "zoomIn", "zoomReset",
-                                 "focusMode", "previous", "play", "next"},
+                     QStringList{"library", "import", "zoomOut", "zoomIn", "textMode",
+                                 "previous", "next", "play", "studyToggle"},
                      QStringList{"question", "conversation", "record", "send", "settings", "saveNarration"}}) {
                 qreal previousRight = 0;
                 for (const QString &name : row) {
@@ -2837,6 +2834,9 @@ private slots:
     void catalogMetadataParsesAndLibraryDialogOpensWithCtrlLAndClosesWithEscape() {
         qmlWarnings.clear();
         FakeService service;
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
         service.catalog = QJsonArray{
             QJsonObject{{QStringLiteral("id"), QStringLiteral("demo")},
                         {QStringLiteral("title"), QStringLiteral("Muestra sintética")},
@@ -2883,15 +2883,47 @@ private slots:
         QCOMPARE(second.value(QStringLiteral("title")).toString(), QStringLiteral("Libro sin portada"));
         QVERIFY(!second.contains(QStringLiteral("cover_url")));
 
+        // 1-finger drag must NEVER pan the reader Flickable (reserved for text selection).
+        auto *readerView = item(window->contentItem(), QStringLiteral("readerView"));
+        QVERIFY(readerView);
+        QCOMPARE(readerView->property("interactive").toBool(), false);
+
+        // Configure multi-line highlight payload and enable followReader before seeking to position 2.
+        service.locatePayloads.insert(2, QByteArrayLiteral(
+            R"({"locatable":true,"x":100,"y":100,"width":400,"height":80,"imageWidth":1000,"imageHeight":1400,"normRects":[{"x":0.1,"y":0.1,"w":0.4,"h":0.025},{"x":0.1,"y":0.14,"w":0.35,"h":0.025}]})"));
+        controller.toggleFollowReader();
+        QCOMPARE(controller.followReader(), true);
+
         // Verify scrubber click-to-seek and chapter ticks
         auto *scrubber = item(window->contentItem(), QStringLiteral("readingScrubber"));
         QVERIFY(scrubber);
         QTRY_COMPARE_WITH_TIMEOUT(controller.toc().size(), 2, 3000);
+        QVariant ticksVar;
+        QVERIFY(QMetaObject::invokeMethod(window, "scrubberTicks", Q_RETURN_ARG(QVariant, ticksVar)));
+        QVERIFY(ticksVar.toList().size() <= 24);
         const QPointF scrubEnd = scrubber->mapToScene(QPointF(scrubber->width() * 0.99, scrubber->height() * 0.5));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scrubEnd.toPoint());
         QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 2, 3000);
 
-        // Library dialog opens with Ctrl+L, filters, and closes with Escape restoring prior focus.
+        // Verify highlight strips use translucent accent color (NOT opaque grey).
+        QTRY_VERIFY_WITH_TIMEOUT(controller.highlight().contains(QStringLiteral("normRects")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(window->property("highlightStripsModel").toList().size() == 2, 3000);
+        auto *hlOverlay = item(window->contentItem(), QStringLiteral("highlightOverlay"));
+        QVERIFY(hlOverlay);
+        QVERIFY(hlOverlay->isVisible());
+        QQuickItem *stripItem = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((stripItem = item(hlOverlay, QStringLiteral("highlightStrip"))) != nullptr, 3000);
+        const QColor stripColor = stripItem->property("color").value<QColor>();
+        QVERIFY2(stripColor.alphaF() > 0.05 && stripColor.alphaF() < 0.5,
+                 qPrintable(QStringLiteral("Expected translucent highlight alpha, got %1").arg(stripColor.alphaF())));
+        const QColor accent = theme.property("accent").value<QColor>();
+        QVERIFY(qAbs(stripColor.red() - accent.red()) <= 2);
+        QVERIFY(qAbs(stripColor.green() - accent.green()) <= 2);
+        QVERIFY(qAbs(stripColor.blue() - accent.blue()) <= 2);
+        QCOMPARE(stripItem->property("border").value<QObject *>()->property("width").toInt(), 0);
+
+        // Library dialog opens with Ctrl+L, filters, closes with Escape restoring prior focus,
+        // and clicking a book card switches backend.bookId before closing.
         auto *question = item(window->contentItem(), QStringLiteral("question"));
         auto *dialog = window->findChild<QObject *>(QStringLiteral("libraryDialog"));
         QVERIFY(question);
@@ -2913,6 +2945,18 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
         QTRY_VERIFY_WITH_TIMEOUT(question->hasActiveFocus(), 3000);
+
+        // Re-open, filter to the second book, and click its card to switch books.
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+        filterInput->setProperty("text", QStringLiteral("portada"));
+        QTRY_COMPARE_WITH_TIMEOUT(grid->property("count").toInt(), 1, 3000);
+        const QPointF cardCenter = grid->mapToScene(QPointF(grid->property("cellWidth").toReal() * 0.5,
+                                                            grid->property("cellHeight").toReal() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, cardCenter.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bookId() != QStringLiteral("demo"), 3000);
+        QCOMPARE(controller.bookId(), second.value(QStringLiteral("id")).toString());
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();

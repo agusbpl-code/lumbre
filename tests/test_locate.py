@@ -64,11 +64,38 @@ def build_two_pages_pdf():
     return out
 
 
+def build_multiline_pdf():
+    stream = (
+        b'BT /F1 14 Tf '
+        b'50 720 Td (This is the first line of a) Tj '
+        b'0 -22 Td (multi-line academic passage about) Tj '
+        b'0 -22 Td (probability and inference.) Tj '
+        b'ET'
+    )
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+        b'<< /Length %d >>stream\n%s\nendstream' % (len(stream), stream),
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ]
+    out = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n%s\nendobj\n' % (i, obj)
+    xref = len(out)
+    out += b'xref\n0 6\n0000000000 65535 f \n' + b''.join(
+        b'%010d 00000 n \n' % o for o in offsets)
+    out += b'trailer<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref
+    return out
+
+
 class LocateTests(unittest.TestCase):
     def setUp(self):
         self.pdf = build_two_pages_pdf()
-        # poppler-cpp truncates/rounds 612 * 1500 / 792 = 1159.09 -> 1159; pdftoppm rounds up -> 1160.
-        self.expected_width = 1159 if books.PDF_WORKER.available() else 1160
+        # Both poppler-cpp (when falling back/rounded) and pdftoppm yield 1160x1500 for 612x792 @ scale 1500.
+        self.expected_width = 1160
 
     def test_locate_each_fragment_on_two_pages(self):
         expected = {
@@ -238,6 +265,12 @@ class LocateTests(unittest.TestCase):
                 self.assertTrue(loc['locatable'])
                 self.assertIn('imageWidth', loc)
                 self.assertIn('imageHeight', loc)
+                self.assertIn('imageSize', loc)
+                self.assertIn('rect', loc)
+                self.assertIn('rects', loc)
+                self.assertIn('normRects', loc)
+                self.assertGreaterEqual(len(loc['rects']), 1)
+                self.assertEqual(len(loc['rects']), len(loc['normRects']))
                 self.assertGreaterEqual(loc['x'], 0)
                 self.assertGreaterEqual(loc['y'], 0)
                 self.assertLessEqual(loc['x'] + loc['width'], loc['imageWidth'])
@@ -266,6 +299,75 @@ class LocateTests(unittest.TestCase):
                 proc.communicate()
             import shutil
             shutil.rmtree(directory, ignore_errors=True)
+
+    def test_multiline_fragment_returns_tight_per_line_and_norm_rects(self):
+        ml_pdf = build_multiline_pdf()
+        phrase = 'first line of a multi-line academic passage about probability and inference.'
+        loc = fragment_location(ml_pdf, 1, phrase)
+        self.assertIsNotNone(loc)
+        self.assertIn('rect', loc)
+        self.assertIn('rects', loc)
+        self.assertIn('normRects', loc)
+        self.assertIn('imageSize', loc)
+
+        # Three visual lines -> 3 tight per-line rects, not 1 giant union box
+        self.assertGreaterEqual(len(loc['rects']), 3)
+        self.assertEqual(len(loc['rects']), len(loc['normRects']))
+
+        # Union rect matches top-level backwards-compatible fields
+        self.assertAlmostEqual(loc['rect']['x'], loc['x'])
+        self.assertAlmostEqual(loc['rect']['y'], loc['y'])
+        self.assertAlmostEqual(loc['rect']['width'], loc['width'])
+        self.assertAlmostEqual(loc['rect']['height'], loc['height'])
+
+        # Each line rect is tighter vertically than the full union box
+        for r in loc['rects']:
+            self.assertGreater(r['width'], 0)
+            self.assertGreater(r['height'], 0)
+            self.assertLess(r['height'], loc['rect']['height'])
+            self.assertGreaterEqual(r['x'], loc['rect']['x'] - 0.5)
+            self.assertGreaterEqual(r['y'], loc['rect']['y'] - 0.5)
+            self.assertLessEqual(r['x'] + r['width'], loc['rect']['x'] + loc['rect']['width'] + 0.5)
+            self.assertLessEqual(r['y'] + r['height'], loc['rect']['y'] + loc['rect']['height'] + 0.5)
+
+        # Normalized rects are strictly inside [0.0, 1.0]
+        for nr in loc['normRects']:
+            self.assertGreaterEqual(nr['x'], 0.0)
+            self.assertGreaterEqual(nr['y'], 0.0)
+            self.assertGreater(nr['w'], 0.0)
+            self.assertGreater(nr['h'], 0.0)
+            self.assertLessEqual(nr['x'] + nr['w'], 1.0)
+            self.assertLessEqual(nr['y'] + nr['h'], 1.0)
+
+        # Backwards-compatible locate_fragment() returns union dict, while
+        # locate_fragment_lines() returns (union_rect, line_rects).
+        union_only = books.locate_fragment(ml_pdf, 1, phrase)
+        union_rect, line_rects = books.locate_fragment_lines(ml_pdf, 1, phrase)
+        self.assertEqual(union_only, union_rect)
+        self.assertEqual(len(line_rects), 3)
+
+    def test_hyphenated_linebreak_and_stray_page_number_resilience(self):
+        fake_layout = {
+            'width': 612.0,
+            'height': 792.0,
+            'words': [
+                {'text': 'Conditional', 'xMin': 50.0, 'yMin': 100.0, 'xMax': 120.0, 'yMax': 114.0},
+                {'text': 'prob-', 'xMin': 125.0, 'yMin': 100.0, 'xMax': 160.0, 'yMax': 114.0},
+                {'text': 'ability', 'xMin': 50.0, 'yMin': 122.0, 'xMax': 95.0, 'yMax': 136.0},
+                {'text': '42', 'xMin': 540.0, 'yMin': 740.0, 'xMax': 555.0, 'yMax': 752.0},
+                {'text': 'measures', 'xMin': 100.0, 'yMin': 122.0, 'xMax': 160.0, 'yMax': 136.0},
+                {'text': 'uncertainty.', 'xMin': 165.0, 'yMin': 122.0, 'xMax': 230.0, 'yMax': 136.0},
+            ],
+        }
+        union_rect, line_rects = books.locate_fragment_lines(
+            b'', 1, 'Conditional probability measures uncertainty', layout=fake_layout
+        )
+        self.assertIsNotNone(union_rect)
+        self.assertEqual(len(line_rects), 2)
+        # Stray page number at y=740..752 must NOT be included in union or line rects
+        self.assertLess(union_rect['yMax'], 200.0)
+        self.assertAlmostEqual(line_rects[0]['yMin'], 100.0)
+        self.assertAlmostEqual(line_rects[1]['yMin'], 122.0)
 
     def test_zero_ram_path_source_locate_annotations_and_toc(self):
         import os

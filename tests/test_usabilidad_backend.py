@@ -352,7 +352,17 @@ class UsabilidadBackendTests(unittest.TestCase):
         for model_path in ('/models/api', '/models/openai', '/models/ollama', '/models/gemini', '/models/openai_compat', '/models/local_cli', '/models/chatgpt'):
             st_m, _, b_m = self._get(model_path)
             self.assertEqual(st_m, 200)
-            self.assertIsInstance(json.loads(b_m.decode('utf-8')), list)
+            parsed_models = json.loads(b_m.decode('utf-8'))
+            self.assertIsInstance(parsed_models, list)
+            if model_path in ('/models/openai_compat', '/models/local_cli'):
+                self.assertGreater(len(parsed_models), 0)
+
+        with patch('app.shutil.which', side_effect=lambda name: f'/usr/bin/{name}' if name == 'agy' else None):
+            st_cli, _, b_cli = self._get('/models/local_cli')
+            self.assertEqual(st_cli, 200)
+            cli_models = json.loads(b_cli.decode('utf-8'))
+            self.assertIn('agy', cli_models)
+            self.assertIn('agy:gemini-2.5-flash', cli_models)
 
         # provider() factory instantiates optional WP1 providers
         class StubGemini:
