@@ -12,11 +12,52 @@
   <div class="brand"><span aria-hidden="true">◒</span> Lector</div>
   <div class="top-actions">
     <select id="library" aria-label="Biblioteca"></select>
+    <button id="toggle-study" class="secondary" aria-expanded="false" aria-controls="study-sidebar" title="Notas, índice y búsqueda (Ctrl+F)">Estudio</button>
     <label class="button secondary import">Importar archivo <input id="file" type="file" accept=".pdf,.epub"></label>
     <button id="settings" class="secondary">Ajustes</button>
   </div>
 </header>
-<main class="layout">
+<main class="layout" id="layout">
+  <aside id="study-sidebar" class="study-sidebar" aria-label="Panel de estudio" hidden>
+    <div class="study-tabs" role="tablist">
+      <button type="button" role="tab" id="tab-notes" data-tab="notes" aria-selected="true" aria-controls="pane-notes">Notas</button>
+      <button type="button" role="tab" id="tab-toc" data-tab="toc" aria-selected="false" aria-controls="pane-toc">Índice</button>
+      <button type="button" role="tab" id="tab-search" data-tab="search" aria-selected="false" aria-controls="pane-search">Buscar</button>
+    </div>
+
+    <section id="pane-notes" class="study-pane" role="tabpanel" aria-labelledby="tab-notes">
+      <div class="note-composer">
+        <div class="color-picker" role="group" aria-label="Color de resaltado">
+          <button type="button" class="swatch swatch-yellow" data-color="yellow" aria-pressed="true" title="Amarillo"></button>
+          <button type="button" class="swatch swatch-cyan" data-color="cyan" aria-pressed="false" title="Cian"></button>
+          <button type="button" class="swatch swatch-pink" data-color="pink" aria-pressed="false" title="Rosa"></button>
+          <button type="button" class="swatch swatch-green" data-color="green" aria-pressed="false" title="Verde"></button>
+        </div>
+        <textarea id="note-text" rows="2" maxlength="600" placeholder="Nota opcional para el pasaje actual…"></textarea>
+        <div class="controls">
+          <button type="button" id="quick-highlight" class="primary">Resaltar</button>
+          <button type="button" id="export-md" class="secondary">Exportar .md</button>
+        </div>
+      </div>
+      <div id="notes-list" class="study-list"><p class="empty">Sin resaltados ni notas en este libro.</p></div>
+    </section>
+
+    <section id="pane-toc" class="study-pane" role="tabpanel" aria-labelledby="tab-toc" hidden>
+      <div id="toc-list" class="study-list"><p class="empty">Este libro no tiene índice.</p></div>
+    </section>
+
+    <section id="pane-search" class="study-pane" role="tabpanel" aria-labelledby="tab-search" hidden>
+      <form id="search-form" class="search-form">
+        <label for="search-input">Buscar en el libro</label>
+        <div class="search-row">
+          <input id="search-input" type="search" placeholder="Palabras o frase…" autocomplete="off">
+          <button type="submit" id="search-submit" class="primary">Ir</button>
+        </div>
+      </form>
+      <div id="search-results" class="study-list"><p class="empty">Escribí para buscar con Ctrl+F.</p></div>
+    </section>
+  </aside>
+
   <section class="document" aria-label="Documento">
     <header class="docbar">
       <div><small id="format"></small><h1 id="title">Abriendo biblioteca…</h1></div>
@@ -29,6 +70,7 @@
     </header>
     <div id="document" class="paper"></div>
   </section>
+
   <aside class="panel">
     <section class="player">
       <div class="playhead"><h2>Narración</h2><span class="state" id="status" role="status"></span></div>
@@ -37,6 +79,14 @@
       <div class="controls">
         <button class="primary" id="play">Reproducir</button>
         <button id="question">Preguntar <kbd>Q</kbd></button>
+        <select id="speed" aria-label="Velocidad de lectura" title="Velocidad de lectura">
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1.0×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="1.75">1.75×</option>
+          <option value="2">2.0×</option>
+        </select>
       </div>
     </section>
     <section class="conversation" aria-label="Conversación">
@@ -67,7 +117,7 @@
   <a class="button" id="login" href="#preferences">Continuar con ChatGPT</a>
   <button id="logout" hidden>Desvincular cuenta</button>
   <p id="voice"></p>
-  <p>Atajos dentro del lector. <kbd>Espacio</kbd> reproduce o pausa. <kbd>Q</kbd> abre una pregunta.</p>
+  <p>Atajos dentro del lector. <kbd>Espacio</kbd> reproduce o pausa. <kbd>Q</kbd> abre una pregunta. <kbd>Ctrl+F</kbd> busca en el libro.</p>
 </dialog>
 </body>
 </html>

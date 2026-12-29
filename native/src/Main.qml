@@ -22,9 +22,14 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     property bool focusMode: false
+    property bool studyOpen: false
+    property int studyTab: 0
+    property string selectedNoteColor: "yellow"
+    property var annotationOverlaysModel: []
     property bool barControlsAvailable: false
     readonly property bool readerShortcuts: backend.size > 0 && !question.activeFocus && !library.popup.visible
                                            && !settingsDialog.opened && !help.opened
+                                           && !searchInput.activeFocus && !noteInput.activeFocus
 
     readonly property bool pdfNavigationEnabled: readerShortcuts && view.showingPdf
 
@@ -82,7 +87,65 @@ ApplicationWindow {
 
     // Geometría del rectángulo de resaltado sobre la página PDF, en
     // coordenadas de contenido del Flickable (se mueve con el desplazamiento).
+    function annotationColor(name, alpha) {
+        switch (name) {
+        case "cyan":
+        case "blue":
+            return Qt.rgba(0.18, 0.72, 0.90, alpha);
+        case "pink":
+        case "rose":
+            return Qt.rgba(0.95, 0.38, 0.62, alpha);
+        case "green":
+            return Qt.rgba(0.28, 0.80, 0.48, alpha);
+        case "orange":
+            return Qt.rgba(0.96, 0.56, 0.16, alpha);
+        default:
+            return Qt.rgba(0.96, 0.80, 0.18, alpha);
+        }
+    }
+
+    function stripMarks(value) {
+        return value ? String(value).replace(/<\/?mark>/g, "") : "";
+    }
+
+    function refreshAnnotationOverlays() {
+        if (!view.showingPdf || pageImage.sourceSize.width <= 0 || pageImage.width <= 0) {
+            annotationOverlaysModel = [];
+            return;
+        }
+        const items = backend.annotations || [];
+        const currentPage = backend.page;
+        const readingX = (view.contentWidth - reading.width) / 2;
+        const result = [];
+        for (let i = 0; i < items.length; ++i) {
+            const ann = items[i];
+            if (!ann || (ann.page && ann.page !== currentPage))
+                continue;
+            const rawRect = ann.rect || ann.rect_json;
+            if (!rawRect)
+                continue;
+            let rect = null;
+            try {
+                rect = typeof rawRect === "string" ? JSON.parse(rawRect) : rawRect;
+            } catch (e) {
+                continue;
+            }
+            if (!rect || rect.locatable === false || rect.imageWidth <= 0)
+                continue;
+            const scale = pageImage.width / rect.imageWidth;
+            result.push({
+                x: readingX + rect.x * scale,
+                y: view.pageMargin + rect.y * scale,
+                width: rect.width * scale,
+                height: rect.height * scale,
+                colorName: ann.color || "yellow"
+            });
+        }
+        annotationOverlaysModel = result;
+    }
+
     function refreshHighlightGeometry() {
+        refreshAnnotationOverlays();
         const h = parsedHighlight();
         if (!h || !h.locatable || !view.showingPdf) {
             highlightOverlay.visible = false;
@@ -168,6 +231,30 @@ ApplicationWindow {
         enabled: win.readerShortcuts
         onActivated: backend.toggleFollowReader()
     }
+    Shortcut {
+        sequence: "Ctrl+F"
+        enabled: backend.ready && !settingsDialog.opened
+        onActivated: {
+            win.studyOpen = true;
+            win.studyTab = 2;
+            searchInput.forceActiveFocus();
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+B"
+        enabled: backend.ready && !settingsDialog.opened
+        onActivated: win.studyOpen = !win.studyOpen
+    }
+    Shortcut {
+        sequence: "["
+        enabled: win.readerShortcuts
+        onActivated: backend.setPlaybackSpeed(backend.playbackSpeed - 0.25)
+    }
+    Shortcut {
+        sequence: "]"
+        enabled: win.readerShortcuts
+        onActivated: backend.setPlaybackSpeed(backend.playbackSpeed + 0.25)
+    }
 
     // Loading a MediaPlayer starts FFmpeg's backend, which probes hardware
     // decoders on the GUI thread, so it waits for the first narration. Once
@@ -179,6 +266,7 @@ ApplicationWindow {
             MediaPlayer {
                 id: player
                 source: backend.audioSource
+                playbackRate: backend.playbackSpeed
                 autoPlay: true
                 audioOutput: AudioOutput { volume: 1 }
                 onSourceChanged: if (source.toString() !== "") play()
@@ -360,8 +448,12 @@ ApplicationWindow {
             }
         }
 
-        // El área de lectura: el fragmento que se narra, o la página del PDF,
-        // según el modo de lectura elegido.
+        // El área de lectura (con panel de estudio opcional al costado).
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
         Flickable {
             id: view
             objectName: "readerView"
@@ -445,6 +537,8 @@ ApplicationWindow {
                         win.refreshHighlightGeometry()
                         if (backend.followReader) win.centerHighlight()
                     }
+                    onSourceSizeChanged: win.refreshHighlightGeometry()
+                    onWidthChanged: win.refreshHighlightGeometry()
                     fillMode: Image.PreserveAspectFit
                     asynchronous: true
                 }
@@ -459,6 +553,23 @@ ApplicationWindow {
                 }
             }
 
+            // Resaltados persistentes de notas sobre la página PDF.
+            Repeater {
+                model: win.annotationOverlaysModel
+                delegate: Rectangle {
+                    required property var modelData
+                    objectName: "annotationOverlay"
+                    x: modelData.x
+                    y: modelData.y
+                    width: modelData.width
+                    height: modelData.height
+                    radius: 3
+                    color: win.annotationColor(modelData.colorName, 0.24)
+                    border.color: win.annotationColor(modelData.colorName, 0.65)
+                    border.width: 1
+                }
+            }
+
             // Resaltado del pasaje que se está leyendo sobre la página PDF.
             // Vive en coordenadas de contenido del Flickable, por eso se mueve
             // con el desplazamiento y el recorte del viewport.
@@ -470,6 +581,248 @@ ApplicationWindow {
                 border.color: theme.accent
                 border.width: 2
                 radius: 3
+            }
+        }
+
+            // Panel lateral de estudio: Notas, Índice (TOC) y Buscar (Ctrl+F).
+            Rectangle {
+                id: studyDrawer
+                objectName: "studyDrawer"
+                visible: win.studyOpen && !win.focusMode
+                Layout.fillHeight: true
+                Layout.preferredWidth: Math.min(300, Math.max(220, win.width * 0.34))
+                color: theme.colors.lighter_background || theme.background
+                border.color: theme.colors.selection
+                border.width: 1
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 8
+
+                    TabBar {
+                        id: studyTabs
+                        Layout.fillWidth: true
+                        currentIndex: win.studyTab
+                        onCurrentIndexChanged: win.studyTab = currentIndex
+
+                        TabButton { objectName: "notesTab"; text: qsTr("Notas") }
+                        TabButton { objectName: "tocTab"; text: qsTr("Índice") }
+                        TabButton { objectName: "searchTab"; text: qsTr("Buscar") }
+                    }
+
+                    StackLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        currentIndex: win.studyTab
+
+                        // Tab 0: Notas / Resaltados
+                        ColumnLayout {
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Repeater {
+                                    model: ["yellow", "cyan", "pink", "green"]
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        width: 20
+                                        height: 20
+                                        radius: 10
+                                        color: win.annotationColor(modelData, 0.85)
+                                        border.width: win.selectedNoteColor === modelData ? 2 : 0
+                                        border.color: theme.foreground
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            onClicked: win.selectedNoteColor = modelData
+                                        }
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                Button {
+                                    objectName: "exportNotes"
+                                    text: qsTr(".md")
+                                    enabled: backend.ready && backend.annotations.length > 0
+                                    onClicked: backend.exportAnnotationsMarkdown()
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                TextField {
+                                    id: noteInput
+                                    objectName: "noteInput"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    placeholderText: qsTr("Nota opcional…")
+                                    onAccepted: {
+                                        backend.addAnnotation(text, win.selectedNoteColor)
+                                        text = ""
+                                    }
+                                }
+
+                                Button {
+                                    objectName: "addNote"
+                                    text: qsTr("Anotar")
+                                    enabled: backend.ready && backend.size > 0
+                                    onClicked: {
+                                        backend.addAnnotation(noteInput.text, win.selectedNoteColor)
+                                        noteInput.text = ""
+                                    }
+                                }
+                            }
+
+                            ListView {
+                                objectName: "notesList"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 6
+                                model: backend.annotations
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    implicitHeight: noteRow.implicitHeight + 12
+                                    radius: 4
+                                    color: win.annotationColor(modelData.color || "yellow", 0.14)
+                                    border.color: win.annotationColor(modelData.color || "yellow", 0.45)
+                                    border.width: 1
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: if (modelData.fragment_idx !== undefined)
+                                                       backend.seek(modelData.fragment_idx)
+                                    }
+
+                                    RowLayout {
+                                        id: noteRow
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 6
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: qsTr("Pág. %1 · #%2").arg(modelData.page || 1).arg((modelData.fragment_idx || 0) + 1)
+                                                font.pixelSize: 11
+                                                color: theme.colors.muted || theme.foreground
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: (modelData.note || "").length > 0
+                                                text: modelData.note || ""
+                                                wrapMode: Text.Wrap
+                                                font.bold: true
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: modelData.quote || ""
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                                wrapMode: Text.Wrap
+                                                font.pixelSize: 12
+                                            }
+                                        }
+
+                                        ToolButton {
+                                            text: "×"
+                                            Accessible.name: qsTr("Eliminar nota")
+                                            onClicked: backend.deleteAnnotation(modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Tab 1: Índice (TOC)
+                        ListView {
+                            objectName: "tocList"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            spacing: 2
+                            model: backend.toc
+                            delegate: ItemDelegate {
+                                required property var modelData
+                                width: ListView.view.width
+                                leftPadding: 8 + Math.max(0, (modelData.level || 0)) * 12
+                                text: "%1  (p. %2)".arg(modelData.title || "").arg(modelData.page || 1)
+                                onClicked: backend.goToPage(modelData.page || 1)
+                            }
+                        }
+
+                        // Tab 2: Buscar (FTS5)
+                        ColumnLayout {
+                            spacing: 6
+
+                            TextField {
+                                id: searchInput
+                                objectName: "searchInput"
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Buscar en el libro…")
+                                text: backend.searchQuery
+                                onAccepted: backend.searchBook(text)
+                                onTextEdited: backend.searchBook(text)
+                            }
+
+                            ListView {
+                                objectName: "searchList"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 6
+                                model: backend.searchResults
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    implicitHeight: hitCol.implicitHeight + 12
+                                    radius: 4
+                                    color: theme.background
+                                    border.color: theme.colors.selection
+                                    border.width: 1
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: {
+                                            if (modelData.fragment_idx !== undefined)
+                                                backend.seek(modelData.fragment_idx)
+                                            else if (modelData.page !== undefined)
+                                                backend.goToPage(modelData.page)
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        id: hitCol
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 2
+                                        Label {
+                                            text: qsTr("Página %1").arg(modelData.page || 1)
+                                            font.pixelSize: 11
+                                            color: theme.accent
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: win.stripMarks(modelData.snippet || modelData.text || "")
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
+                                            font.pixelSize: 12
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -551,6 +904,16 @@ ApplicationWindow {
                     }
 
                     IconButton {
+                        objectName: "studyToggle"
+                        glyph: "page"
+                        followed: win.studyOpen
+                        icon.color: win.studyOpen ? theme.accentForeground : theme.foreground
+                        text: qsTr("Panel de estudio (Ctrl+B)")
+                        enabled: backend.ready && backend.size > 0
+                        onClicked: win.studyOpen = !win.studyOpen
+                    }
+
+                    IconButton {
                         objectName: "settings"
                         glyph: "settings"
                         text: qsTr("Configuración")
@@ -582,6 +945,17 @@ ApplicationWindow {
                     function onFollowReaderChanged() {
                         win.refreshHighlightGeometry()
                         if (backend.followReader) win.centerHighlight()
+                    }
+                    function onAnnotationsChanged() {
+                        win.refreshAnnotationOverlays()
+                    }
+                    function onPageChanged() {
+                        win.refreshAnnotationOverlays()
+                    }
+                    function onSearchRequested(query) {
+                        win.studyOpen = true
+                        win.studyTab = 2
+                        searchInput.text = query
                     }
                 }
 
@@ -748,6 +1122,26 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                 }
 
+                Label { text: qsTr("Velocidad de lectura") }
+
+                ComboBox {
+                    objectName: "playbackSpeed"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Velocidad de lectura")
+                    readonly property var speeds: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+                    model: speeds.map(s => s.toFixed(s % 0.5 === 0 ? 1 : 2) + "×")
+                    currentIndex: {
+                        let best = 1;
+                        let diff = 99;
+                        for (let i = 0; i < speeds.length; ++i) {
+                            const d = Math.abs(speeds[i] - backend.playbackSpeed);
+                            if (d < diff) { diff = d; best = i; }
+                        }
+                        return best;
+                    }
+                    onActivated: backend.setPlaybackSpeed(speeds[index])
+                }
+
                 Label { text: qsTr("Voz de lectura") }
 
                 ComboBox {
@@ -794,6 +1188,9 @@ ApplicationWindow {
                     { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
                     { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
                     { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
+                    { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
+                    { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
+                    { keys: "[ / ]", action: qsTr("Bajar o subir la velocidad de lectura") },
                     { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
                     { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },
                     { keys: "?", action: qsTr("Mostrar u ocultar los atajos") },

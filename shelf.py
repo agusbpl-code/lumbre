@@ -25,6 +25,8 @@ RETRIES = 64
 _LOCK = threading.Lock()
 _SEEN = {}
 _FAILED = {}
+_STAT_CACHE = {}  # path_str -> (mtime_ns, size, sha256)
+_STAT_CACHE_LOCK = threading.Lock()
 
 
 def root(data):
@@ -83,11 +85,33 @@ def candidates(directory):
 
 
 def digest_of(path):
+    """SHA-256 hex digest with stat-cache keyed by (mtime_ns, size)."""
+    key = str(path)
+    try:
+        info = os.lstat(key)
+        stat_key = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        stat_key = None
+    if stat_key is not None:
+        with _STAT_CACHE_LOCK:
+            cached = _STAT_CACHE.get(key)
+            if cached is not None and cached[0] == stat_key[0] and cached[1] == stat_key[1]:
+                return cached[2]
     result = hashlib.sha256()
     with Path(path).open('rb') as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b''):
             result.update(chunk)
-    return result.hexdigest()
+    digest = result.hexdigest()
+    if stat_key is not None:
+        with _STAT_CACHE_LOCK:
+            _STAT_CACHE[key] = (stat_key[0], stat_key[1], digest)
+    return digest
+
+
+def clear_stat_cache():
+    """Clear the in-memory path -> (mtime_ns, size, sha256) cache."""
+    with _STAT_CACHE_LOCK:
+        _STAT_CACHE.clear()
 
 
 def safe_name(name, kind):
@@ -205,4 +229,95 @@ def sync(directory, lookup, insert):
         _SEEN.update(current)
         for key in [key for key in _FAILED if key not in current]:
             del _FAILED[key]
+    with _STAT_CACHE_LOCK:
+        for key in [key for key in _STAT_CACHE if key not in current]:
+            del _STAT_CACHE[key]
     return added
+
+
+def _snapshot(directory):
+    """Cheap directory signature mapping str(path) -> (size, mtime_ns, mode)."""
+    snap = {}
+    for path in candidates(directory):
+        key = str(path)
+        try:
+            info = os.lstat(key)
+        except OSError:
+            continue
+        snap[key] = (info.st_size, info.st_mtime_ns, info.st_mode)
+    return snap
+
+
+class LibraryWatcher:
+    """Lightweight debounced background watcher for the library folder.
+
+    Polls candidate stat signatures without reading or hashing files and invokes
+    `on_change()` after changes settle for `debounce` seconds.
+    """
+
+    def __init__(self, directory, on_change, interval=1.0, debounce=0.25):
+        self.directory = Path(directory)
+        self.on_change = on_change
+        self.interval = max(0.05, float(interval))
+        self.debounce = max(0.0, float(debounce))
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
+        self._last_snapshot = {}
+
+    def is_running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self):
+        if self.is_running():
+            return self
+        self._stop.clear()
+        try:
+            self._last_snapshot = _snapshot(self.directory)
+        except OSError:
+            self._last_snapshot = {}
+        self._thread = threading.Thread(
+            target=self._run, name='lumbre-shelf-watcher', daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+    def trigger(self):
+        """Force an immediate rescan on the watcher thread."""
+        self._wake.set()
+
+    def _run(self):
+        pending_since = None
+        pending_snap = None
+        while not self._stop.is_set():
+            self._wake.wait(timeout=self.interval)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            try:
+                snap = _snapshot(self.directory)
+            except OSError:
+                continue
+            if snap != self._last_snapshot:
+                now = time.monotonic()
+                if pending_snap != snap:
+                    pending_snap = snap
+                    pending_since = now
+                if now - pending_since >= self.debounce:
+                    self._last_snapshot = snap
+                    pending_snap = None
+                    pending_since = None
+                    try:
+                        self.on_change()
+                    except Exception:
+                        pass
+            else:
+                pending_snap = None
+                pending_since = None

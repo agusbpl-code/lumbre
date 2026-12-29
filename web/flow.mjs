@@ -1,5 +1,10 @@
 export const initial = Object.freeze({ mode: 'paused', position: 0, size: 0, epoch: 0 });
 
+export const SPEED_MIN = 0.75;
+export const SPEED_MAX = 2.0;
+export const SPEED_OPTIONS = Object.freeze([0.75, 1.0, 1.25, 1.5, 1.75, 2.0]);
+export const ANNOTATION_COLORS = Object.freeze(['yellow', 'cyan', 'pink', 'green', 'orange']);
+
 export function transition(state, event) {
   const { mode, size, position, epoch } = state;
   if ('epoch' in event && event.epoch !== epoch) return state;
@@ -24,5 +29,184 @@ export function transition(state, event) {
       if (['listening', 'transcribing', 'thinking', 'answering'].includes(mode)) return enter('question');
       return state;
     default: return state;
+  }
+}
+
+export function clampSpeed(rate, min = SPEED_MIN, max = SPEED_MAX) {
+  const n = Number(rate);
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.round(Math.max(min, Math.min(max, n)) * 100) / 100;
+}
+
+export function normalizeColor(color) {
+  const c = String(color || '').toLowerCase();
+  if (c === 'amarillo' || c === 'yellow') return 'yellow';
+  if (c === 'cian' || c === 'celeste' || c === 'azul' || c === 'cyan' || c === 'blue') return 'cyan';
+  if (c === 'rosa' || c === 'pink' || c === 'magenta') return 'pink';
+  if (c === 'verde' || c === 'green') return 'green';
+  if (c === 'naranja' || c === 'orange') return 'orange';
+  return 'yellow';
+}
+
+export function getPrefetchPages(currentPage, minPage = 1, maxPage = 1) {
+  const page = Number(currentPage);
+  const lo = Number(minPage);
+  const hi = Number(maxPage);
+  if (!Number.isInteger(page) || !Number.isInteger(lo) || !Number.isInteger(hi) || hi < lo) return [];
+  const out = [];
+  for (const candidate of [page + 1, page - 1]) {
+    if (candidate >= lo && candidate <= hi && candidate !== page && !out.includes(candidate)) {
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+export function findPageStartPosition(parts, page) {
+  if (!Array.isArray(parts) || !Number.isFinite(Number(page))) return null;
+  const target = Number(page);
+  const idx = parts.findIndex(part => Number(part?.page) === target);
+  return idx >= 0 ? idx : null;
+}
+
+export function filterAnnotationsForPage(annotations, page) {
+  if (!Array.isArray(annotations)) return [];
+  const target = Number(page);
+  return annotations.filter(item => item && Number(item.page) === target);
+}
+
+function toNormalizedRect(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const imgW = Number(raw.imageWidth ?? raw.image_width ?? 0);
+  const imgH = Number(raw.imageHeight ?? raw.image_height ?? 0);
+  const x = Number(raw.x ?? raw.left ?? raw.xMin);
+  const y = Number(raw.y ?? raw.top ?? raw.yMin);
+  const w = raw.width != null || raw.w != null
+    ? Number(raw.width ?? raw.w)
+    : (raw.xMax != null && Number.isFinite(x) ? Number(raw.xMax) - x : NaN);
+  const h = raw.height != null || raw.h != null
+    ? Number(raw.height ?? raw.h)
+    : (raw.yMax != null && Number.isFinite(y) ? Number(raw.yMax) - y : NaN);
+  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
+
+  let nx = x, ny = y, nw = w, nh = h;
+  if (imgW > 0 && imgH > 0) {
+    nx = x / imgW;
+    ny = y / imgH;
+    nw = w / imgW;
+    nh = h / imgH;
+  } else if (x > 1 || y > 1 || w > 1 || h > 1) {
+    return null;
+  }
+  const cx = Math.max(0, Math.min(1, nx));
+  const cy = Math.max(0, Math.min(1, ny));
+  const cw = Math.max(0, Math.min(1 - cx, nw));
+  const ch = Math.max(0, Math.min(1 - cy, nh));
+  if (cw <= 0 || ch <= 0) return null;
+  return { x: cx, y: cy, w: cw, h: ch };
+}
+
+export function normalizeAnnotationRects(rectInput) {
+  if (!rectInput) return [];
+  let parsed = rectInput;
+  if (typeof rectInput === 'string') {
+    try { parsed = JSON.parse(rectInput); }
+    catch { return []; }
+  }
+  if (!parsed || typeof parsed !== 'object') return [];
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.rects) ? parsed.rects : [parsed];
+  const rects = [];
+  for (const item of list) {
+    const norm = toNormalizedRect(item);
+    if (norm) rects.push(norm);
+  }
+  return rects;
+}
+
+export function normalizeAction(raw, context = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = String(raw.type || '').trim();
+  const size = Number(context.size) || 0;
+  switch (type) {
+    case 'go_to_page': {
+      const page = Number(raw.page);
+      if (!Number.isInteger(page) || page < 1) return null;
+      return { type, page };
+    }
+    case 'go_to_fragment': {
+      const pos = Number(raw.position ?? raw.fragment_idx);
+      if (!Number.isInteger(pos) || pos < 0) return null;
+      const position = size > 0 ? Math.max(0, Math.min(size - 1, pos)) : pos;
+      return { type, position };
+    }
+    case 'open_book': {
+      const bookId = String(raw.book_id ?? raw.id ?? '').trim();
+      if (!bookId) return null;
+      return { type, book_id: bookId, title: String(raw.title || '') };
+    }
+    case 'highlight': {
+      const posRaw = raw.fragment_idx ?? raw.position ?? context.position ?? 0;
+      const pos = Number(posRaw);
+      return {
+        type,
+        fragment_idx: Number.isInteger(pos) && pos >= 0 ? pos : 0,
+        page: raw.page != null ? Number(raw.page) : (context.page ?? null),
+        quote: String(raw.quote || ''),
+        note: String(raw.note || ''),
+        color: normalizeColor(raw.color),
+      };
+    }
+    case 'bookmark': {
+      const posRaw = raw.fragment_idx ?? raw.position ?? context.position ?? 0;
+      const pos = Number(posRaw);
+      return {
+        type,
+        fragment_idx: Number.isInteger(pos) && pos >= 0 ? pos : 0,
+        page: raw.page != null ? Number(raw.page) : (context.page ?? null),
+        label: String(raw.label || raw.note || 'Marcador'),
+      };
+    }
+    case 'search': {
+      const query = String(raw.query ?? raw.q ?? '').trim();
+      if (!query) return null;
+      return { type, query };
+    }
+    case 'set_speed': {
+      const rate = clampSpeed(raw.rate ?? raw.speed ?? 1.0);
+      return { type, rate };
+    }
+    case 'playback': {
+      const command = String(raw.command || '').toLowerCase();
+      if (!['play', 'pause', 'next', 'prev'].includes(command)) return null;
+      return { type, command };
+    }
+    default:
+      return null;
+  }
+}
+
+export function planAgentActions(actions, context = {}) {
+  if (!Array.isArray(actions)) return [];
+  const planned = [];
+  for (const action of actions) {
+    const normalized = normalizeAction(action, context);
+    if (normalized) planned.push(normalized);
+  }
+  return planned;
+}
+
+export function describeAction(action) {
+  switch (action?.type) {
+    case 'go_to_page': return `Ir a pág. ${action.page}`;
+    case 'go_to_fragment': return `Ir a fragmento ${action.position + 1}`;
+    case 'open_book': return `Abrir «${action.title || action.book_id}»`;
+    case 'highlight': return `Resaltado (${action.color})`;
+    case 'bookmark': return `Marcador guardado`;
+    case 'search': return `Buscar «${action.query}»`;
+    case 'set_speed': return `Velocidad ${action.rate.toFixed(2).replace(/\.00$/, '')}×`;
+    case 'playback': return ({ play: 'Reproducir', pause: 'Pausar', next: 'Siguiente', prev: 'Anterior' })[action.command] || action.command;
+    default: return '';
   }
 }

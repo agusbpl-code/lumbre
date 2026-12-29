@@ -5,9 +5,11 @@
 #include "voicecommand.h"
 #include "voiceinput.h"
 
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -18,6 +20,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QUrlQuery>
 #include <QDesktopServices>
 #include <QAudioSource>
 #include <QAudioFormat>
@@ -84,6 +87,8 @@ Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetwor
     if (validProvider(provider))
         m_provider = provider;
     m_selectedModel = settings.value(modelSetting(m_provider)).toString();
+    const double savedSpeed = settings.value(QStringLiteral("playbackSpeed"), 1.0).toDouble();
+    m_playbackSpeed = qBound(0.75, savedSpeed, 2.0);
 
     const QString root = QString::fromUtf8(LECTOR_ROOT);
     QString python = root + QStringLiteral("/.venv/bin/python");
@@ -128,6 +133,9 @@ Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetwor
     connect(&m_libraryRefresh, &QTimer::timeout, this, &Controller::refreshLibrary);
     m_questionLimit.setSingleShot(true);
     connect(&m_questionLimit, &QTimer::timeout, this, &Controller::endVoiceQuestion);
+    m_progressTimer.setSingleShot(true);
+    m_progressTimer.setInterval(250);
+    connect(&m_progressTimer, &QTimer::timeout, this, &Controller::saveProgress);
     m_audioDirectory.setAutoRemove(true);
     m_filePicker = new PortalFilePicker(this);
     m_voiceInput = new MicrophoneInput(this);
@@ -398,6 +406,12 @@ void Controller::stopServer() {
         m_highlightReply->abort();
         m_highlightReply = nullptr;
     }
+    if (m_searchReply) {
+        m_searchReply->abort();
+        m_searchReply = nullptr;
+    }
+    m_progressTimer.stop();
+    m_progressDirty = false;
     if (m_server->state() == QProcess::NotRunning)
         return;
     m_server->terminate();
@@ -448,6 +462,14 @@ void Controller::refreshAccountStatus() {
         if (!m_ready || reply->error() != QNetworkReply::NoError)
             return;
         const QJsonObject config = QJsonDocument::fromJson(reply->readAll()).object();
+        if (config.contains(QStringLiteral("playback_speed"))) {
+            const double rate = qBound(0.75, config.value(QStringLiteral("playback_speed")).toDouble(1.0), 2.0);
+            if (!qFuzzyCompare(rate, m_playbackSpeed)) {
+                m_playbackSpeed = rate;
+                readerSettings().setValue(QStringLiteral("playbackSpeed"), rate);
+                emit playbackSpeedChanged();
+            }
+        }
         const bool wake = config.value(QStringLiteral("wake")).toBool();
         if (wake != m_wakeAvailable) {
             m_wakeAvailable = wake;
@@ -512,6 +534,8 @@ void Controller::openBook(const QString &id) {
     setCommandFeedback({});
     if (id == m_bookId)
         return;
+    if (m_progressDirty)
+        saveProgress();
     cancelConversation(true);
     ++m_revision;
     if (m_speech) {
@@ -520,6 +544,19 @@ void Controller::openBook(const QString &id) {
     }
     clearAudio();
     resetNarration();
+    m_prefetchedPages.clear();
+    if (!m_annotations.isEmpty()) {
+        m_annotations.clear();
+        emit annotationsChanged();
+    }
+    if (!m_toc.isEmpty()) {
+        m_toc.clear();
+        emit tocChanged();
+    }
+    if (!m_searchResults.isEmpty()) {
+        m_searchResults.clear();
+        emit searchResultsChanged();
+    }
     setMode(QStringLiteral("loading"));
     setParts({});
     setHighlight(QStringLiteral("{\"locatable\":false}"));
@@ -574,12 +611,23 @@ void Controller::loadBook(const QString &id) {
         }
         if (m_format == QStringLiteral("pdf") && !m_textView)
             requestHighlight(page(), m_position);
+        refreshAnnotations();
+        refreshToc();
     });
 }
 
-void Controller::saveProgress() {
+void Controller::scheduleProgressSave() {
     if (!m_ready || m_parts.isEmpty())
         return;
+    m_progressDirty = true;
+    m_progressTimer.start();
+}
+
+void Controller::saveProgress() {
+    m_progressTimer.stop();
+    if (!m_ready || m_parts.isEmpty())
+        return;
+    m_progressDirty = false;
     QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/progress"))));
     request.setTransferTimeout(15000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -618,9 +666,15 @@ void Controller::ask(const QString &question) {
             setError(tr("No se pudo responder la pregunta."));
             return;
         }
-        m_answer = QJsonDocument::fromJson(reply->readAll()).object()
-                       .value(QStringLiteral("answer")).toString();
+        const QJsonObject payload = QJsonDocument::fromJson(reply->readAll()).object();
+        m_answer = payload.value(QStringLiteral("answer")).toString();
         emit answerChanged();
+        const QJsonArray actions = payload.value(QStringLiteral("actions")).toArray();
+        const QJsonArray createdAnnotations = payload.value(QStringLiteral("created_annotations")).toArray();
+        if (!actions.isEmpty())
+            executeActions(actions);
+        if (!createdAnnotations.isEmpty())
+            refreshAnnotations();
         if (!m_answer.isEmpty()) {
             QNetworkRequest speech(m_base.resolved(QUrl(QStringLiteral("/speak"))));
             speech.setTransferTimeout(m_voiceMode == QStringLiteral("cloud") ? 45000 : 15000);
@@ -1491,8 +1545,14 @@ void Controller::askByVoice(const QString &question, int epoch) {
             cancelConversation(true);
             return;
         }
-        const QString answer = QJsonDocument::fromJson(reply->readAll()).object()
-                                   .value(QStringLiteral("answer")).toString();
+        const QJsonObject payload = QJsonDocument::fromJson(reply->readAll()).object();
+        const QString answer = payload.value(QStringLiteral("answer")).toString();
+        const QJsonArray actions = payload.value(QStringLiteral("actions")).toArray();
+        const QJsonArray createdAnnotations = payload.value(QStringLiteral("created_annotations")).toArray();
+        if (!actions.isEmpty())
+            executeActions(actions);
+        if (!createdAnnotations.isEmpty())
+            refreshAnnotations();
         if (answer.isEmpty()) {
             setError(tr("La respuesta de voz quedó vacía."));
             cancelConversation(true);
@@ -1610,7 +1670,7 @@ void Controller::setPosition(int position) {
     emit textChanged();
     emit pageChanged();
     setPageImageUrl(m_base.resolved(QUrl(QString("/books/%1/page/%2").arg(m_bookId).arg(page()))));
-    saveProgress();
+    scheduleProgressSave();
     if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
         requestHighlight(page(), m_position);
 }
@@ -1676,6 +1736,310 @@ void Controller::setPageImageUrl(const QUrl &url) {
         return;
     m_pageImageUrl = url;
     emit pageImageUrlChanged();
+    if (m_format == QStringLiteral("pdf") && m_ready && !m_bookId.isEmpty())
+        prefetchAdjacentPages(page());
+}
+
+void Controller::prefetchAdjacentPages(int currentPage) {
+    if (!m_ready || m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
+        return;
+    for (int target : {currentPage + 1, currentPage - 1}) {
+        if (target < 1 || target > m_pages || m_prefetchedPages.contains(target))
+            continue;
+        m_prefetchedPages.insert(target);
+        const QUrl url = m_base.resolved(QUrl(QStringLiteral("/books/%1/page/%2")
+            .arg(QString::fromLatin1(QUrl::toPercentEncoding(m_bookId))).arg(target)));
+        QNetworkRequest request(url);
+        request.setPriority(QNetworkRequest::LowPriority);
+        request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
+        request.setTransferTimeout(15000);
+        QNetworkReply *reply = m_network->get(request);
+        connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+    }
+}
+
+void Controller::executeActions(const QJsonArray &actions) {
+    bool needsAnnotationsRefresh = false;
+    for (const QJsonValue &entry : actions) {
+        if (!entry.isObject())
+            continue;
+        const QJsonObject action = entry.toObject();
+        const QString type = action.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("go_to_page")) {
+            goToPage(action.value(QStringLiteral("page")).toInt(1));
+        } else if (type == QStringLiteral("go_to_fragment")) {
+            const int target = action.value(QStringLiteral("position"))
+                                   .toInt(action.value(QStringLiteral("fragment_idx")).toInt(m_position));
+            seek(target);
+        } else if (type == QStringLiteral("open_book")) {
+            const QString id = action.value(QStringLiteral("book_id"))
+                                   .toString(action.value(QStringLiteral("id")).toString());
+            if (!id.isEmpty())
+                openBook(id);
+        } else if (type == QStringLiteral("highlight") || type == QStringLiteral("bookmark")) {
+            needsAnnotationsRefresh = true;
+        } else if (type == QStringLiteral("search")) {
+            const QString query = action.value(QStringLiteral("query")).toString().trimmed();
+            if (!query.isEmpty()) {
+                searchBook(query);
+                emit searchRequested(query);
+            }
+        } else if (type == QStringLiteral("set_speed")) {
+            if (action.contains(QStringLiteral("rate")))
+                setPlaybackSpeed(action.value(QStringLiteral("rate")).toDouble(1.0));
+        } else if (type == QStringLiteral("playback")) {
+            const QString cmd = action.value(QStringLiteral("command")).toString();
+            if (cmd == QStringLiteral("play"))
+                play();
+            else if (cmd == QStringLiteral("pause"))
+                pause();
+            else if (cmd == QStringLiteral("next"))
+                nextPart();
+            else if (cmd == QStringLiteral("prev") || cmd == QStringLiteral("previous"))
+                previousPart();
+        }
+    }
+    if (needsAnnotationsRefresh)
+        refreshAnnotations();
+}
+
+void Controller::goToPage(int targetPage) {
+    if (m_parts.isEmpty())
+        return;
+    const int clamped = qBound(1, targetPage, qMax(1, m_pages));
+    int best = -1;
+    for (int i = 0; i < m_parts.size(); ++i) {
+        const int p = m_parts.at(i).toMap().value(QStringLiteral("page")).toInt();
+        const int pageNum = p > 0 ? p : 1;
+        if (pageNum == clamped) {
+            best = i;
+            break;
+        }
+        if (best < 0 && pageNum > clamped)
+            best = i;
+    }
+    if (best < 0)
+        best = m_parts.size() - 1;
+    seek(best);
+}
+
+void Controller::setPlaybackSpeed(double rate) {
+    const double clamped = qBound(0.75, rate, 2.0);
+    if (qFuzzyCompare(clamped, m_playbackSpeed))
+        return;
+    m_playbackSpeed = clamped;
+    readerSettings().setValue(QStringLiteral("playbackSpeed"), clamped);
+    emit playbackSpeedChanged();
+    persistPlaybackSpeed(clamped);
+}
+
+void Controller::cyclePlaybackSpeed() {
+    static constexpr double steps[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    int next = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (m_playbackSpeed < steps[i] - 0.01) {
+            next = i;
+            break;
+        }
+    }
+    setPlaybackSpeed(steps[next]);
+}
+
+void Controller::persistPlaybackSpeed(double rate) {
+    if (!m_ready || m_base.isEmpty())
+        return;
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/config"))));
+    request.setTransferTimeout(10000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("playback_speed"), rate}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+}
+
+void Controller::refreshAnnotations() {
+    if (!m_ready || m_bookId.isEmpty())
+        return;
+    const QString id = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId || reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonArray arr = doc.isArray()
+            ? doc.array()
+            : doc.object().value(QStringLiteral("annotations")).toArray();
+        QVariantList loaded;
+        loaded.reserve(arr.size());
+        for (const QJsonValue &v : arr)
+            if (v.isObject())
+                loaded.append(v.toObject().toVariantMap());
+        if (loaded == m_annotations)
+            return;
+        m_annotations = loaded;
+        emit annotationsChanged();
+    });
+}
+
+void Controller::addAnnotation(const QString &note, const QString &color) {
+    if (!m_ready || m_bookId.isEmpty() || m_parts.isEmpty())
+        return;
+    const QString id = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    const QString safeColor = color.isEmpty() ? QStringLiteral("yellow") : color;
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(QJsonObject{
+        {QStringLiteral("fragment_idx"), m_position},
+        {QStringLiteral("page"), page()},
+        {QStringLiteral("quote"), text()},
+        {QStringLiteral("note"), note.trimmed()},
+        {QStringLiteral("color"), safeColor},
+        {QStringLiteral("source"), QStringLiteral("user")}
+    }).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo guardar la nota."));
+            return;
+        }
+        refreshAnnotations();
+    });
+}
+
+void Controller::deleteAnnotation(const QString &id) {
+    if (!m_ready || m_bookId.isEmpty() || id.isEmpty())
+        return;
+    const QString book = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations/%2")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)),
+             QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->deleteResource(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book] {
+        reply->deleteLater();
+        if (!m_ready || book != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo eliminar la nota."));
+            return;
+        }
+        refreshAnnotations();
+    });
+}
+
+void Controller::exportAnnotationsMarkdown() {
+    if (!m_ready || m_bookId.isEmpty())
+        return;
+    const QString book = m_bookId;
+    const QString path = QStringLiteral("/books/%1/annotations/export.md")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(book)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, book] {
+        reply->deleteLater();
+        if (!m_ready || book != m_bookId)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            setError(tr("No se pudo exportar las notas."));
+            return;
+        }
+        m_exportedMarkdown = QString::fromUtf8(reply->readAll());
+        emit exportedMarkdownChanged();
+        if (QClipboard *cb = QGuiApplication::clipboard())
+            cb->setText(m_exportedMarkdown);
+        setCommandFeedback(tr("Notas exportadas a Markdown en el portapapeles."));
+    });
+}
+
+void Controller::refreshToc() {
+    if (!m_ready || m_bookId.isEmpty())
+        return;
+    const QString id = m_bookId;
+    const QString path = QStringLiteral("/books/%1/toc")
+        .arg(QString::fromLatin1(QUrl::toPercentEncoding(id)));
+    QNetworkRequest request(m_base.resolved(QUrl(path)));
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
+        if (!m_ready || id != m_bookId || reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonArray arr = doc.isArray()
+            ? doc.array()
+            : doc.object().value(QStringLiteral("toc")).toArray();
+        QVariantList loaded;
+        loaded.reserve(arr.size());
+        for (const QJsonValue &v : arr)
+            if (v.isObject())
+                loaded.append(v.toObject().toVariantMap());
+        if (loaded == m_toc)
+            return;
+        m_toc = loaded;
+        emit tocChanged();
+    });
+}
+
+void Controller::searchBook(const QString &query) {
+    const QString trimmed = query.trimmed();
+    if (m_searchQuery != trimmed) {
+        m_searchQuery = trimmed;
+        emit searchQueryChanged();
+    }
+    if (m_searchReply) {
+        m_searchReply->abort();
+        m_searchReply = nullptr;
+    }
+    if (!m_ready || trimmed.isEmpty()) {
+        if (!m_searchResults.isEmpty()) {
+            m_searchResults.clear();
+            emit searchResultsChanged();
+        }
+        return;
+    }
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/search")));
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("q"), trimmed);
+    if (!m_bookId.isEmpty())
+        q.addQueryItem(QStringLiteral("book_id"), m_bookId);
+    url.setQuery(q);
+    QNetworkRequest request(url);
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_network->get(request);
+    m_searchReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, trimmed] {
+        reply->deleteLater();
+        if (m_searchReply == reply)
+            m_searchReply = nullptr;
+        if (!m_ready || trimmed != m_searchQuery || reply->error() != QNetworkReply::NoError)
+            return;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonArray arr = doc.isArray()
+            ? doc.array()
+            : doc.object().value(QStringLiteral("results")).toArray();
+        QVariantList loaded;
+        loaded.reserve(arr.size());
+        for (const QJsonValue &v : arr)
+            if (v.isObject())
+                loaded.append(v.toObject().toVariantMap());
+        m_searchResults = loaded;
+        emit searchResultsChanged();
+    });
 }
 
 void Controller::setBookId(const QString &id) {

@@ -78,6 +78,13 @@ class Controller : public QObject {
     Q_PROPERTY(bool narrationSaved READ narrationSaved NOTIFY narrationSaveChanged)
     Q_PROPERTY(int narrationProgress READ narrationProgress NOTIFY narrationSaveChanged)
 
+    Q_PROPERTY(QVariantList annotations READ annotations NOTIFY annotationsChanged)
+    Q_PROPERTY(QVariantList toc READ toc NOTIFY tocChanged)
+    Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
+    Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged)
+    Q_PROPERTY(double playbackSpeed READ playbackSpeed NOTIFY playbackSpeedChanged)
+    Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
+
 public:
     explicit Controller(QObject *parent = nullptr);
     ~Controller() override;
@@ -127,7 +134,23 @@ public:
     bool savingNarration() const { return m_saveIndex >= 0; }
     bool narrationSaved() const { return m_narrationSaved; }
     int narrationProgress() const { return qMax(0, m_saveIndex); }
+    QVariantList annotations() const { return m_annotations; }
+    QVariantList toc() const { return m_toc; }
+    QVariantList searchResults() const { return m_searchResults; }
+    QString searchQuery() const { return m_searchQuery; }
+    double playbackSpeed() const { return m_playbackSpeed; }
+    QString exportedMarkdown() const { return m_exportedMarkdown; }
+
     Q_INVOKABLE void toggleSaveNarration();
+    Q_INVOKABLE void refreshAnnotations();
+    Q_INVOKABLE void addAnnotation(const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void deleteAnnotation(const QString &id);
+    Q_INVOKABLE void exportAnnotationsMarkdown();
+    Q_INVOKABLE void refreshToc();
+    Q_INVOKABLE void searchBook(const QString &query);
+    Q_INVOKABLE void goToPage(int targetPage);
+    Q_INVOKABLE void setPlaybackSpeed(double rate);
+    Q_INVOKABLE void cyclePlaybackSpeed();
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void toggle();
@@ -200,12 +223,23 @@ signals:
     void narrationSaveChanged();
     void followReaderChanged();
     void highlightChanged();
+    void annotationsChanged();
+    void tocChanged();
+    void searchResultsChanged();
+    void searchQueryChanged();
+    void playbackSpeedChanged();
+    void exportedMarkdownChanged();
+    void searchRequested(const QString &query);
 
 private:
     void readReadiness();
     void loadSample();
     void loadBook(const QString &id);
+    void scheduleProgressSave();
     void saveProgress();
+    void prefetchAdjacentPages(int currentPage);
+    void executeActions(const QJsonArray &actions);
+    void persistPlaybackSpeed(double rate);
     void requestNarration();
     void pumpNarration();
     void resetNarration();
@@ -318,6 +352,16 @@ private:
     bool m_followReader = false;
     QString m_highlight;
     QPointer<QNetworkReply> m_highlightReply;
+    QTimer m_progressTimer;
+    bool m_progressDirty = false;
+    QSet<int> m_prefetchedPages;
+    QVariantList m_annotations;
+    QVariantList m_toc;
+    QVariantList m_searchResults;
+    QString m_searchQuery;
+    double m_playbackSpeed = 1.0;
+    QString m_exportedMarkdown;
+    QPointer<QNetworkReply> m_searchReply;
     VoiceInput *m_voiceInput = nullptr;
     bool m_wakeAvailable = false;
     bool m_conversationEnabled = false;

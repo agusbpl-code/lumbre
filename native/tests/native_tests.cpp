@@ -23,6 +23,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QtTest>
 
@@ -144,9 +145,20 @@ public:
     int wakeDelayMs = 0;
     QByteArray lastWakeBody;
     int configRequests = 0;
+    int configPosts = 0;
+    double lastPostedSpeed = 0.0;
     int pcmTranscriptions = 0;
     int pcmDelayMs = 0;
     QString pcmText = QStringLiteral("¿Qué es esto?");
+    QByteArray askPayload = R"({"answer":"Respuesta sintética."})";
+    QJsonArray annotationsList;
+    QJsonArray tocList;
+    QJsonArray searchHits;
+    QString lastSearchQuery;
+    QList<int> requestedPages;
+    int nextAnnotationId = 1;
+    int annotationsPosts = 0;
+    int annotationsDeletes = 0;
 
     bool includeOtherBook = false;
     QByteArray otherBook = QJsonDocument(QJsonObject{
@@ -191,6 +203,7 @@ private:
     }
 
     void respond(QTcpSocket *socket, const QByteArray &head, const QByteArray &body) {
+        const QByteArray method = head.split('\n').value(0).split(' ').value(0);
         const QByteArray path = head.split('\n').value(0).split(' ').value(1);
         QByteArray payload;
         QByteArray type = "application/json";
@@ -198,6 +211,44 @@ private:
         if (path == "/books") {
             ++booksRequests;
             payload = QJsonDocument(catalog).toJson(QJsonDocument::Compact);
+        } else if (path.contains("/annotations/export.md")) {
+            payload = "# Notas\n\n> Primera frase\n";
+            type = "text/markdown";
+        } else if (path.contains("/annotations")) {
+            if (method == "POST") {
+                ++annotationsPosts;
+                QJsonObject item = QJsonDocument::fromJson(body).object();
+                item.insert(QStringLiteral("id"), QStringLiteral("ann-%1").arg(nextAnnotationId++));
+                item.insert(QStringLiteral("rect_json"),
+                            QStringLiteral("{\"locatable\":true,\"x\":20,\"y\":30,\"width\":120,\"height\":40,\"imageWidth\":1160,\"imageHeight\":1500}"));
+                annotationsList.append(item);
+                payload = QJsonDocument(item).toJson(QJsonDocument::Compact);
+                status = "201 Created";
+            } else if (method == "DELETE") {
+                ++annotationsDeletes;
+                const QString delId = QString::fromUtf8(path.split('/').last());
+                QJsonArray kept;
+                for (const QJsonValue &v : annotationsList)
+                    if (v.toObject().value(QStringLiteral("id")).toString() != delId)
+                        kept.append(v);
+                annotationsList = kept;
+                payload = R"({"ok":true})";
+            } else {
+                payload = QJsonDocument(QJsonObject{
+                    {QStringLiteral("annotations"), annotationsList}
+                }).toJson(QJsonDocument::Compact);
+            }
+        } else if (path.endsWith("/toc")) {
+            payload = QJsonDocument(QJsonObject{
+                {QStringLiteral("toc"), tocList}
+            }).toJson(QJsonDocument::Compact);
+        } else if (path.startsWith("/search")) {
+            const int qIdx = path.indexOf('?');
+            if (qIdx >= 0)
+                lastSearchQuery = QUrl::fromPercentEncoding(path.mid(qIdx + 1));
+            payload = QJsonDocument(QJsonObject{
+                {QStringLiteral("results"), searchHits}
+            }).toJson(QJsonDocument::Compact);
         } else if (path.startsWith("/books/") && !path.contains("/page/")) {
             const QString id = QString::fromUtf8(path.mid(int(qstrlen("/books/"))));
             if (id == QStringLiteral("demo")) {
@@ -216,6 +267,10 @@ private:
             locatedPositions.append(position);
             payload = R"({"locatable":true,"x":10,"y":10,"width":100,"height":40,"imageWidth":1160,"imageHeight":1500})";
         } else if (path.contains("/page/")) {
+            const int pageIdx = path.indexOf("/page/");
+            const int pageNum = path.mid(pageIdx + 6).split('/').value(0).toInt();
+            if (pageNum > 0)
+                requestedPages.append(pageNum);
             // The synthetic fixtures have no rendered PDF page; return a valid
             // tiny image so QML's PDF view does not emit decoder warnings.
             QImage image(1, 1, QImage::Format_ARGB32);
@@ -249,11 +304,21 @@ private:
             const auto question = QJsonDocument::fromJson(body).object();
             lastQuestion = question.value(QStringLiteral("question")).toString();
             lastQuestionModel = question.value(QStringLiteral("model")).toString();
-            payload = R"({"answer":"Respuesta sintética."})";
+            payload = askPayload;
         } else if (path == "/config") {
-            ++configRequests;
-            payload = QByteArray("{\"wake\":") + (wakeAvailable ? "true" : "false")
-                + ",\"chatgpt\":{\"available\":true,\"connected\":false}}";
+            if (method == "POST") {
+                ++configPosts;
+                lastPostedSpeed = QJsonDocument::fromJson(body).object()
+                                      .value(QStringLiteral("playback_speed")).toDouble(0.0);
+                payload = QJsonDocument(QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("playback_speed"), lastPostedSpeed}
+                }).toJson(QJsonDocument::Compact);
+            } else {
+                ++configRequests;
+                payload = QByteArray("{\"wake\":") + (wakeAvailable ? "true" : "false")
+                    + ",\"playback_speed\":1.0,\"chatgpt\":{\"available\":true,\"connected\":false}}";
+            }
         } else if (path == "/auth/start") {
             payload = R"({"url":"https://example.invalid/login"})";
         } else if (path == "/auth/logout") {
@@ -1339,6 +1404,15 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(controller.size() > 0, 10000);
         QVERIFY(controller.title().contains(QStringLiteral("Una pregunta")));
 
+        const bool hasLocalTts =
+            !QStandardPaths::findExecutable(QStringLiteral("espeak-ng")).isEmpty() ||
+            !QStandardPaths::findExecutable(QStringLiteral("espeak")).isEmpty() ||
+            !QStandardPaths::findExecutable(QStringLiteral("piper")).isEmpty();
+        if (!hasLocalTts) {
+            controller.stop();
+            QSKIP("TTS local (espeak-ng/espeak/piper) no instalado");
+        }
+
         controller.play();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.audioSource().isEmpty(), 20000);
         QCOMPARE(audioFile(controller.audioSource()).left(4), QByteArray("RIFF"));
@@ -1619,6 +1693,165 @@ private slots:
         QTRY_VERIFY(error->isVisible());
         QVERIFY(error->property("text").toString().contains(QStringLiteral("dirección inválida")));
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+    }
+
+    void executesAgentActionsFromAsk() {
+        FakeService service;
+        service.addBook(syntheticBook(QStringLiteral("other"), QStringLiteral("Otro Libro")));
+        service.searchHits = QJsonArray{
+            QJsonObject{{QStringLiteral("fragment_idx"), 2},
+                        {QStringLiteral("page"), 2},
+                        {QStringLiteral("snippet"), QStringLiteral("Tercera <mark>frase</mark>")}}
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        service.askPayload = QJsonDocument(QJsonObject{
+            {QStringLiteral("answer"), QStringLiteral("Listo.")},
+            {QStringLiteral("actions"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("go_to_page")},
+                            {QStringLiteral("page"), 2}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("set_speed")},
+                            {QStringLiteral("rate"), 1.5}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("search")},
+                            {QStringLiteral("query"), QStringLiteral("frase")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("playback")},
+                            {QStringLiteral("command"), QStringLiteral("play")}}
+            }}
+        }).toJson(QJsonDocument::Compact);
+
+        controller.ask(QStringLiteral("andá a la página 2 a 1.5x"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 2, 3000);
+        QCOMPARE(controller.page(), 2);
+        QCOMPARE(controller.playbackSpeed(), 1.5);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.searchResults().size(), 1, 3000);
+        QCOMPARE(controller.mode(), QStringLiteral("reading"));
+        QTRY_COMPARE_WITH_TIMEOUT(service.configPosts, 1, 3000);
+        QCOMPARE(service.lastPostedSpeed, 1.5);
+
+        // open_book action
+        service.askPayload = QJsonDocument(QJsonObject{
+            {QStringLiteral("answer"), QStringLiteral("Abriendo.")},
+            {QStringLiteral("actions"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("open_book")},
+                            {QStringLiteral("book_id"), QStringLiteral("other")}}
+            }}
+        }).toJson(QJsonDocument::Compact);
+        controller.ask(QStringLiteral("abrí otro libro"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("other"), 3000);
+        controller.stop();
+    }
+
+    void managesAnnotationsTocSearchAndSpeed() {
+        FakeService service;
+        service.tocList = QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Capítulo 1")}, {QStringLiteral("page"), 1}, {QStringLiteral("level"), 0}},
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Capítulo 2")}, {QStringLiteral("page"), 2}, {QStringLiteral("level"), 0}}
+        };
+        service.searchHits = QJsonArray{
+            QJsonObject{{QStringLiteral("fragment_idx"), 2}, {QStringLiteral("page"), 2}, {QStringLiteral("snippet"), QStringLiteral("Tercera frase")}}
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.toc().size(), 2, 3000);
+
+        controller.addAnnotation(QStringLiteral("Idea clave"), QStringLiteral("cyan"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+        const QString aid = controller.annotations().first().toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(!aid.isEmpty());
+        QCOMPARE(controller.annotations().first().toMap().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("cyan"));
+
+        controller.exportAnnotationsMarkdown();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.exportedMarkdown().contains(QStringLiteral("# Notas")), 3000);
+
+        controller.deleteAnnotation(aid);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 0, 3000);
+
+        controller.searchBook(QStringLiteral("tercera"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.searchResults().size(), 1, 3000);
+        controller.goToPage(2);
+        QCOMPARE(controller.page(), 2);
+
+        controller.setPlaybackSpeed(3.0);
+        QCOMPARE(controller.playbackSpeed(), 2.0);
+        controller.setPlaybackSpeed(0.1);
+        QCOMPARE(controller.playbackSpeed(), 0.75);
+        controller.cyclePlaybackSpeed();
+        QCOMPARE(controller.playbackSpeed(), 1.0);
+        controller.stop();
+    }
+
+    void prefetchesAdjacentPdfPages() {
+        FakeService service;
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        pdf[QStringLiteral("pages")] = 3;
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        // On page 1 of 3, speculative prefetch should warm page 2.
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(2), 3000);
+        // Move to page 2 -> should prefetch page 3 and page 1.
+        controller.goToPage(2);
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(3), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(service.requestedPages.contains(1), 3000);
+        controller.stop();
+    }
+
+    void studyDrawerOpensWithCtrlFAndShowsNoWarnings() {
+        qmlWarnings.clear();
+        FakeService service;
+        auto pdf = demoBook();
+        pdf[QStringLiteral("kind")] = QStringLiteral("pdf");
+        service.book = QJsonDocument(pdf).toJson(QJsonDocument::Compact);
+        service.annotationsList = QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("a1")},
+                {QStringLiteral("fragment_idx"), 0},
+                {QStringLiteral("page"), 1},
+                {QStringLiteral("quote"), QStringLiteral("Primera frase de prueba.")},
+                {QStringLiteral("note"), QStringLiteral("Importante")},
+                {QStringLiteral("color"), QStringLiteral("yellow")},
+                {QStringLiteral("rect_json"), QStringLiteral("{\"locatable\":true,\"x\":10,\"y\":10,\"width\":100,\"height\":30,\"imageWidth\":1160,\"imageHeight\":1500}")}
+            }
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+
+        auto *drawer = item(window->contentItem(), QStringLiteral("studyDrawer"));
+        QVERIFY(drawer);
+        QVERIFY(!drawer->isVisible());
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->isVisible(), 3000);
+        QCOMPARE(window->property("studyTab").toInt(), 2);
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
     }
 };
 

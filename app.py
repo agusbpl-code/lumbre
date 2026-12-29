@@ -2,19 +2,22 @@
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import mimetypes
 import os
 import re
-import sqlite3
 import sys
-from contextlib import contextmanager
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import actions as action_router
+import annotations as annotation_store
+import books as books_mod
+import db as db_mod
 import shelf
 from books import DEMO, command, extract, fragments, fragment_location as book_fragment_location
 from narration import NarrationCache
@@ -24,40 +27,80 @@ from voice import VoiceBusy, can_listen, can_wake, cloud_speech, speak, transcri
 WEB = Path(__file__).resolve().parent / 'web'
 DEFAULT_PORT = 8765
 DATA = Path(os.environ.get('LECTOR_DATA', Path.home() / '.local/share/lector-omarchy'))
+DB_PATH = DATA / 'library.sqlite3'
 LIBRARY = shelf.root(DATA)
 NARRATION = NarrationCache(DATA / 'narration')
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.mjs': 'app.mjs', '/flow.mjs': 'flow.mjs'}
+BOOK_ID_RE = r'demo|[a-f0-9]{64}'
 
 
-@contextmanager
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def database():
-    db = sqlite3.connect(DATA / 'library.sqlite3')
+    return db_mod.connection(DB_PATH)
+
+
+def _get_playback_speed(conn):
+    row = conn.execute("SELECT value FROM settings WHERE key='playback_speed'").fetchone()
+    if not row:
+        return 1.0
+    return action_router.clamp_speed(row[0])
+
+
+def _set_playback_speed(conn, rate):
+    clamped = action_router.clamp_speed(rate)
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('playback_speed', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(clamped),),
+    )
+    return clamped
+
+
+def _index_if_needed(conn, identifier, book):
+    if not db_mod.is_book_indexed(conn, identifier):
+        db_mod.index_book_fragments(conn, identifier, book.get('parts', []))
+
+
+def _store_toc_safe(conn, identifier, name, data):
+    extractor = getattr(books_mod, 'extract_toc', None)
+    if extractor is None or not data:
+        return None
     try:
-        with db:
-            yield db
-    finally:
-        db.close()
+        toc = extractor(name, data)
+    except Exception:
+        toc = []
+    if isinstance(toc, list):
+        db_mod.set_book_toc(conn, identifier, toc)
+        return toc
+    return []
 
 
 def initialize():
-    with database() as db:
-        db.execute('CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, book TEXT, pdf BLOB, position INTEGER DEFAULT 0)')
-        columns = {row[1] for row in db.execute('PRAGMA table_info(books)')}
-        if 'source' not in columns:
-            db.execute('ALTER TABLE books ADD COLUMN source TEXT')
+    DATA.mkdir(parents=True, exist_ok=True)
+    db_mod.initialize(DB_PATH)
+    with database() as conn:
         demo = dict(id='demo', title='Una pregunta cambia la lectura', kind='demo', pages=len(DEMO), parts=fragments(DEMO))
-        db.execute('INSERT OR IGNORE INTO books (id, book) VALUES (?, ?)', ('demo', json.dumps(demo)))
+        conn.execute('INSERT OR IGNORE INTO books (id, book) VALUES (?, ?)', ('demo', json.dumps(demo)))
+        _index_if_needed(conn, 'demo', demo)
 
 
 def refresh_library():
     """Incorporar PDF/EPUB nuevos de la carpeta dedicada al catálogo."""
-    with database() as db:
-        known = {row[0] for row in db.execute('SELECT id FROM books')}
+    with database() as conn:
+        known = {row[0] for row in conn.execute('SELECT id FROM books')}
 
     def insert(book, source):
-        with database() as db:
-            db.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
-                       (book['id'], json.dumps(book), source))
+        with database() as conn:
+            conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
+                         (book['id'], json.dumps(book), source))
+            db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
+            raw_source = shelf.read_source(LIBRARY, source)
+            if raw_source:
+                _store_toc_safe(conn, book['id'], Path(source).name, raw_source)
         known.add(book['id'])
 
     try:
@@ -67,10 +110,17 @@ def refresh_library():
         return 0
 
 
-@lru_cache(maxsize=3)
+def _list_catalog():
+    with database() as conn:
+        rows = conn.execute('SELECT book FROM books ORDER BY rowid DESC').fetchall()
+    return [{k: book[k] for k in ('id', 'title', 'kind')} for (value,) in rows
+            for book in [json.loads(value)]]
+
+
+@lru_cache(maxsize=16)
 def read_book(identifier):
-    with database() as db:
-        row = db.execute('SELECT book FROM books WHERE id=?', (identifier,)).fetchone()
+    with database() as conn:
+        row = conn.execute('SELECT book FROM books WHERE id=?', (identifier,)).fetchone()
     if not row:
         raise ValueError('No se encontró el libro.')
     return json.loads(row[0])
@@ -79,36 +129,113 @@ def read_book(identifier):
 @lru_cache(maxsize=8)
 def book_pdf(identifier):
     """PDF importado (BLOB) o copiado a mano en la biblioteca."""
-    with database() as db:
-        row = db.execute('SELECT pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
+    with database() as conn:
+        row = conn.execute('SELECT pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
     data = row and (row[0] or shelf.read_source(LIBRARY, row[1]))
     if not data:
         raise ValueError('No se encontró el PDF del libro.')
     return data
 
 
-@lru_cache(maxsize=8)
+def _book_pdf_or_none(identifier):
+    try:
+        return book_pdf(identifier)
+    except ValueError:
+        return None
+
+
+@lru_cache(maxsize=24)
 def render_pdf(identifier, page):
-    return command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
-                    '-singlefile', '-png', '-'], book_pdf(identifier))
+    cache = getattr(books_mod, 'DEFAULT_PAGE_CACHE', None) or getattr(books_mod, 'PAGE_CACHE', None)
+    if cache is not None and hasattr(cache, 'get_png'):
+        cached = cache.get_png(identifier, page)
+        if cached is not None:
+            return cached
+    png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
+                   '-singlefile', '-png', '-'], book_pdf(identifier))
+    if cache is not None and hasattr(cache, 'put_png'):
+        try:
+            cache.put_png(identifier, page, png)
+        except Exception:
+            pass
+    return png
+
+
+def _prefetch_adjacent_pages(identifier, page, total_pages):
+    prefetch_fn = getattr(books_mod, 'prefetch_pages', None)
+    if prefetch_fn is None:
+        return
+    targets = [p for p in (page + 1, page + 2, page - 1) if 1 <= p <= total_pages and p != page]
+    if not targets:
+        return
+    try:
+        prefetch_fn(identifier, lambda: book_pdf(identifier), targets)
+    except Exception:
+        pass
+
+
+def _prefetch_adjacent_narration(identifier, index, parts, voice_mode):
+    prefetch_fn = getattr(NARRATION, 'prefetch', None)
+    if prefetch_fn is None:
+        return
+    targets = [p for p in (index + 1, index + 2) if 0 <= p < len(parts)]
+    if not targets:
+        return
+    try:
+        prefetch_fn(
+            identifier,
+            voice_mode,
+            targets,
+            lambda pos: (cloud_speech(parts[pos]['text']) if voice_mode == 'cloud' else speak(parts[pos]['text'], background=True)),
+        )
+    except Exception:
+        pass
+
+
+def _get_book_toc(identifier, book):
+    with database() as conn:
+        toc = db_mod.get_book_toc(conn, identifier)
+        if toc is not None:
+            return toc
+        row = conn.execute('SELECT pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
+        data = None
+        name = f"{book.get('title', identifier)}.{book.get('kind', 'pdf')}"
+        if row:
+            data = row[0] or shelf.read_source(LIBRARY, row[1])
+            if row[1]:
+                name = Path(row[1]).name
+        if data and book.get('kind') in ('pdf', 'epub'):
+            extracted = _store_toc_safe(conn, identifier, name, data)
+            return extracted or []
+        return []
+
+
+def _slugify(text):
+    slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', (text or 'libro').strip()).strip('-').lower()
+    return slug[:80] or 'libro'
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def output(self, body, mime='application/json', status=200):
+    def output(self, body, mime='application/json', status=200, headers=None):
         if mime == 'application/json':
             body = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        extra = headers or {}
+        if 'Cache-Control' not in extra:
+            self.send_header('Cache-Control', 'no-store')
+        for key, value in extra.items():
+            self.send_header(key, value)
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Content-Security-Policy', "default-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'")
         self.end_headers()
-        self.wfile.write(body)
+        if status != 304:
+            self.wfile.write(body)
 
     def body(self, limit):
         size = int(self.headers.get('Content-Length', 0))
@@ -126,19 +253,34 @@ class Handler(BaseHTTPRequestHandler):
         return result
 
     def do_GET(self):
-        self.dispatch(False)
+        self.dispatch('GET')
 
     def do_POST(self):
-        self.dispatch(True)
+        self.dispatch('POST')
 
-    def dispatch(self, post):
+    def do_DELETE(self):
+        self.dispatch('DELETE')
+
+    def _config_payload(self):
+        with database() as conn:
+            speed = _get_playback_speed(conn)
+        return dict(
+            voice=can_listen(),
+            wake=can_wake(),
+            openai=bool(os.environ.get('OPENAI_API_KEY')),
+            chatgpt=self.server.auth.status(),
+            library=str(LIBRARY),
+            playback_speed=speed,
+        )
+
+    def dispatch(self, method):
         origin = f'http://127.0.0.1:{self.server.server_port}'
         try:
             if self.headers.get('Host') != origin.removeprefix('http://'):
                 return self.output({'error': 'Servidor local.'}, status=403)
-            if post and self.headers.get('Origin') != origin:
+            if method in ('POST', 'DELETE') and self.headers.get('Origin') != origin:
                 return self.output({'error': 'Solicitud fuera de la aplicación.'}, status=403)
-            self.route(urlsplit(self.path).path, post)
+            self.route(urlsplit(self.path).path, method)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (ValueError, KeyError, TypeError) as exc:
@@ -148,57 +290,123 @@ class Handler(BaseHTTPRequestHandler):
         except (URLError, TimeoutError):
             self.output({'error': 'Se agotó el tiempo de conexión o el servicio es inaccesible.'}, status=502)
 
-    def route(self, path, post):
-        if not post and path in STATIC:
-            file = WEB / STATIC[path]
-            return self.output(file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'text/javascript')
-        if not post and path == '/config':
-            return self.output(dict(voice=can_listen(), wake=can_wake(),
-                                    openai=bool(os.environ.get('OPENAI_API_KEY')),
-                                    chatgpt=self.server.auth.status(), library=str(LIBRARY)))
-        if not post and path == '/models/api':
-            return self.output(list(OpenAIProvider.models))
-        if not post and path == '/models/chatgpt':
-            return self.output(self.server.auth.models())
-        if not post and path == '/auth/callback':
-            message = self.server.auth.finish(urlsplit(self.path).query,
-                                              f'http://127.0.0.1:{self.server.server_port}/auth/callback')
-            return self.output(message.encode(), 'text/plain; charset=utf-8')
-        if not post and path == '/books':
-            refresh_library()
-            with database() as db:
-                rows = db.execute('SELECT book FROM books ORDER BY rowid DESC').fetchall()
-            return self.output([{k: book[k] for k in ('id', 'title', 'kind')} for (value,) in rows
-                                for book in [json.loads(value)]])
-        match = re.fullmatch(r'/books/(demo|[a-f0-9]{64})(?:/page/(\d{1,6}))?', path)
-        if not post and match:
-            identifier, page = match.groups()
-            book = read_book(identifier)
-            if page is not None:
-                if not 1 <= int(page) <= book['pages']:
-                    raise ValueError('Número de página inválido.')
-                return self.output(render_pdf(identifier, int(page)), 'image/png')
-            with database() as db:
-                position, = db.execute('SELECT position FROM books WHERE id=?', (identifier,)).fetchone()
-            return self.output(dict(book, position=position, narrationSaved=NARRATION.saved(identifier),
-                                    cloudNarrationSaved=NARRATION.saved(identifier, 'cloud')))
-        locate_match = re.fullmatch(r'/books/(demo|[a-f0-9]{64})/page/(\d{1,6})/locate', path)
-        if not post and locate_match:
-            identifier, page = locate_match.groups()
-            try:
-                position = int(parse_qs(urlsplit(self.path).query).get('position', ['-1'])[0])
-            except (TypeError, ValueError):
-                position = -1
-            book = read_book(identifier)
-            if not 0 <= position < len(book['parts']):
-                raise ValueError('Posición de fragmento inválida.')
-            part = book['parts'][position]
-            location = book_fragment_location(book_pdf(identifier), part['page'], part['text'])
-            if location is None:
-                return self.output({'locatable': False})
-            return self.output(dict(location, locatable=True))
-        if not post:
+    def route(self, path, method):
+        query = parse_qs(urlsplit(self.path).query)
+
+        # ---- DELETE routes ----
+        if method == 'DELETE':
+            del_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations/([a-f0-9]{{32}})', path)
+            if del_match:
+                identifier, aid = del_match.groups()
+                with database() as conn:
+                    deleted = annotation_store.delete_annotation(conn, identifier, aid)
+                if not deleted:
+                    return self.output({'error': 'No se encontró la anotación.'}, status=404)
+                return self.output({'ok': True, 'id': aid})
             return self.output({'error': 'Ruta desconocida.'}, status=404)
+
+        # ---- GET routes ----
+        if method == 'GET':
+            if path in STATIC:
+                file = WEB / STATIC[path]
+                return self.output(file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'text/javascript')
+            if path == '/config':
+                return self.output(self._config_payload())
+            if path == '/models/api':
+                return self.output(list(OpenAIProvider.models))
+            if path == '/models/chatgpt':
+                return self.output(self.server.auth.models())
+            if path == '/auth/callback':
+                message = self.server.auth.finish(urlsplit(self.path).query,
+                                                  f'http://127.0.0.1:{self.server.server_port}/auth/callback')
+                return self.output(message.encode(), 'text/plain; charset=utf-8')
+            if path == '/books':
+                refresh_library()
+                return self.output(_list_catalog())
+            if path == '/search':
+                q = (query.get('q', [''])[0] or '').strip()
+                book_id = (query.get('book_id', [''])[0] or '').strip() or None
+                if book_id is not None and not re.fullmatch(BOOK_ID_RE, book_id):
+                    raise ValueError('Identificador de libro inválido.')
+                try:
+                    limit = max(1, min(100, int(query.get('limit', ['25'])[0])))
+                except (TypeError, ValueError):
+                    limit = 25
+                if not q:
+                    return self.output({'query': '', 'results': []})
+                with database() as conn:
+                    if book_id:
+                        _index_if_needed(conn, book_id, read_book(book_id))
+                    results = db_mod.search_fts(conn, q, book_id=book_id, limit=limit)
+                return self.output({'query': q, 'results': results})
+
+            toc_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/toc', path)
+            if toc_match:
+                identifier = toc_match.group(1)
+                book = read_book(identifier)
+                return self.output({'id': identifier, 'toc': _get_book_toc(identifier, book)})
+
+            ann_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations', path)
+            if ann_match:
+                identifier = ann_match.group(1)
+                read_book(identifier)
+                with database() as conn:
+                    items = annotation_store.list_annotations(conn, identifier)
+                return self.output({'id': identifier, 'annotations': items})
+
+            export_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations/export\.md', path)
+            if export_match:
+                identifier = export_match.group(1)
+                book = read_book(identifier)
+                with database() as conn:
+                    items = annotation_store.list_annotations(conn, identifier)
+                markdown = annotation_store.export_markdown(book.get('title', identifier), items)
+                filename = f"{_slugify(book.get('title', identifier))}-notas.md"
+                return self.output(
+                    markdown.encode('utf-8'),
+                    'text/markdown; charset=utf-8',
+                    headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+                )
+
+            match = re.fullmatch(rf'/books/({BOOK_ID_RE})(?:/page/(\d{{1,6}}))?', path)
+            if match:
+                identifier, page = match.groups()
+                book = read_book(identifier)
+                if page is not None:
+                    page_num = int(page)
+                    if not 1 <= page_num <= book['pages']:
+                        raise ValueError('Número de página inválido.')
+                    png = render_pdf(identifier, page_num)
+                    etag = f'"{hashlib.sha256(png).hexdigest()[:16]}"'
+                    cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
+                    _prefetch_adjacent_pages(identifier, page_num, book['pages'])
+                    if self.headers.get('If-None-Match') == etag:
+                        return self.output(b'', 'image/png', status=304, headers=cache_headers)
+                    return self.output(png, 'image/png', headers=cache_headers)
+                with database() as conn:
+                    position, = conn.execute('SELECT position FROM books WHERE id=?', (identifier,)).fetchone()
+                return self.output(dict(book, position=position, narrationSaved=NARRATION.saved(identifier),
+                                        cloudNarrationSaved=NARRATION.saved(identifier, 'cloud')))
+
+            locate_match = re.fullmatch(rf'/books/({BOOK_ID_RE})/page/(\d{{1,6}})/locate', path)
+            if locate_match:
+                identifier, page = locate_match.groups()
+                try:
+                    position = int(query.get('position', ['-1'])[0])
+                except (TypeError, ValueError):
+                    position = -1
+                book = read_book(identifier)
+                if not 0 <= position < len(book['parts']):
+                    raise ValueError('Posición de fragmento inválida.')
+                part = book['parts'][position]
+                location = book_fragment_location(book_pdf(identifier), part['page'], part['text'])
+                if location is None:
+                    return self.output({'locatable': False})
+                return self.output(dict(location, locatable=True))
+
+            return self.output({'error': 'Ruta desconocida.'}, status=404)
+
+        # ---- POST routes ----
         if path == '/auth/start':
             return self.output(dict(url=self.server.auth.start(f'http://127.0.0.1:{self.server.server_port}/auth/callback')))
         if path == '/auth/logout':
@@ -207,19 +415,21 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body(50 * 1024 * 1024)
             name = unquote(self.headers.get('X-Book-Name', ''))
             book = extract(name, data)
-            with database() as db:
-                row = db.execute('SELECT source FROM books WHERE id=?', (book['id'],)).fetchone()
+            with database() as conn:
+                row = conn.execute('SELECT source FROM books WHERE id=?', (book['id'],)).fetchone()
             source = None
             if not (row and shelf.stored(LIBRARY, row[0])):
                 try:
                     source = str(shelf.put(LIBRARY, name, data, book['kind']))
                 except OSError as exc:
                     print(f'No se pudo copiar a la biblioteca: {exc}', file=sys.stderr, flush=True)
-            with database() as db:
-                db.execute('INSERT OR IGNORE INTO books (id, book, pdf) VALUES (?, ?, ?)',
-                           (book['id'], json.dumps(book), data if book['kind'] == 'pdf' else None))
+            with database() as conn:
+                conn.execute('INSERT OR IGNORE INTO books (id, book, pdf) VALUES (?, ?, ?)',
+                             (book['id'], json.dumps(book), data if book['kind'] == 'pdf' else None))
                 if source:
-                    db.execute('UPDATE books SET source=? WHERE id=?', (source, book['id']))
+                    conn.execute('UPDATE books SET source=? WHERE id=?', (source, book['id']))
+                db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
+                _store_toc_safe(conn, book['id'], name, data)
             return self.output(dict(id=book['id']))
         if path == '/transcribe':
             return self.output(dict(text=transcribe(self.body(2 * 1024 * 1024))))
@@ -232,14 +442,55 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/wake/stop':
             wake_stop(self.read_json().get('session'))
             return self.output({'ok': True})
+
         data = self.read_json()
+
+        if path == '/config':
+            with database() as conn:
+                if 'playback_speed' in data:
+                    _set_playback_speed(conn, data['playback_speed'])
+            return self.output(self._config_payload())
+
+        ann_post = re.fullmatch(rf'/books/({BOOK_ID_RE})/annotations', path)
+        if ann_post:
+            identifier = ann_post.group(1)
+            book = read_book(identifier)
+            parts = book.get('parts', [])
+            fragment_idx = data.get('fragment_idx', 0)
+            if type(fragment_idx) is not int or (parts and not 0 <= fragment_idx < len(parts)):
+                raise ValueError('Índice de fragmento inválido.')
+            part = parts[fragment_idx] if parts else {'page': 1, 'text': ''}
+            page = data.get('page', part.get('page', 1))
+            quote = data.get('quote')
+            if quote is None:
+                quote = part.get('text', '')
+            note = data.get('note', '')
+            color = data.get('color', 'yellow')
+            source = data.get('source', 'user')
+            rect_json = data.get('rect_json')
+            pdf_bytes = _book_pdf_or_none(identifier) if book.get('kind') == 'pdf' and rect_json is None else None
+            with database() as conn:
+                created = annotation_store.create_annotation(
+                    conn,
+                    identifier,
+                    fragment_idx,
+                    page,
+                    quote,
+                    note=note,
+                    color=color,
+                    source=source,
+                    rect_json=rect_json,
+                    pdf_bytes=pdf_bytes,
+                )
+            return self.output(created, status=201)
+
         if path in ('/speak', '/narration'):
             voice_mode = data.get('voiceMode', 'local')
             if voice_mode not in ('local', 'cloud'):
                 raise ValueError('Modo de voz inválido.')
         if path == '/narration' or (path == '/speak' and 'id' in data):
             identifier, index = data.get('id'), data.get('position')
-            if not isinstance(identifier, str) or not re.fullmatch(r'demo|[a-f0-9]{64}', identifier):
+            if not isinstance(identifier, str) or not re.fullmatch(BOOK_ID_RE, identifier):
                 raise ValueError('Identificador de libro inválido.')
             parts = read_book(identifier)['parts']
             if type(index) is not int or not 0 <= index < len(parts):
@@ -254,6 +505,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise ValueError('No se pudo acceder a la narración guardada.') from exc
             if mode == 'play':
+                _prefetch_adjacent_narration(identifier, index, parts, voice_mode)
                 return self.output(audio, 'audio/wav')
             return self.output({'ok': True})
         if path == '/speak':
@@ -263,33 +515,101 @@ class Handler(BaseHTTPRequestHandler):
             return self.output(cloud_speech(word) if voice_mode == 'cloud' else speak(word), 'audio/wav')
         if path in ('/progress', '/ask'):
             identifier = data.get('id')
-            if not isinstance(identifier, str) or not re.fullmatch(r'demo|[a-f0-9]{64}', identifier):
+            if not isinstance(identifier, str) or not re.fullmatch(BOOK_ID_RE, identifier):
                 raise ValueError('Identificador de libro inválido.')
             book = read_book(identifier)
             index = data.get('position')
             if type(index) is not int or not 0 <= index < len(book['parts']):
                 raise ValueError('Posición inválida.')
             if path == '/progress':
-                with database() as db:
-                    db.execute('UPDATE books SET position=? WHERE id=?', (index, identifier))
+                with database() as conn:
+                    conn.execute('UPDATE books SET position=? WHERE id=?', (index, identifier))
                 return self.output({'ok': True})
             question = data.get('question')
             if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:
                 raise ValueError('Escribí una pregunta de hasta 600 caracteres.')
-            available = {'mock': MockProvider(), 'api': OpenAIProvider(), 'chatgpt': self.server.auth}
-            provider = available[data.get('provider', 'mock')]
-            history = data.get('history', [])[-4:]
-            if not isinstance(history, list) or any(not isinstance(turn, dict) for turn in history):
-                raise ValueError('Historial inválido.')
-            model = data.get('model', '')
-            if not isinstance(model, str):
-                raise ValueError('Modelo inválido.')
-            excerpts = context(book, index, question)
-            if model and data.get('provider') in ('api', 'chatgpt'):
-                answer = provider.answer(question, excerpts, history, model=model)
+            catalog = _list_catalog()
+            toc = _get_book_toc(identifier, book)
+            with database() as conn:
+                current_speed = _get_playback_speed(conn)
+
+            # Fast path: deterministic offline Spanish command router (<1 ms)
+            local_actions, local_answer = action_router.parse_local_command(
+                question,
+                book=book,
+                position=index,
+                catalog=catalog,
+                toc=toc,
+                current_speed=current_speed,
+            )
+            if local_actions is not None:
+                answer = local_answer or ''
+                act_list = action_router.validate_actions(local_actions, book=book, position=index, catalog=catalog)
             else:
-                answer = provider.answer(question, excerpts, history)
-            return self.output(dict(answer=answer[:4000]))
+                available = {'mock': MockProvider(), 'api': OpenAIProvider(), 'chatgpt': self.server.auth}
+                provider_name = data.get('provider', 'mock')
+                provider = available[provider_name]
+                history = data.get('history', [])[-4:]
+                if not isinstance(history, list) or any(not isinstance(turn, dict) for turn in history):
+                    raise ValueError('Historial inválido.')
+                model = data.get('model', '')
+                if not isinstance(model, str):
+                    raise ValueError('Modelo inválido.')
+                excerpts = context(book, index, question)
+                if model and provider_name in ('api', 'chatgpt'):
+                    raw_answer = provider.answer(question, excerpts, history, model=model)
+                else:
+                    raw_answer = provider.answer(question, excerpts, history)
+                if provider_name in ('api', 'chatgpt'):
+                    answer, act_list = action_router.extract_llm_response(
+                        raw_answer, book=book, position=index, catalog=catalog
+                    )
+                else:
+                    answer, act_list = raw_answer, []
+
+            created_annotations = []
+            if act_list:
+                pdf_bytes = _book_pdf_or_none(identifier) if book.get('kind') == 'pdf' else None
+                with database() as conn:
+                    for act in act_list:
+                        kind = act['type']
+                        if kind == 'highlight':
+                            created_annotations.append(
+                                annotation_store.create_annotation(
+                                    conn,
+                                    identifier,
+                                    act['fragment_idx'],
+                                    act['page'],
+                                    act['quote'],
+                                    note=act.get('note', ''),
+                                    color=act.get('color', 'yellow'),
+                                    source='agent',
+                                    pdf_bytes=pdf_bytes,
+                                )
+                            )
+                        elif kind == 'bookmark':
+                            part = book['parts'][act['fragment_idx']]
+                            created_annotations.append(
+                                annotation_store.create_annotation(
+                                    conn,
+                                    identifier,
+                                    act['fragment_idx'],
+                                    act['page'],
+                                    part.get('text', ''),
+                                    note=act.get('label', f"Página {act['page']}"),
+                                    color='cyan',
+                                    source='bookmark',
+                                    pdf_bytes=pdf_bytes,
+                                )
+                            )
+                        elif kind == 'set_speed':
+                            _set_playback_speed(conn, act['rate'])
+
+            return self.output(dict(
+                answer=answer[:4000],
+                actions=act_list,
+                created_annotations=created_annotations,
+            ))
         return self.output({'error': 'Ruta desconocida.'}, status=404)
 
 
@@ -314,7 +634,7 @@ def main():
         except BlockingIOError:
             parser.exit(1, 'Ya hay un lector usando esta biblioteca.\n')
         initialize()
-        with ThreadingHTTPServer(('127.0.0.1', args.port), Handler, bind_and_activate=False) as server:
+        with ReusableThreadingHTTPServer(('127.0.0.1', args.port), Handler, bind_and_activate=False) as server:
             port = args.port
             try:
                 try:

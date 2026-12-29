@@ -1,0 +1,385 @@
+"""Tests for FTS5 search, TOC extraction, stat-cached library sync, and concurrent HTTP."""
+import io
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from zipfile import ZipFile
+
+import app as app_mod
+import books as books_mod
+from chatgpt import ChatGPTProvider
+import db as db_mod
+import shelf
+from fixtures import epub, pdf
+
+
+def _epub3_with_nav():
+    buf = io.BytesIO()
+    with ZipFile(buf, 'w') as zf:
+        zf.writestr(
+            'META-INF/container.xml',
+            '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+        )
+        zf.writestr(
+            'OEBPS/content.opf',
+            '''<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <metadata><title>EPUB3 Nav</title></metadata>
+              <manifest>
+                <item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+            </package>''',
+        )
+        zf.writestr(
+            'OEBPS/nav.xhtml',
+            '''<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+              <body><nav epub:type="toc"><ol>
+                <li><a href="ch1.xhtml">Capítulo 1</a></li>
+                <li><a href="ch2.xhtml">Capítulo 2</a>
+                  <ol><li><a href="ch2.xhtml#sec">Sección 2.1</a></li></ol>
+                </li>
+              </ol></nav></body></html>''',
+        )
+        zf.writestr('OEBPS/ch1.xhtml', '<html><p>Inicio.</p></html>')
+        zf.writestr('OEBPS/ch2.xhtml', '<html><p>Desarrollo.</p></html>')
+    return buf.getvalue()
+
+
+def _epub2_with_ncx():
+    buf = io.BytesIO()
+    with ZipFile(buf, 'w') as zf:
+        zf.writestr(
+            'META-INF/container.xml',
+            '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+        )
+        zf.writestr(
+            'OEBPS/content.opf',
+            '''<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+              <metadata><title>EPUB2 NCX</title></metadata>
+              <manifest>
+                <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
+            </package>''',
+        )
+        zf.writestr(
+            'OEBPS/toc.ncx',
+            '''<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">
+              <navMap>
+                <navPoint id="n1"><navLabel><text>Prólogo</text></navLabel><content src="ch1.xhtml"/></navPoint>
+                <navPoint id="n2"><navLabel><text>Epílogo</text></navLabel><content src="ch2.xhtml"/></navPoint>
+              </navMap>
+            </ncx>''',
+        )
+        zf.writestr('OEBPS/ch1.xhtml', '<html><p>Prólogo texto.</p></html>')
+        zf.writestr('OEBPS/ch2.xhtml', '<html><p>Epílogo texto.</p></html>')
+    return buf.getvalue()
+
+
+def _pdf_with_outline():
+    """Minimal 2-page PDF with an /Outlines hierarchy."""
+    draw1 = b'BT /F1 18 Tf 50 720 Td (Pagina uno contenido.) Tj ET'
+    draw2 = b'BT /F1 18 Tf 50 720 Td (Pagina dos sesgo cognitivo.) Tj ET'
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 10 0 R >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        b'<< /Length %d >>\nstream\n%s\nendstream' % (len(draw1), draw1),
+        b'<< /Type /Outlines /First 8 0 R /Last 9 0 R /Count 2 >>',
+        b'<< /Title (Uno) /Parent 7 0 R /Next 9 0 R /Dest [3 0 R /Fit] >>',
+        b'<< /Title (Dos) /Parent 7 0 R /Prev 8 0 R /Dest [4 0 R /Fit] >>',
+        b'<< /Length %d >>\nstream\n%s\nendstream' % (len(draw2), draw2),
+    ]
+    out = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n%s\nendobj\n' % (i, obj)
+    xref = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1)
+    out += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+    return out + b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref)
+
+
+class FtsAndTocTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / 'fts.sqlite3'
+        self.conn = db_mod.initialize(self.db_path)
+
+    def tearDown(self):
+        db_mod.close_all(self.db_path)
+        self.tmpdir.cleanup()
+
+    def test_fts5_diacritics_ranking_and_sanitization(self):
+        book_a = 'a' * 64
+        book_b = 'b' * 64
+        frags_a = [
+            {'page': 1, 'text': 'En esta página aparece el concepto una vez.'},
+            {'page': 2, 'text': 'Página tras página, la página muestra el sesgo de confirmación.'},
+            {'page': 3, 'text': 'Texto sin coincidencias relevantes.'},
+        ]
+        frags_b = [
+            {'page': 1, 'text': 'Otro libro habla sobre el sesgo estadístico en encuestas.'},
+        ]
+        db_mod.index_book_fragments(self.conn, book_a, frags_a)
+        db_mod.index_book_fragments(self.conn, book_b, frags_b)
+        self.conn.commit()
+
+        # Diacritic-insensitive Spanish match: pagina <-> página
+        hits = db_mod.search_fts(self.conn, 'pagina', book_id=book_a)
+        self.assertEqual(len(hits), 2)
+        # BM25 ranks fragment with 3 occurrences ahead of fragment with 1 occurrence.
+        self.assertEqual(hits[0]['fragment_idx'], 1)
+        self.assertEqual(hits[0]['page'], 2)
+        self.assertIn('<mark>', hits[0]['snippet'])
+        self.assertIn('</mark>', hits[0]['snippet'])
+
+        # Cross-book vs book-scoped search for 'sesgo'
+        all_hits = db_mod.search_fts(self.conn, 'sesgo')
+        self.assertEqual({h['book_id'] for h in all_hits}, {book_a, book_b})
+        scoped_hits = db_mod.search_fts(self.conn, 'sesgo', book_id=book_b)
+        self.assertEqual(len(scoped_hits), 1)
+        self.assertEqual(scoped_hits[0]['book_id'], book_b)
+
+        # Safe handling of empty / punctuation-only queries
+        self.assertEqual(db_mod.search_fts(self.conn, ''), [])
+        self.assertEqual(db_mod.search_fts(self.conn, '¿¡... " () * :!?'), [])
+
+        # WAL mode enabled on file-backed DB
+        mode = self.conn.execute('PRAGMA journal_mode').fetchone()[0]
+        self.assertEqual(mode.lower(), 'wal')
+
+    def test_toc_extraction_epub3_epub2_and_pdf(self):
+        toc3 = books_mod.extract_toc('libro3.epub', _epub3_with_nav())
+        self.assertEqual(toc3, [
+            {'title': 'Capítulo 1', 'page': 1, 'level': 0},
+            {'title': 'Capítulo 2', 'page': 2, 'level': 0},
+            {'title': 'Sección 2.1', 'page': 2, 'level': 1},
+        ])
+
+        toc2 = books_mod.extract_toc('libro2.epub', _epub2_with_ncx())
+        self.assertEqual(toc2, [
+            {'title': 'Prólogo', 'page': 1, 'level': 0},
+            {'title': 'Epílogo', 'page': 2, 'level': 0},
+        ])
+
+        # EPUB without nav/ncx returns [] gracefully
+        self.assertEqual(books_mod.extract_toc('plain.epub', epub()), [])
+
+        if shutil.which('pdftohtml'):
+            pdf_toc = books_mod.extract_toc('outline.pdf', _pdf_with_outline())
+            self.assertEqual(pdf_toc, [
+                {'title': 'Uno', 'page': 1, 'level': 0},
+                {'title': 'Dos', 'page': 2, 'level': 0},
+            ])
+            # PDF without outline returns []
+            self.assertEqual(books_mod.extract_toc('simple.pdf', pdf()), [])
+
+    def test_stat_cached_library_sync(self):
+        shelf.clear_stat_cache()
+        lib_dir = Path(self.tmpdir.name) / 'library'
+        lib_dir.mkdir()
+        target = lib_dir / 'ensayo.epub'
+        target.write_bytes(epub())
+        old = time.time() - 10
+        os.utime(target, (old, old))
+
+        # First call hashes the file; second call hits stat cache without opening/reading bytes.
+        first_digest = shelf.digest_of(target)
+        with patch.object(Path, 'open', side_effect=AssertionError('should use stat cache')):
+            second_digest = shelf.digest_of(target)
+        self.assertEqual(first_digest, second_digest)
+
+        # Updating file size/mtime invalidates the cache.
+        target.write_bytes(target.read_bytes() + b' ')
+        future = old + 5
+        os.utime(target, (future, future))
+        third_digest = shelf.digest_of(target)
+        self.assertNotEqual(first_digest, third_digest)
+
+        # sync ingests once and skips unchanged files on subsequent calls.
+        target.write_bytes(epub())
+        os.utime(target, (old, old))
+        known = set()
+        inserted = []
+
+        def insert(book, source):
+            known.add(book['id'])
+            inserted.append((book['id'], source))
+
+        added1 = shelf.sync(lib_dir, known.__contains__, insert)
+        added2 = shelf.sync(lib_dir, known.__contains__, insert)
+        self.assertEqual(added1, 1)
+        self.assertEqual(added2, 0)
+        self.assertEqual(len(inserted), 1)
+
+
+class ConcurrentServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmpdir.name) / 'data'
+        self.lib_dir = self.data_dir / 'library'
+        self.lib_dir.mkdir(parents=True)
+        self.db_path = self.data_dir / 'library.sqlite3'
+
+        # Seed a real PDF in the library with an aged mtime so sync ingests it immediately.
+        self.pdf_bytes = _pdf_with_outline()
+        pdf_path = self.lib_dir / 'sesgos.pdf'
+        pdf_path.write_bytes(self.pdf_bytes)
+        old = time.time() - 10
+        os.utime(pdf_path, (old, old))
+
+        self._saved = (
+            app_mod.DATA,
+            app_mod.DB_PATH,
+            app_mod.LIBRARY,
+            app_mod.NARRATION,
+        )
+        app_mod.DATA = self.data_dir
+        app_mod.DB_PATH = self.db_path
+        app_mod.LIBRARY = self.lib_dir
+        app_mod.NARRATION = app_mod.NarrationCache(self.data_dir / 'narration')
+        app_mod.initialize()
+        app_mod.refresh_library()
+        app_mod.read_book.cache_clear()
+
+        self.server = app_mod.ReusableThreadingHTTPServer(('127.0.0.1', 0), app_mod.Handler)
+        self.server.auth = ChatGPTProvider(self.data_dir)
+        self.port = self.server.server_address[1]
+        self.base = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        db_mod.close_all(self.db_path)
+        app_mod.read_book.cache_clear()
+        (
+            app_mod.DATA,
+            app_mod.DB_PATH,
+            app_mod.LIBRARY,
+            app_mod.NARRATION,
+        ) = self._saved
+        self.tmpdir.cleanup()
+
+    def _get(self, path, headers=None):
+        req = Request(self.base + path, headers=headers or {})
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+
+    def _post_json(self, path, body):
+        data = json.dumps(body).encode('utf-8')
+        req = Request(
+            self.base + path,
+            data=data,
+            method='POST',
+            headers={'Content-Type': 'application/json', 'Origin': self.base},
+        )
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+
+    def _delete(self, path):
+        req = Request(self.base + path, method='DELETE', headers={'Origin': self.base})
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+
+    def test_concurrent_endpoints_etag_annotations_and_ask(self):
+        status, _, raw = self._get('/books')
+        self.assertEqual(status, 200)
+        catalog = json.loads(raw)
+        pdf_entry = next(b for b in catalog if b['kind'] == 'pdf')
+        book_id = pdf_entry['id']
+
+        # Concurrent GET requests across ThreadingHTTPServer
+        paths = [
+            '/books',
+            '/config',
+            f'/books/{book_id}/toc',
+            f'/books/{book_id}/annotations',
+            '/search?q=pagina',
+            f'/search?q=sesgo&book_id={book_id}',
+        ] * 4
+
+        def fetch(p):
+            st, _, body = self._get(p)
+            return p, st, json.loads(body)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(fetch, paths))
+
+        for path, st, payload in results:
+            self.assertEqual(st, 200, msg=path)
+            if path.startswith('/search?q=sesgo'):
+                self.assertGreaterEqual(len(payload['results']), 1)
+
+        # /config playback_speed persistence + clamping
+        st, cfg = self._post_json('/config', {'playback_speed': 1.5})
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg['playback_speed'], 1.5)
+        st, cfg_clamp = self._post_json('/config', {'playback_speed': 9.9})
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_clamp['playback_speed'], 2.5)
+
+        # Annotations POST -> GET -> export.md -> DELETE
+        st, created = self._post_json(f'/books/{book_id}/annotations', {
+            'fragment_idx': 0,
+            'page': 1,
+            'quote': 'Pagina uno contenido.',
+            'note': 'Prueba concurrente',
+            'color': 'cyan',
+        })
+        self.assertEqual(st, 201)
+        aid = created['id']
+
+        st, _, md_bytes = self._get(f'/books/{book_id}/annotations/export.md')
+        self.assertEqual(st, 200)
+        self.assertIn('Prueba concurrente', md_bytes.decode('utf-8'))
+
+        st, deleted = self._delete(f'/books/{book_id}/annotations/{aid}')
+        self.assertEqual(st, 200)
+        self.assertTrue(deleted['ok'])
+
+        # /ask local action persists highlight into created_annotations
+        st, ask_resp = self._post_json('/ask', {
+            'id': book_id,
+            'position': 0,
+            'question': 'Subrayá este párrafo en rosa: importante',
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(ask_resp['actions'][0]['type'], 'highlight')
+        self.assertEqual(len(ask_resp['created_annotations']), 1)
+        self.assertEqual(ask_resp['created_annotations'][0]['color'], 'pink')
+
+        # ETag / 304 on PDF page render
+        if shutil.which('pdftoppm'):
+            st, headers, png = self._get(f'/books/{book_id}/page/1')
+            self.assertEqual(st, 200)
+            self.assertTrue(png.startswith(b'\x89PNG'))
+            etag = headers.get('ETag')
+            self.assertTrue(etag)
+            self.assertIn('max-age=', headers.get('Cache-Control', ''))
+            with self.assertRaises(HTTPError) as ctx:
+                self._get(f'/books/{book_id}/page/1', headers={'If-None-Match': etag})
+            self.assertEqual(ctx.exception.code, 304)
+
+
+if __name__ == '__main__':
+    unittest.main()

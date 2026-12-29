@@ -16,7 +16,26 @@ BarWidget {
   readonly property bool canToggle: player?.canTogglePlaying ?? false
   readonly property int fragment: player?.metadata?.["lumbre:fragment"] ?? 0
   readonly property int totalFragments: player?.metadata?.["lumbre:fragments"] ?? 0
+  readonly property real speed: player?.metadata?.["lumbre:speed"] ?? (player?.rate ?? 1.0)
+  readonly property var speedSteps: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
   property bool popupOpen: false
+
+  function cycleSpeed() {
+    if (!player) return
+    let next = speedSteps[0]
+    for (let i = 0; i < speedSteps.length; ++i) {
+      if (speed < speedSteps[i] - 0.01) {
+        next = speedSteps[i]
+        break
+      }
+    }
+    player.rate = next
+  }
+
+  function speedLabel() {
+    const rounded = Math.round(speed * 100) / 100
+    return rounded + "×"
+  }
 
   visible: player !== null
   implicitWidth: visible ? controls.implicitWidth : 0
@@ -122,6 +141,15 @@ BarWidget {
           enabled: root.player?.canGoNext ?? false
           onClicked: root.player.next()
         }
+      }
+
+      Button {
+        width: parent.width
+        text: strings.t("speed").arg(root.speedLabel())
+        foreground: Commons.Color.popups.text
+        Accessible.name: strings.t("speed").arg(root.speedLabel())
+        enabled: root.player !== null
+        onClicked: root.cycleSpeed()
       }
 
       Button {
