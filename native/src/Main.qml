@@ -27,9 +27,11 @@ ApplicationWindow {
     property string selectedNoteColor: "yellow"
     property var annotationOverlaysModel: []
     property bool barControlsAvailable: false
-    readonly property bool readerShortcuts: backend.size > 0 && !question.activeFocus && !library.popup.visible
-                                           && !settingsDialog.opened && !help.opened
-                                           && !searchInput.activeFocus && !noteInput.activeFocus
+    readonly property bool editingText: question.activeFocus || searchInput.activeFocus
+                                        || noteInput.activeFocus || memoryInput.activeFocus
+                                        || library.popup.visible
+    readonly property bool readerShortcuts: backend.size > 0 && !editingText
+                                            && !settingsDialog.opened && !help.opened
 
     readonly property bool pdfNavigationEnabled: readerShortcuts && view.showingPdf
 
@@ -196,14 +198,25 @@ ApplicationWindow {
         onActivated: win.hide()
     }
     Shortcut { sequence: "Ctrl+,"; onActivated: settingsDialog.opened ? settingsDialog.close() : settingsDialog.open() }
-    Shortcut { sequence: "Space"; enabled: !settingsDialog.opened; onActivated: backend.toggle() }
-    Shortcut { sequence: "Right"; enabled: !settingsDialog.opened; onActivated: backend.nextPart() }
-    Shortcut { sequence: "Down"; enabled: !settingsDialog.opened; onActivated: backend.nextPart() }
-    Shortcut { sequence: "Left"; enabled: !settingsDialog.opened; onActivated: backend.previousPart() }
-    Shortcut { sequence: "Up"; enabled: !settingsDialog.opened; onActivated: backend.previousPart() }
-    Shortcut { sequence: "Q"; enabled: !settingsDialog.opened; onActivated: Qt.quit() }
-    Shortcut { sequence: "?"; enabled: !settingsDialog.opened; onActivated: help.opened ? help.close() : help.open() }
-    Shortcut { sequence: "Ctrl+Return"; enabled: !settingsDialog.opened; onActivated: backend.ask(question.text) }
+    Shortcut { sequence: "Space"; enabled: win.readerShortcuts; onActivated: backend.toggle() }
+    Shortcut { sequence: "Right"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
+    Shortcut { sequence: "Down"; enabled: win.readerShortcuts; onActivated: backend.nextPart() }
+    Shortcut { sequence: "Left"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
+    Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
+    Shortcut { sequence: "PageDown"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
+    Shortcut { sequence: "PageUp"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
+    Shortcut { sequence: "Q"; enabled: !win.editingText && !settingsDialog.opened && !help.opened; onActivated: Qt.quit() }
+    Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+    Shortcut { sequence: "?"; enabled: !win.editingText && !settingsDialog.opened; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut {
+        sequence: "Ctrl+Return"
+        enabled: !settingsDialog.opened && !backend.asking && question.text.trim().length > 0
+        onActivated: {
+            const q = question.text
+            question.text = ""
+            backend.ask(q)
+        }
+    }
     Shortcut { sequence: "Ctrl+Shift+V"; enabled: !settingsDialog.opened; onActivated: backend.toggleConversation() }
     Shortcut { sequence: "Ctrl+J"; enabled: !settingsDialog.opened && backend.ready; onActivated: backend.smartJump() }
     Shortcut { sequence: "Alt+Left"; enabled: !settingsDialog.opened && backend.canJumpBack; onActivated: backend.jumpBack() }
@@ -224,8 +237,12 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: win.focusMode && !help.opened && !settingsDialog.opened
-        onActivated: win.focusMode = false
+        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened
+        onActivated: {
+            if (win.focusMode) win.focusMode = false
+            else if (win.editingText) view.forceActiveFocus()
+            else if (win.studyOpen) win.studyOpen = false
+        }
     }
 
     Shortcut {
@@ -379,6 +396,17 @@ ApplicationWindow {
                     onClicked: backend.previousPart()
                 }
 
+                Label {
+                    objectName: "pageIndicator"
+                    visible: backend.pages > 1 && win.width >= 680
+                    text: qsTr("%1/%2").arg(backend.page).arg(backend.pages)
+                    font.pixelSize: 12
+                    color: theme.colors.muted || theme.foreground
+                    opacity: 0.85
+                    Layout.leftMargin: 2
+                    Layout.rightMargin: 2
+                }
+
                 IconButton {
                     id: playButton
                     objectName: "play"
@@ -510,7 +538,9 @@ ApplicationWindow {
                 id: reading
                 x: (view.contentWidth - width) / 2
                 y: view.pageMargin
-                width: view.showingPdf ? Math.min(760, view.width - 2 * y) * view.zoom : view.width - 2 * y
+                width: view.showingPdf
+                       ? Math.min(760, view.width - 2 * y) * view.zoom
+                       : Math.min(720, view.width - 2 * y)
                 spacing: 20
 
                 Label {
@@ -521,28 +551,34 @@ ApplicationWindow {
                     text: backend.text.length > 0 ? backend.text : qsTr("Preparando el libro de muestra…")
                     wrapMode: Text.Wrap
                     font.pixelSize: Math.round(26 * view.zoom)
-                    lineHeight: 1.25
+                    lineHeight: 1.35
                     color: theme.foreground
                 }
 
                 Image {
                     id: pageImage
                     objectName: "pageImage"
+                    property real lastAspectRatio: 1.414
                     Layout.fillWidth: true
-                    Layout.preferredHeight: sourceSize.width > 0
-                                            ? reading.width * sourceSize.height / sourceSize.width
-                                            : reading.width
+                    Layout.preferredHeight: reading.width * lastAspectRatio
                     visible: view.showingPdf
-                    source: view.showingPdf ? backend.pageImageUrl : ""
+                    asynchronous: true
+                    cache: true
+                    smooth: true
+                    mipmap: true
+                    source: view.showingPdf ? backend.fastPageImageUrl : ""
                     onSourceChanged: {
                         view.contentY = 0
                         win.refreshHighlightGeometry()
                         if (backend.followReader) win.centerHighlight()
                     }
-                    onSourceSizeChanged: win.refreshHighlightGeometry()
+                    onSourceSizeChanged: {
+                        if (sourceSize.width > 0 && sourceSize.height > 0)
+                            lastAspectRatio = sourceSize.height / sourceSize.width
+                        win.refreshHighlightGeometry()
+                    }
                     onWidthChanged: win.refreshHighlightGeometry()
                     fillMode: Image.PreserveAspectFit
-                    asynchronous: true
                 }
 
                 Label {
@@ -586,13 +622,14 @@ ApplicationWindow {
             }
         }
 
-            // Panel lateral de estudio: Notas, Índice (TOC) y Buscar (Ctrl+F).
+            // Panel lateral de estudio: Notas, Índice (TOC), Buscar (Ctrl+F) y Sync.
             Rectangle {
                 id: studyDrawer
                 objectName: "studyDrawer"
                 visible: win.studyOpen && !win.focusMode
+                clip: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(300, Math.max(220, win.width * 0.34))
+                Layout.preferredWidth: Math.min(340, Math.max(280, Math.round(win.width * 0.34)))
                 color: theme.colors.lighter_background || theme.background
                 border.color: theme.colors.selection
                 border.width: 1
@@ -605,16 +642,45 @@ ApplicationWindow {
                     TabBar {
                         id: studyTabs
                         Layout.fillWidth: true
+                        clip: true
                         currentIndex: win.studyTab
                         onCurrentIndexChanged: {
                             win.studyTab = currentIndex
                             if (currentIndex === 3) backend.refreshSyncPanel()
                         }
 
-                        TabButton { objectName: "notesTab"; text: qsTr("Notas") }
-                        TabButton { objectName: "tocTab"; text: qsTr("Índice") }
-                        TabButton { objectName: "searchTab"; text: qsTr("Buscar") }
-                        TabButton { objectName: "syncTab"; text: qsTr("Sync") }
+                        TabButton {
+                            objectName: "notesTab"
+                            text: qsTr("Notas")
+                            width: Math.floor(studyTabs.width / 4)
+                            leftPadding: 4
+                            rightPadding: 4
+                            font.pixelSize: 12
+                        }
+                        TabButton {
+                            objectName: "tocTab"
+                            text: qsTr("Índice")
+                            width: Math.floor(studyTabs.width / 4)
+                            leftPadding: 4
+                            rightPadding: 4
+                            font.pixelSize: 12
+                        }
+                        TabButton {
+                            objectName: "searchTab"
+                            text: qsTr("Buscar")
+                            width: Math.floor(studyTabs.width / 4)
+                            leftPadding: 4
+                            rightPadding: 4
+                            font.pixelSize: 12
+                        }
+                        TabButton {
+                            objectName: "syncTab"
+                            text: qsTr("Sync")
+                            width: Math.floor(studyTabs.width / 4)
+                            leftPadding: 4
+                            rightPadding: 4
+                            font.pixelSize: 12
+                        }
                     }
 
                     StackLayout {
@@ -666,6 +732,10 @@ ApplicationWindow {
                                     objectName: "noteInput"
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
+                                    topInset: 4
+                                    bottomInset: 4
+                                    topPadding: 10
+                                    bottomPadding: 10
                                     placeholderText: qsTr("Nota opcional…")
                                     onAccepted: {
                                         backend.addAnnotation(text, win.selectedNoteColor)
@@ -691,6 +761,17 @@ ApplicationWindow {
                                 clip: true
                                 spacing: 6
                                 model: backend.annotations
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 16
+                                    visible: parent.count === 0
+                                    text: qsTr("Todavía no hay notas en este libro.\nEscribí arriba o pedile al agente «subrayá esto».")
+                                    wrapMode: Text.Wrap
+                                    horizontalAlignment: Text.AlignHCenter
+                                    opacity: 0.65
+                                    font.pixelSize: 12
+                                }
                                 delegate: Rectangle {
                                     required property var modelData
                                     width: ListView.view.width
@@ -756,6 +837,17 @@ ApplicationWindow {
                             clip: true
                             spacing: 2
                             model: backend.toc
+
+                            Label {
+                                anchors.centerIn: parent
+                                width: parent.width - 16
+                                visible: parent.count === 0
+                                text: qsTr("Este documento no tiene índice de capítulos.")
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                                opacity: 0.65
+                                font.pixelSize: 12
+                            }
                             delegate: ItemDelegate {
                                 required property var modelData
                                 width: ListView.view.width
@@ -773,6 +865,11 @@ ApplicationWindow {
                                 id: searchInput
                                 objectName: "searchInput"
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                topInset: 4
+                                bottomInset: 4
+                                topPadding: 10
+                                bottomPadding: 10
                                 placeholderText: qsTr("Buscar en el libro…")
                                 text: backend.searchQuery
                                 onAccepted: backend.searchBook(text)
@@ -786,6 +883,19 @@ ApplicationWindow {
                                 clip: true
                                 spacing: 6
                                 model: backend.searchResults
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 16
+                                    visible: parent.count === 0
+                                    text: searchInput.text.trim().length === 0
+                                          ? qsTr("Escribí una palabra para buscar al instante en el libro.")
+                                          : qsTr("Sin coincidencias para «%1».").arg(searchInput.text.trim())
+                                    wrapMode: Text.Wrap
+                                    horizontalAlignment: Text.AlignHCenter
+                                    opacity: 0.65
+                                    font.pixelSize: 12
+                                }
                                 delegate: Rectangle {
                                     required property var modelData
                                     width: ListView.view.width
@@ -832,34 +942,42 @@ ApplicationWindow {
                         ColumnLayout {
                             spacing: 6
 
-                            RowLayout {
+                            GridLayout {
                                 Layout.fillWidth: true
-                                spacing: 4
+                                columns: 2
+                                columnSpacing: 6
+                                rowSpacing: 6
+
                                 Button {
                                     objectName: "einkToggle"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
                                     text: backend.einkMode ? qsTr("E-Ink ✓") : qsTr("E-Ink")
                                     onClicked: backend.toggleEinkMode()
                                 }
                                 Button {
                                     objectName: "cropToggle"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
                                     text: backend.autocrop ? qsTr("Recorte ✓") : qsTr("Recorte")
                                     onClicked: backend.toggleAutocrop()
                                 }
-                                Item { Layout.fillWidth: true }
-                                Button {
-                                    objectName: "jumpBackBtn"
-                                    text: qsTr("Volver")
-                                    enabled: backend.canJumpBack
-                                    onClicked: backend.jumpBack()
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 4
                                 Button {
                                     objectName: "sendTabletBtn"
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
                                     text: qsTr("→ Tablet")
                                     enabled: backend.ready && backend.bookId.length > 0
                                     onClicked: backend.sendCurrentBookToDevice("tablet")
@@ -867,15 +985,38 @@ ApplicationWindow {
                                 Button {
                                     objectName: "sendKindleBtn"
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
                                     text: qsTr("→ Kindle")
                                     enabled: backend.ready && backend.bookId.length > 0
                                     onClicked: backend.sendCurrentBookToDevice("kindle")
                                 }
                                 Button {
                                     objectName: "syncNowBtn"
-                                    text: qsTr("Sync")
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
+                                    text: qsTr("Sincronizar")
                                     enabled: backend.ready
                                     onClicked: backend.triggerSync()
+                                }
+                                Button {
+                                    objectName: "jumpBackBtn"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 34
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    font.pixelSize: 12
+                                    text: qsTr("Volver")
+                                    enabled: backend.canJumpBack
+                                    onClicked: backend.jumpBack()
                                 }
                             }
 
@@ -903,6 +1044,11 @@ ApplicationWindow {
                                 id: memoryInput
                                 objectName: "memoryInput"
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                topInset: 4
+                                bottomInset: 4
+                                topPadding: 10
+                                bottomPadding: 10
                                 placeholderText: qsTr("Buscar memoria SSOT…")
                                 onAccepted: backend.searchMemory(text)
                             }
@@ -914,6 +1060,17 @@ ApplicationWindow {
                                 clip: true
                                 spacing: 4
                                 model: backend.memoryResults.length > 0 ? backend.memoryResults : backend.devices
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 16
+                                    visible: parent.count === 0
+                                    text: qsTr("Sin dispositivos ni resultados de memoria todavía.")
+                                    wrapMode: Text.Wrap
+                                    horizontalAlignment: Text.AlignHCenter
+                                    opacity: 0.65
+                                    font.pixelSize: 12
+                                }
                                 delegate: Rectangle {
                                     required property var modelData
                                     width: ListView.view.width
@@ -973,9 +1130,15 @@ ApplicationWindow {
                         objectName: "question"
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        placeholderText: qsTr("Escribí una pregunta")
+                        placeholderText: backend.asking ? qsTr("Pensando…") : qsTr("Escribí una pregunta o comando…")
                         maximumLength: 600
-                        onAccepted: backend.ask(text)
+                        onAccepted: {
+                            const q = text
+                            if (q.trim().length > 0 && !backend.asking) {
+                                text = ""
+                                backend.ask(q)
+                            }
+                        }
                     }
 
                     IconButton {
@@ -1016,8 +1179,12 @@ ApplicationWindow {
                         objectName: "send"
                         glyph: "send"
                         text: qsTr("Preguntar")
-                        enabled: backend.ready && question.text.trim().length > 0
-                        onClicked: backend.ask(question.text)
+                        enabled: backend.ready && !backend.asking && question.text.trim().length > 0
+                        onClicked: {
+                            const q = question.text
+                            question.text = ""
+                            backend.ask(q)
+                        }
                     }
 
                     IconButton {
@@ -1095,39 +1262,73 @@ ApplicationWindow {
                     Accessible.name: qsTr("Resultado del comando de voz")
                 }
 
-                ScrollView {
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(answer.implicitHeight, 96)
                     visible: answer.text.length > 0
-                    contentWidth: availableWidth
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    spacing: 6
 
-                    Label {
-                        id: answer
-                        objectName: "answer"
-                        width: parent.width
-                        text: backend.answer
-                        wrapMode: Text.Wrap
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(answer.implicitHeight, 96)
+                        contentWidth: availableWidth
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                        Label {
+                            id: answer
+                            objectName: "answer"
+                            width: parent.width
+                            text: backend.answer
+                            wrapMode: Text.Wrap
+                        }
+                    }
+
+                    ToolButton {
+                        objectName: "dismissAnswer"
+                        text: "×"
+                        Layout.alignment: Qt.AlignTop
+                        Accessible.name: qsTr("Cerrar respuesta")
+                        onClicked: backend.clearAnswer()
                     }
                 }
             }
         }
 
-        // Una failure se muestra en la ventana, no solo se registra.
+        // Una failure se muestra en la ventana, y siempre se puede cerrar.
         Rectangle {
             Layout.fillWidth: true
             visible: backend.error.length > 0
-            implicitHeight: errorLabel.implicitHeight + 20
+            implicitHeight: errorRow.implicitHeight + 12
             color: theme.colors.red || "#f7768e"
 
-            Label {
-                id: errorLabel
-                objectName: "error"
+            RowLayout {
+                id: errorRow
                 anchors.fill: parent
-                anchors.margins: 10
-                text: backend.error
-                wrapMode: Text.Wrap
-                color: theme.background
+                anchors.leftMargin: 12
+                anchors.rightMargin: 6
+                spacing: 8
+
+                Label {
+                    id: errorLabel
+                    objectName: "error"
+                    Layout.fillWidth: true
+                    text: backend.error
+                    wrapMode: Text.Wrap
+                    color: theme.background
+                }
+
+                ToolButton {
+                    objectName: "dismissError"
+                    text: "×"
+                    Accessible.name: qsTr("Cerrar aviso")
+                    contentItem: Label {
+                        text: "×"
+                        color: theme.background
+                        font.pixelSize: 16
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    onClicked: backend.clearError()
+                }
             }
         }
     }
@@ -1137,17 +1338,23 @@ ApplicationWindow {
         objectName: "settingsDialog"
         title: qsTr("Configuración")
         anchors.centerIn: Overlay.overlay
-        width: Math.min(480, win.width - 32)
+        width: Math.min(460, win.width - 32)
         modal: true
         focus: true
-        padding: 24
+        topPadding: 16
+        bottomPadding: 12
+        leftPadding: 20
+        rightPadding: 20
+        Material.elevation: 8
         background: Rectangle {
             color: theme.background
             border.color: theme.colors.selection
+            border.width: 1
             radius: theme.radius
         }
         Overlay.modal: Rectangle { color: "#80000000" }
         footer: DialogButtonBox {
+            background: Item {}
             Button {
                 text: qsTr("Cerrar")
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
@@ -1157,6 +1364,8 @@ ApplicationWindow {
         contentItem: ScrollView {
             implicitHeight: Math.min(settingsContents.implicitHeight, Math.max(100, win.height - 160))
             contentWidth: availableWidth
+            clip: true
+            background: null
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
@@ -1172,6 +1381,7 @@ ApplicationWindow {
                     Accessible.name: qsTr("Proveedor de respuestas")
                     model: [
                         { text: qsTr("Modo de prueba"), value: "mock" },
+                        { text: qsTr("Ollama (local)"), value: "ollama" },
                         { text: qsTr("Plan de ChatGPT"), value: "chatgpt" },
                         { text: qsTr("API de OpenAI"), value: "api" }
                     ]

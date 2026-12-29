@@ -1954,6 +1954,46 @@ private slots:
         QVERIFY(controller.pageImageUrl().toString().contains(QStringLiteral("crop=1")));
         controller.stop();
     }
+
+    void typingInQuestionFieldDoesNotTriggerGlobalShortcuts() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        auto *question = item(window->contentItem(), QStringLiteral("question"));
+        auto *help = window->findChild<QObject *>(QStringLiteral("help"));
+        QVERIFY(question);
+        QVERIFY(help);
+
+        question->forceActiveFocus();
+        QTRY_VERIFY(question->hasActiveFocus());
+        for (const QChar ch : QStringLiteral("que paso?"))
+            QTest::keyClick(window, static_cast<Qt::Key>(ch.toUpper().unicode()), Qt::NoModifier);
+        QCOMPARE(help->property("opened").toBool(), false);
+        QCOMPARE(controller.mode(), QStringLiteral("paused"));
+        QVERIFY(!question->property("text").toString().isEmpty());
+
+        // Verify clearError, clearAnswer, and ollama provider selection
+        controller.clearError();
+        controller.clearAnswer();
+        controller.setProvider(QStringLiteral("ollama"));
+        QCOMPARE(controller.provider(), QStringLiteral("ollama"));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
 };
 
 QTEST_MAIN(NativeTests)

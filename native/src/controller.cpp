@@ -44,7 +44,7 @@ QSettings readerSettings() {
 
 bool validProvider(const QString &provider) {
     return provider == QStringLiteral("mock") || provider == QStringLiteral("api")
-        || provider == QStringLiteral("chatgpt");
+        || provider == QStringLiteral("chatgpt") || provider == QStringLiteral("ollama");
 }
 
 QString modelSetting(const QString &provider) {
@@ -651,6 +651,10 @@ void Controller::ask(const QString &question) {
         && m_conversationState != QStringLiteral("off"))
         cancelConversation(true);
     const int revision = ++m_revision;
+    if (!m_asking) {
+        m_asking = true;
+        emit askingChanged();
+    }
     QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/ask"))));
     request.setTransferTimeout(30000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -663,6 +667,10 @@ void Controller::ask(const QString &question) {
     }).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply, revision] {
         reply->deleteLater();
+        if (m_asking && revision == m_revision) {
+            m_asking = false;
+            emit askingChanged();
+        }
         if (revision != m_revision || !m_ready)
             return;
         if (reply->error() != QNetworkReply::NoError) {
@@ -1741,6 +1749,37 @@ void Controller::setPageImageUrl(const QUrl &url) {
     emit pageImageUrlChanged();
     if (m_format == QStringLiteral("pdf") && m_ready && !m_bookId.isEmpty())
         prefetchAdjacentPages(page());
+}
+
+QUrl Controller::fastPageImageUrl() const {
+    if (m_format == QStringLiteral("pdf") && !m_bookId.isEmpty()) {
+        const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
+            .arg(m_bookId).arg(page()).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
+        if (m_pageImageCache.contains(cacheKey))
+            return QUrl(QStringLiteral("image://lumbrepage/") + cacheKey);
+    }
+    return m_pageImageUrl;
+}
+
+void Controller::clearError() {
+    setError({});
+}
+
+void Controller::clearAnswer() {
+    if (m_answer.isEmpty())
+        return;
+    m_answer.clear();
+    emit answerChanged();
+}
+
+void Controller::nextPage() {
+    if (page() < m_pages)
+        goToPage(page() + 1);
+}
+
+void Controller::previousPage() {
+    if (page() > 1)
+        goToPage(page() - 1);
 }
 
 QUrl Controller::pageUrlFor(int pageNum) const {

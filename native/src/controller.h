@@ -50,6 +50,7 @@ class Controller : public QObject {
     Q_PROPERTY(bool textView READ textView NOTIFY textViewChanged)
     Q_PROPERTY(QString format READ format NOTIFY formatChanged)
     Q_PROPERTY(QUrl pageImageUrl READ pageImageUrl NOTIFY pageImageUrlChanged)
+    Q_PROPERTY(QUrl fastPageImageUrl READ fastPageImageUrl NOTIFY pageImageUrlChanged)
     Q_PROPERTY(QString bookId READ bookId NOTIFY bookIdChanged)
     Q_PROPERTY(QString voiceMode READ voiceMode NOTIFY voiceModeChanged)
     Q_PROPERTY(QString provider READ provider NOTIFY providerChanged)
@@ -95,6 +96,7 @@ class Controller : public QObject {
     Q_PROPERTY(QVariantList memoryResults READ memoryResults NOTIFY syncPanelChanged)
     Q_PROPERTY(QVariantMap readingStats READ readingStats NOTIFY syncPanelChanged)
     Q_PROPERTY(QString syncStatus READ syncStatus NOTIFY syncPanelChanged)
+    Q_PROPERTY(bool asking READ asking NOTIFY askingChanged)
 
 public:
     explicit Controller(QObject *parent = nullptr);
@@ -128,6 +130,7 @@ public:
     bool textView() const { return m_textView; }
     QString format() const { return m_format; }
     QUrl pageImageUrl() const { return m_pageImageUrl; }
+    QUrl fastPageImageUrl() const;
     QString bookId() const { return m_bookId; }
     QString voiceMode() const { return m_voiceMode; }
     QString provider() const { return m_provider; }
@@ -159,7 +162,13 @@ public:
     QVariantList memoryResults() const { return m_memoryResults; }
     QVariantMap readingStats() const { return m_readingStats; }
     QString syncStatus() const { return m_syncStatus; }
+    bool asking() const { return m_asking; }
     PageImageCache *pageImageCache() { return &m_pageImageCache; }
+
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearAnswer();
+    Q_INVOKABLE void nextPage();
+    Q_INVOKABLE void previousPage();
 
     Q_INVOKABLE void toggleEinkMode();
     Q_INVOKABLE void toggleAutocrop();
@@ -262,6 +271,7 @@ signals:
     void renderOptionsChanged();
     void jumpHistoryChanged();
     void syncPanelChanged();
+    void askingChanged();
 
 private:
     void readReadiness();
@@ -397,6 +407,7 @@ private:
     QVariantList m_memoryResults;
     QVariantMap m_readingStats;
     QString m_syncStatus;
+    bool m_asking = false;
     QVariantList m_annotations;
     QVariantList m_toc;
     QVariantList m_searchResults;
