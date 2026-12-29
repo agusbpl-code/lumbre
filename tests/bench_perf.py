@@ -34,8 +34,23 @@ def _percentile(samples, pct):
 def _fmt_row(name, samples_ms, note=''):
     p50 = _percentile(samples_ms, 50)
     p95 = _percentile(samples_ms, 95)
+    p99 = _percentile(samples_ms, 99)
     mean = statistics.fmean(samples_ms) if samples_ms else 0.0
-    print(f'{name:<34} p50={p50:8.3f} ms  p95={p95:8.3f} ms  mean={mean:8.3f} ms  {note}')
+    print(f'{name:<34} p50={p50:7.3f} ms  p95={p95:7.3f} ms  p99={p99:7.3f} ms  mean={mean:7.3f} ms  {note}')
+
+
+def _rss_mb():
+    try:
+        status = Path('/proc/self/status').read_text(encoding='utf-8')
+        rss_kb = hwm_kb = 0
+        for line in status.splitlines():
+            if line.startswith('VmRSS:'):
+                rss_kb = int(line.split()[1])
+            elif line.startswith('VmHWM:'):
+                hwm_kb = int(line.split()[1])
+        return rss_kb / 1024.0, hwm_kb / 1024.0
+    except OSError:
+        return 0.0, 0.0
 
 
 def _make_multipage_pdf(pages=4):
@@ -185,9 +200,120 @@ def bench_pdf_render(tmp_dir):
         prefetched_samples.append((time.perf_counter() - t0) * 1000.0)
         assert png.startswith(b'\x89PNG')
 
-    _fmt_row('PDF render cold (pdftoppm)', cold_samples)
+    _fmt_row('PDF render cold (worker/fallback)', cold_samples)
     _fmt_row('PDF render warm (LRU hit)', warm_samples)
     _fmt_row('PDF render prefetched hit', prefetched_samples)
+
+    # E-Ink 4-bit + autocrop byte savings check
+    pdf_path = tmp_dir / 'bench-eink.pdf'
+    pdf_path.write_bytes(pdf_bytes)
+    rgb = books.render_pdf_page(pdf_path, 1, scale_to=1500, fmt='rgb', crop=False)
+    eink4 = books.render_pdf_page(pdf_path, 1, scale_to=1500, fmt='eink4', crop=True)
+    savings = (1.0 - len(eink4) / max(len(rgb), 1)) * 100.0
+    worker_label = 'cpp-worker' if books.PDF_WORKER.available() else 'pdftoppm+pil'
+    print(f'{"E-Ink4+crop savings":<34} rgb={len(rgb):7d} B  eink4={len(eink4):7d} B  saved={savings:5.1f}%  ({worker_label})')
+
+
+def bench_http_concurrent_16(tmp_dir):
+    import http.client
+    import json
+    import threading
+    import tracemalloc
+    from concurrent.futures import ThreadPoolExecutor
+
+    import app
+
+    orig = (app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+    app.DATA = tmp_dir / 'http_data'
+    app.DB_PATH = app.DATA / 'library.sqlite3'
+    app.LIBRARY = tmp_dir / 'http_lib'
+    app.MEMORY_DIR = tmp_dir / 'http_mem'
+    app.NOTEBOOKS_DIR = tmp_dir / 'http_nbs'
+    app.LIBRARY.mkdir(parents=True, exist_ok=True)
+    app.initialize()
+
+    pdf_bytes = _make_multipage_pdf(4)
+    book = books.extract('stress.pdf', pdf_bytes)
+    pdf_file = app.LIBRARY / 'stress.pdf'
+    pdf_file.write_bytes(pdf_bytes)
+    with app.database() as conn:
+        conn.execute(
+            'INSERT OR REPLACE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
+            (book['id'], json.dumps(book), str(pdf_file)),
+        )
+        db.index_book_fragments(conn, book['id'], book['parts'])
+
+    server = app.ReusableThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
+    server.hub_mode = True
+    server.run_mode = 'headless'
+    server.hub_url = ''
+    server.device_id = 'bench-hub'
+
+    class DummyAuth:
+        def status(self):
+            return {'connected': False}
+
+        def models(self):
+            return []
+
+    server.auth = DummyAuth()
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    paths = [
+        '/api/status',
+        f'/search?q=regresion&book_id={book["id"]}',
+        f'/books/{book["id"]}/page/1?format=eink&crop=1&scale=1200',
+        '/api/sync/memory?since=0',
+    ]
+    # Warm up page 1 so concurrent stress reflects steady-state cache + HTTP/1.1 handling
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', paths[2])
+    conn.getresponse().read()
+    conn.close()
+
+    tracemalloc.start()
+    errors = []
+
+    def worker(worker_id):
+        local_ms = []
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            for i in range(16):
+                p = paths[(worker_id + i) % len(paths)]
+                t0 = time.perf_counter()
+                c.request('GET', p)
+                resp = c.getresponse()
+                resp.read()
+                dt = (time.perf_counter() - t0) * 1000.0
+                if resp.status != 200:
+                    errors.append((p, resp.status))
+                local_ms.append(dt)
+        except Exception as exc:
+            errors.append(('exc', repr(exc)))
+        finally:
+            c.close()
+        return local_ms
+
+    try:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            all_lists = list(pool.map(worker, range(16)))
+        samples = [ms for sub in all_lists for ms in sub]
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        rss_mb, hwm_mb = _rss_mb()
+        _fmt_row(
+            'HTTP 16-client stress (256 reqs)',
+            samples,
+            f'(err={len(errors)} peak_py={peak_bytes / (1024 * 1024):.1f}MB rss={rss_mb:.1f}MB hwm={hwm_mb:.1f}MB)',
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        db.close_all(app.DB_PATH)
+        app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR = orig
 
 
 def bench_narration_prefetch(tmp_dir):
@@ -229,6 +355,7 @@ def main():
         bench_shelf_sync(tmp_dir)
         bench_pdf_render(tmp_dir)
         bench_narration_prefetch(tmp_dir)
+        bench_http_concurrent_16(tmp_dir)
 
 
 if __name__ == '__main__':

@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,9 +94,23 @@ def _store_toc_safe(conn, identifier, name, data):
     return []
 
 
+_FTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lumbre-fts')
+
+
+def _schedule_fts_index(identifier, parts):
+    def _job():
+        try:
+            with database() as conn:
+                db_mod.index_book_fragments(conn, identifier, parts)
+        except Exception:
+            pass
+    _FTS_EXECUTOR.submit(_job)
+
+
 def initialize():
     DATA.mkdir(parents=True, exist_ok=True)
     db_mod.initialize(DB_PATH)
+    books_mod.configure_page_cache(DATA / 'pages')
     memory_mod.ensure_memory_layout(MEMORY_DIR)
     NOTEBOOKS_DIR.mkdir(parents=True, exist_ok=True)
     with database() as conn:
@@ -114,10 +129,10 @@ def refresh_library():
         with database() as conn:
             conn.execute('INSERT OR IGNORE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
                          (book['id'], json.dumps(book), source))
-            db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
             raw_source = shelf.read_source(LIBRARY, source)
             if raw_source:
                 _store_toc_safe(conn, book['id'], Path(source).name, raw_source)
+        _schedule_fts_index(book['id'], book.get('parts', []))
         known.add(book['id'])
 
     try:
@@ -143,7 +158,7 @@ def read_book(identifier):
     return json.loads(row[0])
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=2)
 def book_pdf(identifier):
     """PDF importado (BLOB) o copiado a mano en la biblioteca."""
     with database() as conn:
@@ -154,6 +169,24 @@ def book_pdf(identifier):
     return data
 
 
+def book_pdf_source(identifier):
+    """Return a disk `Path` when available (zero RAM copy) or fall back to raw PDF bytes."""
+    with database() as conn:
+        row = conn.execute('SELECT pdf, source FROM books WHERE id=?', (identifier,)).fetchone()
+    if not row:
+        raise ValueError('No se encontró el PDF del libro.')
+    blob, source = row[0], row[1]
+    if source:
+        src_path = Path(source)
+        if not src_path.is_absolute():
+            src_path = LIBRARY / src_path
+        if src_path.is_file() and shelf.contained(LIBRARY, src_path):
+            return src_path
+    if blob:
+        return blob
+    raise ValueError('No se encontró el PDF del libro.')
+
+
 def _book_pdf_or_none(identifier):
     try:
         return book_pdf(identifier)
@@ -161,24 +194,21 @@ def _book_pdf_or_none(identifier):
         return None
 
 
-@lru_cache(maxsize=24)
-def render_pdf(identifier, page):
-    cache = getattr(books_mod, 'DEFAULT_PAGE_CACHE', None) or getattr(books_mod, 'PAGE_CACHE', None)
-    if cache is not None and hasattr(cache, 'get_png'):
-        cached = cache.get_png(identifier, page)
-        if cached is not None:
-            return cached
-    png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
-                   '-singlefile', '-png', '-'], book_pdf(identifier))
-    if cache is not None and hasattr(cache, 'put_png'):
-        try:
-            cache.put_png(identifier, page, png)
-        except Exception:
-            pass
-    return png
+def render_pdf(identifier, page, dpi=1500, fmt='rgb', crop=False):
+    cache = getattr(books_mod, 'DEFAULT_PAGE_CACHE', None)
+    if cache is not None and hasattr(cache, 'render_page'):
+        return cache.render_page(
+            identifier,
+            lambda: book_pdf_source(identifier),
+            page,
+            dpi=dpi,
+            fmt=fmt,
+            crop=crop,
+        )
+    return books_mod.render_pdf_page(book_pdf_source(identifier), page, scale_to=dpi, fmt=fmt, crop=crop)
 
 
-def _prefetch_adjacent_pages(identifier, page, total_pages):
+def _prefetch_adjacent_pages(identifier, page, total_pages, dpi=1500, fmt='rgb', crop=False):
     prefetch_fn = getattr(books_mod, 'prefetch_pages', None)
     if prefetch_fn is None:
         return
@@ -186,7 +216,7 @@ def _prefetch_adjacent_pages(identifier, page, total_pages):
     if not targets:
         return
     try:
-        prefetch_fn(identifier, lambda: book_pdf(identifier), targets)
+        prefetch_fn(identifier, lambda: book_pdf_source(identifier), targets, dpi=dpi, fmt=fmt, crop=crop)
     except Exception:
         pass
 
@@ -316,6 +346,8 @@ def _sync_with_hub(hub_url):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
     def log_message(self, *_):
         pass
 
@@ -621,10 +653,17 @@ class Handler(BaseHTTPRequestHandler):
                     page_num = int(page)
                     if not 1 <= page_num <= book['pages']:
                         raise ValueError('Número de página inválido.')
-                    png = render_pdf(identifier, page_num)
+                    fmt = books_mod.normalize_render_format(query.get('format', ['rgb'])[0] or 'rgb')
+                    crop_raw = (query.get('crop', ['0'])[0] or '0').strip().lower()
+                    crop = crop_raw in ('1', 'true', 'yes', 'si')
+                    try:
+                        scale = max(400, min(2400, int(query.get('scale', ['1500'])[0])))
+                    except (TypeError, ValueError):
+                        scale = 1500
+                    png = render_pdf(identifier, page_num, dpi=scale, fmt=fmt, crop=crop)
                     etag = f'"{hashlib.sha256(png).hexdigest()[:16]}"'
                     cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=3600'}
-                    _prefetch_adjacent_pages(identifier, page_num, book['pages'])
+                    _prefetch_adjacent_pages(identifier, page_num, book['pages'], dpi=scale, fmt=fmt, crop=crop)
                     if self.headers.get('If-None-Match') == etag:
                         return self.output(b'', 'image/png', status=304, headers=cache_headers)
                     return self.output(png, 'image/png', headers=cache_headers)

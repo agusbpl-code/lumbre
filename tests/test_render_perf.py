@@ -1,0 +1,182 @@
+"""Tests for C++ poppler-cpp worker, E-Ink 4/8-bit + autocrop, MB LRU cache, and HTTP/1.1 Keep-Alive."""
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import app
+import books
+import db as db_mod
+
+
+def _make_pdf(pages=3):
+    objects = []
+    kids = [f'{3 + p * 2} 0 R'.encode() for p in range(pages)]
+    font_num = 3 + pages * 2
+    objects.append(b'<< /Type /Catalog /Pages 2 0 R >>')
+    objects.append(b'<< /Type /Pages /Kids [' + b' '.join(kids) + b'] /Count ' + str(pages).encode() + b' >>')
+    for p in range(1, pages + 1):
+        cnum = 3 + (p - 1) * 2 + 1
+        stream = (
+            f'BT /F1 18 Tf 120 420 Td (Pagina {p}: prueba E-Ink con margenes amplios.) Tj ET'
+        ).encode()
+        objects.append(
+            b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+            + f'/Resources << /Font << /F1 {font_num} 0 R >> >> /Contents {cnum} 0 R >>'.encode()
+        )
+        objects.append(f'<< /Length {len(stream)} >>stream\n'.encode() + stream + b'\nendstream')
+    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+
+    out = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n'
+    xref = len(out)
+    out += f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode()
+    out += b''.join(f'{o:010d} 00000 n \n'.encode() for o in offsets)
+    out += f'trailer<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
+    return out
+
+
+class RenderAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.pdf_path = self.root / 'sample.pdf'
+        self.pdf_path.write_bytes(_make_pdf(3))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_worker_or_fallback_eink_and_autocrop(self):
+        rgb = books.render_pdf_page(self.pdf_path, 1, scale_to=1200, fmt='rgb', crop=False)
+        eink8 = books.render_pdf_page(self.pdf_path, 1, scale_to=1200, fmt='eink8', crop=True)
+        eink4 = books.render_pdf_page(self.pdf_path, 1, scale_to=1200, fmt='eink4', crop=True)
+
+        rw, rh = books.png_size(rgb)
+        cw, ch = books.png_size(eink4)
+        self.assertTrue(rgb.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertTrue(eink8.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertTrue(eink4.startswith(b'\x89PNG\r\n\x1a\n'))
+        # Autocrop trims white margins so cropped dims <= original dims
+        self.assertLessEqual(cw, rw)
+        self.assertLessEqual(ch, rh)
+        # 4-bit E-Ink + crop is smaller than RGB full page
+        self.assertLess(len(eink4), len(rgb))
+
+        with self.assertRaises(ValueError):
+            books.normalize_render_format('invalid')
+
+    def test_lru_byte_budget_eviction_ram_and_disk(self):
+        cache_dir = self.root / 'cache'
+        cache = books.PageRenderCache(
+            cache_dir=cache_dir,
+            max_memory_pages=64,
+            max_memory_bytes=2000,
+            max_disk_bytes=2500,
+        )
+        blob = b'\x89PNG' + b'x' * 796  # 800 bytes each
+        cache.put_png('b1', 1, blob)
+        cache.put_png('b1', 2, blob)
+        cache.put_png('b1', 3, blob)
+        # RAM budget is 2000 bytes -> only 2 items fit in RAM
+        self.assertLessEqual(cache.memory_bytes(), 2000)
+
+        # Oversized single item (> max_memory_bytes // 2 = 1000) refused from RAM
+        huge = b'\x89PNG' + b'y' * 1200
+        cache.put_png('b1', 9, huge)
+        self.assertLessEqual(cache.memory_bytes(), 2000)
+
+        # Trigger disk eviction
+        for p in range(4, 12):
+            cache.put_png('b1', p, blob)
+        total_disk = sum(f.stat().st_size for f in cache_dir.rglob('*.png'))
+        self.assertLessEqual(total_disk, 2500)
+
+
+class HttpKeepAliveAndEinkTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._orig = (app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR)
+        app.DATA = self.root / 'data'
+        app.DB_PATH = app.DATA / 'library.sqlite3'
+        app.LIBRARY = self.root / 'libros'
+        app.MEMORY_DIR = self.root / 'memoria'
+        app.NOTEBOOKS_DIR = self.root / 'notebooks'
+        app.LIBRARY.mkdir(parents=True, exist_ok=True)
+        app.initialize()
+
+        pdf_bytes = _make_pdf(2)
+        book = books.extract('eink-test.pdf', pdf_bytes)
+        self.book_id = book['id']
+        pdf_file = app.LIBRARY / 'eink-test.pdf'
+        pdf_file.write_bytes(pdf_bytes)
+        with app.database() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO books (id, book, pdf, source) VALUES (?, ?, NULL, ?)',
+                (self.book_id, json.dumps(book), str(pdf_file)),
+            )
+
+        self.server = app.ReusableThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
+        self.server.hub_mode = False
+        self.server.run_mode = 'hub-gui'
+        self.server.hub_url = ''
+        self.server.device_id = 'test-pc'
+
+        class DummyAuth:
+            def status(self):
+                return {'connected': False}
+
+            def models(self):
+                return []
+
+        self.server.auth = DummyAuth()
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        db_mod.close_all(app.DB_PATH)
+        app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR = self._orig
+        self.tmp.cleanup()
+
+    def test_keepalive_eink_crop_and_304(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', f'/books/{self.book_id}/page/1?format=eink&crop=1&scale=1000')
+            r1 = conn.getresponse()
+            body1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(body1.startswith(b'\x89PNG'))
+            etag = r1.getheader('ETag')
+            self.assertTrue(etag)
+
+            # Reuse same TCP socket (HTTP/1.1 Keep-Alive) for 304 Not Modified
+            conn.request(
+                'GET',
+                f'/books/{self.book_id}/page/1?format=eink&crop=1&scale=1000',
+                headers={'If-None-Match': etag},
+            )
+            r2 = conn.getresponse()
+            body2 = r2.read()
+            self.assertEqual(r2.status, 304)
+            self.assertEqual(body2, b'')
+
+            # Invalid format returns 400
+            conn.request('GET', f'/books/{self.book_id}/page/1?format=bogus')
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 400)
+        finally:
+            conn.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

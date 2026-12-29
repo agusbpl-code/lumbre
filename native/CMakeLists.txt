@@ -16,9 +16,11 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControl
 # The default server command is the Lector project beside native/.
 get_filename_component(LECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
-# Everything but main.cpp, shared by the app and the tests.
+# Everything but main.cpp and standalone pdf_worker.cpp, shared by the app and the tests.
 file(GLOB lector_native_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
-list(REMOVE_ITEM lector_native_sources ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
+list(REMOVE_ITEM lector_native_sources
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/pdf_worker.cpp)
 add_library(lector_native_core STATIC ${lector_native_sources})
 target_include_directories(lector_native_core PUBLIC src)
 target_link_libraries(lector_native_core PUBLIC
@@ -28,6 +30,19 @@ target_compile_options(lector_native_core PUBLIC -Wall -Wextra)
 
 add_executable(lector_native src/main.cpp src/resources.qrc)
 target_link_libraries(lector_native PRIVATE lector_native_core)
+
+# Optional persistent C++ PDF render worker (poppler-cpp + libpng).
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(POPPLER_CPP QUIET poppler-cpp)
+  pkg_check_modules(PNG_LIB QUIET libpng)
+  if(POPPLER_CPP_FOUND AND PNG_LIB_FOUND)
+    add_executable(lumbre_pdf_worker src/pdf_worker.cpp)
+    target_include_directories(lumbre_pdf_worker PRIVATE ${POPPLER_CPP_INCLUDE_DIRS} ${PNG_LIB_INCLUDE_DIRS})
+    target_link_libraries(lumbre_pdf_worker PRIVATE ${POPPLER_CPP_LIBRARIES} ${PNG_LIB_LIBRARIES})
+    target_compile_options(lumbre_pdf_worker PRIVATE -Wall -Wextra -O2)
+  endif()
+endif()
 
 # The tests load the real Main.qml, so they carry the resources too.
 enable_testing()

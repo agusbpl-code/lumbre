@@ -450,8 +450,190 @@ def extract_toc(name, data):
 
 
 # ---------------------------------------------------------------------------
-# Bounded LRU + on-disk page render cache & predictive background prefetcher
+# Persistent C++ PDF worker client + E-Ink/autocrop + MB-bounded LRU cache
 # ---------------------------------------------------------------------------
+
+import atexit  # noqa: E402
+
+VALID_RENDER_FORMATS = frozenset({'rgb', 'eink', 'eink4', 'eink8'})
+_WORKER_BIN_DEFAULT = Path(__file__).resolve().parent / 'native' / 'build' / 'lumbre_pdf_worker'
+
+
+def normalize_render_format(fmt):
+    key = str(fmt or 'rgb').strip().lower()
+    if key not in VALID_RENDER_FORMATS:
+        raise ValueError(f'Formato de renderizado inválido: {fmt!r}.')
+    return 'eink4' if key == 'eink' else key
+
+
+def _find_worker_binary():
+    override = os.environ.get('LECTOR_PDF_WORKER', '').strip()
+    if override:
+        cand = Path(override)
+        return cand if cand.is_file() and os.access(cand, os.X_OK) else None
+    if _WORKER_BIN_DEFAULT.is_file() and os.access(_WORKER_BIN_DEFAULT, os.X_OK):
+        return _WORKER_BIN_DEFAULT
+    return None
+
+
+class PdfWorkerClient:
+    """Thread-safe persistent subprocess client for `lumbre_pdf_worker`."""
+
+    def __init__(self, binary_path=None):
+        self._explicit_binary = Path(binary_path) if binary_path else None
+        self._lock = threading.Lock()
+        self._proc = None
+
+    def available(self):
+        return (self._explicit_binary or _find_worker_binary()) is not None
+
+    def _ensure_proc(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        binary = self._explicit_binary or _find_worker_binary()
+        if binary is None or not binary.is_file():
+            return None
+        self._proc = subprocess.Popen(
+            [str(binary)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        return self._proc
+
+    def close(self):
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def ping(self):
+        with self._lock:
+            proc = self._ensure_proc()
+            if proc is None:
+                return False
+            try:
+                proc.stdin.write(b'PING\n')
+                proc.stdin.flush()
+                return proc.stdout.readline().strip() == b'PONG'
+            except OSError:
+                self._proc = None
+                return False
+
+    def render(self, pdf_path, page, scale_to=1500, fmt='rgb', crop=False):
+        norm_fmt = normalize_render_format(fmt)
+        path_str = str(Path(pdf_path).resolve())
+        cmd = f'RENDER {int(page)} {int(scale_to)} {norm_fmt} {1 if crop else 0} {path_str}\n'.encode('utf-8')
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_proc()
+                if proc is None:
+                    return None
+                try:
+                    proc.stdin.write(cmd)
+                    proc.stdin.flush()
+                    header = proc.stdout.readline().decode('utf-8', errors='replace').strip()
+                    if header.startswith('OK '):
+                        size = int(header[3:].strip())
+                        chunks = []
+                        remaining = size
+                        while remaining > 0:
+                            chunk = proc.stdout.read(remaining)
+                            if not chunk:
+                                raise OSError('EOF from pdf worker')
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        return b''.join(chunks)
+                    if header.startswith('ERR '):
+                        raise ValueError(f'Worker PDF: {header[4:]}')
+                    raise OSError(f'Respuesta inválida del worker: {header!r}')
+                except OSError:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    self._proc = None
+                    if attempt == 1:
+                        return None
+        return None
+
+
+PDF_WORKER = PdfWorkerClient()
+atexit.register(PDF_WORKER.close)
+
+
+def postprocess_png(png_bytes, fmt='rgb', crop=False):
+    """Fallback autocrop & E-Ink quantization (8-bit or 4-bit 16-level gray) using Pillow."""
+    norm_fmt = normalize_render_format(fmt)
+    if norm_fmt == 'rgb' and not crop:
+        return png_bytes
+    try:
+        from PIL import Image
+    except ImportError:
+        return png_bytes
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        if crop:
+            gray = img.convert('L')
+            # Threshold white margins (< 245 is ink)
+            mask = gray.point(lambda p: 255 if p < 245 else 0)
+            bbox = mask.getbbox()
+            if bbox:
+                w, h = img.size
+                x0 = max(0, bbox[0] - 12)
+                y0 = max(0, bbox[1] - 12)
+                x1 = min(w, bbox[2] + 12)
+                y1 = min(h, bbox[3] + 12)
+                if (x1 - x0) >= int(w * 0.3) and (y1 - y0) >= int(h * 0.3):
+                    img = img.crop((x0, y0, x1, y1))
+        if norm_fmt == 'eink8':
+            img = img.convert('L')
+        elif norm_fmt == 'eink4':
+            # Quantize to 16 evenly spaced E-Ink gray levels (0, 17, ..., 255)
+            img = img.convert('L').point(lambda p: ((p + 8) // 17) * 17)
+            img = img.convert('P', palette=Image.Palette.ADAPTIVE, colors=16)
+        buf = io.BytesIO()
+        img.save(buf, format='PNG', optimize=False, compress_level=3)
+        return buf.getvalue()
+
+
+def render_pdf_page(source, page, scale_to=1500, fmt='rgb', crop=False):
+    """Render a PDF page from a disk `Path` (preferred, zero RAM copy) or raw `bytes`."""
+    norm_fmt = normalize_render_format(fmt)
+    page_num = int(page)
+    scale = max(200, min(3200, int(scale_to)))
+    if isinstance(source, (str, Path)):
+        src_path = Path(source)
+        if src_path.is_file() and PDF_WORKER.available():
+            rendered = PDF_WORKER.render(src_path, page_num, scale_to=scale, fmt=norm_fmt, crop=bool(crop))
+            if rendered is not None:
+                return rendered
+        pdf_bytes = src_path.read_bytes()
+    else:
+        pdf_bytes = source
+        if PDF_WORKER.available():
+            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=True) as tmp:
+                tmp.write(pdf_bytes)
+                tmp.flush()
+                rendered = PDF_WORKER.render(tmp.name, page_num, scale_to=scale, fmt=norm_fmt, crop=bool(crop))
+                if rendered is not None:
+                    return rendered
+    png = command(
+        ['pdftoppm', '-f', str(page_num), '-l', str(page_num),
+         '-scale-to', str(scale), '-singlefile', '-png', '-'],
+        pdf_bytes,
+    )
+    return postprocess_png(png, fmt=norm_fmt, crop=bool(crop))
+
 
 def _atomic_write(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -468,19 +650,31 @@ def _atomic_write(path, payload):
 
 
 class PageRenderCache:
-    """Bounded in-memory LRU + optional on-disk cache for PDF pages and layout JSON."""
+    """Bounded in-memory + on-disk LRU cache (enforces strict byte budgets) and predictive prefetcher."""
 
-    def __init__(self, cache_dir=None, max_memory_pages=64, max_memory_layouts=128):
+    def __init__(self, cache_dir=None, max_memory_pages=64, max_memory_layouts=128,
+                 max_memory_bytes=None, max_disk_bytes=None):
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.max_memory_pages = max(1, int(max_memory_pages))
         self.max_memory_layouts = max(1, int(max_memory_layouts))
+        self.max_memory_bytes = int(
+            max_memory_bytes if max_memory_bytes is not None
+            else int(os.environ.get('LECTOR_CACHE_RAM_MB', '32')) * 1024 * 1024
+        )
+        self.max_disk_bytes = int(
+            max_disk_bytes if max_disk_bytes is not None
+            else int(os.environ.get('LECTOR_CACHE_DISK_MB', '128')) * 1024 * 1024
+        )
+        self._mem_bytes = 0
         self._pages = OrderedDict()
         self._layouts = OrderedDict()
         self._lock = threading.Lock()
+        self._disk_writes = 0
         self._inflight = set()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='lumbre-page')
 
-    def configure(self, cache_dir=None, max_memory_pages=None, max_memory_layouts=None):
+    def configure(self, cache_dir=None, max_memory_pages=None, max_memory_layouts=None,
+                  max_memory_bytes=None, max_disk_bytes=None):
         with self._lock:
             if cache_dir is not None:
                 self.cache_dir = Path(cache_dir)
@@ -488,23 +682,39 @@ class PageRenderCache:
                 self.max_memory_pages = max(1, int(max_memory_pages))
             if max_memory_layouts is not None:
                 self.max_memory_layouts = max(1, int(max_memory_layouts))
+            if max_memory_bytes is not None:
+                self.max_memory_bytes = max(1024, int(max_memory_bytes))
+            if max_disk_bytes is not None:
+                self.max_disk_bytes = max(1024, int(max_disk_bytes))
 
     @staticmethod
     def _safe_id(book_id):
         return re.sub(r'[^a-zA-Z0-9_-]', '', str(book_id or '')) or 'unknown'
 
-    def _png_path(self, book_id, page, dpi):
+    @staticmethod
+    def _norm_key(book_id, page, dpi=1500, fmt='rgb', crop=False):
+        norm_fmt = normalize_render_format(fmt)
+        return (str(book_id), int(page), int(dpi), norm_fmt, bool(crop))
+
+    def _png_path(self, book_id, page, dpi, fmt='rgb', crop=False):
         if self.cache_dir is None:
             return None
-        return self.cache_dir / self._safe_id(book_id) / f'p{int(page)}-d{int(dpi)}.png'
+        norm_fmt = normalize_render_format(fmt)
+        if norm_fmt == 'rgb' and not crop:
+            return self.cache_dir / self._safe_id(book_id) / f'p{int(page)}-d{int(dpi)}.png'
+        return self.cache_dir / self._safe_id(book_id) / f'p{int(page)}-d{int(dpi)}-{norm_fmt}-c{1 if crop else 0}.png'
 
     def _json_path(self, book_id, page, dpi, kind):
         if self.cache_dir is None:
             return None
         return self.cache_dir / self._safe_id(book_id) / f'p{int(page)}-d{int(dpi)}.{kind}.json'
 
-    def get_png(self, book_id, page, dpi=1500):
-        key = (str(book_id), int(page), int(dpi))
+    def memory_bytes(self):
+        with self._lock:
+            return self._mem_bytes
+
+    def get_png(self, book_id, page, dpi=1500, fmt='rgb', crop=False):
+        key = self._norm_key(book_id, page, dpi, fmt, crop)
         with self._lock:
             cached = self._pages.pop(key, None)
             if cached is not None:
@@ -514,6 +724,7 @@ class PageRenderCache:
         if disk is not None and disk.is_file():
             try:
                 data = disk.read_bytes()
+                os.utime(disk, None)
             except OSError:
                 return None
             self._store_png_mem(key, data)
@@ -521,19 +732,59 @@ class PageRenderCache:
         return None
 
     def _store_png_mem(self, key, data):
+        size = len(data)
+        # Refuse single items larger than half the RAM budget (KOReader willAccept lesson)
+        if self.max_memory_bytes > 0 and size > max(1, self.max_memory_bytes // 2):
+            return
         with self._lock:
-            self._pages.pop(key, None)
+            old = self._pages.pop(key, None)
+            if old is not None:
+                self._mem_bytes = max(0, self._mem_bytes - len(old))
             self._pages[key] = data
-            while len(self._pages) > self.max_memory_pages:
-                self._pages.popitem(last=False)
+            self._mem_bytes += size
+            while (len(self._pages) > self.max_memory_pages) or (self._mem_bytes > self.max_memory_bytes):
+                _, evicted = self._pages.popitem(last=False)
+                self._mem_bytes = max(0, self._mem_bytes - len(evicted))
 
-    def put_png(self, book_id, page, data, dpi=1500):
-        key = (str(book_id), int(page), int(dpi))
+    def _evict_disk_if_needed(self, force=False):
+        if self.cache_dir is None or not self.cache_dir.is_dir():
+            return
+        self._disk_writes += 1
+        if not force and (self._disk_writes % 8 != 0):
+            return
+        entries = []
+        total = 0
+        for root, _, files in os.walk(self.cache_dir):
+            for name in files:
+                if not name.endswith('.png'):
+                    continue
+                fp = Path(root) / name
+                try:
+                    st = fp.stat()
+                    entries.append((st.st_mtime_ns, st.st_size, fp))
+                    total += st.st_size
+                except OSError:
+                    continue
+        if total <= self.max_disk_bytes:
+            return
+        entries.sort(key=lambda item: item[0])
+        for _, sz, fp in entries:
+            if total <= self.max_disk_bytes:
+                break
+            try:
+                fp.unlink()
+                total -= sz
+            except OSError:
+                continue
+
+    def put_png(self, book_id, page, data, dpi=1500, fmt='rgb', crop=False):
+        key = self._norm_key(book_id, page, dpi, fmt, crop)
         self._store_png_mem(key, data)
         disk = self._png_path(*key)
         if disk is not None:
             try:
                 _atomic_write(disk, data)
+                self._evict_disk_if_needed(force=(len(data) >= self.max_disk_bytes // 4))
             except OSError:
                 pass
         return data
@@ -585,24 +836,21 @@ class PageRenderCache:
     def put_layout(self, book_id, page, layout_data, dpi=1500):
         return self._put_json(book_id, page, dpi, 'layout', layout_data)
 
-    def render_page(self, book_id, pdf_bytes_fn, page, dpi=1500):
-        """Return cached PNG bytes for `(book_id, page, dpi)`, rendering on miss."""
-        page_num = int(page)
-        scale = int(dpi)
-        hit = self.get_png(book_id, page_num, scale)
+    def render_page(self, book_id, pdf_source_fn, page, dpi=1500, fmt='rgb', crop=False):
+        """Return cached PNG bytes for `(book_id, page, dpi, fmt, crop)`, rendering on miss."""
+        key = self._norm_key(book_id, page, dpi, fmt, crop)
+        hit = self.get_png(*key)
         if hit is not None:
             return hit
-        pdf_bytes = pdf_bytes_fn() if callable(pdf_bytes_fn) else pdf_bytes_fn
-        png = command(
-            ['pdftoppm', '-f', str(page_num), '-l', str(page_num),
-             '-scale-to', str(scale), '-singlefile', '-png', '-'],
-            pdf_bytes,
-        )
-        return self.put_png(book_id, page_num, png, scale)
+        source = pdf_source_fn() if callable(pdf_source_fn) else pdf_source_fn
+        png = render_pdf_page(source, key[1], scale_to=key[2], fmt=key[3], crop=key[4])
+        return self.put_png(key[0], key[1], png, dpi=key[2], fmt=key[3], crop=key[4])
 
-    def prefetch_pages(self, book_id, pdf_bytes_fn, pages, dpi=1500):
+    def prefetch_pages(self, book_id, pdf_source_fn, pages, dpi=1500, fmt='rgb', crop=False):
         """Schedule deduplicated background renders for `pages` using max_workers=2."""
+        norm_fmt = normalize_render_format(fmt)
         scale = int(dpi)
+        crop_b = bool(crop)
         scheduled = []
         for raw_page in pages or ():
             try:
@@ -611,7 +859,7 @@ class PageRenderCache:
                 continue
             if page_num < 1:
                 continue
-            key = (str(book_id), page_num, scale)
+            key = (str(book_id), page_num, scale, norm_fmt, crop_b)
             if self.get_png(*key) is not None:
                 continue
             with self._lock:
@@ -619,10 +867,10 @@ class PageRenderCache:
                     continue
                 self._inflight.add(key)
 
-            def _job(k=key, fn=pdf_bytes_fn):
+            def _job(k=key, fn=pdf_source_fn):
                 try:
                     if self.get_png(*k) is None:
-                        self.render_page(k[0], fn, k[1], k[2])
+                        self.render_page(k[0], fn, k[1], dpi=k[2], fmt=k[3], crop=k[4])
                 except Exception:
                     pass
                 finally:
@@ -637,18 +885,21 @@ class PageRenderCache:
         with self._lock:
             self._pages.clear()
             self._layouts.clear()
+            self._mem_bytes = 0
 
 
 DEFAULT_PAGE_CACHE = PageRenderCache()
 
 
-def configure_page_cache(cache_dir=None, max_memory_pages=None, max_memory_layouts=None):
+def configure_page_cache(cache_dir=None, max_memory_pages=None, max_memory_layouts=None,
+                         max_memory_bytes=None, max_disk_bytes=None):
     """Configure the module-level `DEFAULT_PAGE_CACHE` (e.g. with DATA / 'pages')."""
-    DEFAULT_PAGE_CACHE.configure(cache_dir, max_memory_pages, max_memory_layouts)
+    DEFAULT_PAGE_CACHE.configure(cache_dir, max_memory_pages, max_memory_layouts,
+                                 max_memory_bytes, max_disk_bytes)
     return DEFAULT_PAGE_CACHE
 
 
-def prefetch_pages(book_id, pdf_bytes_fn, pages, cache=None, dpi=1500):
+def prefetch_pages(book_id, pdf_source_fn, pages, cache=None, dpi=1500, fmt='rgb', crop=False):
     """Predictive background PDF page prefetcher (deduplicated, bounded pool)."""
     target = cache if cache is not None else DEFAULT_PAGE_CACHE
-    return target.prefetch_pages(book_id, pdf_bytes_fn, pages, dpi=dpi)
+    return target.prefetch_pages(book_id, pdf_source_fn, pages, dpi=dpi, fmt=fmt, crop=crop)
