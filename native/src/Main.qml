@@ -30,6 +30,7 @@ ApplicationWindow {
     readonly property bool editingText: question.activeFocus || searchInput.activeFocus
                                         || noteInput.activeFocus || memoryInput.activeFocus
                                         || library.popup.visible || goToPageDialog.opened
+                                        || commandPaletteDialog.opened
     readonly property bool readerShortcuts: backend.size > 0 && !editingText
                                             && !settingsDialog.opened && !help.opened
 
@@ -192,6 +193,118 @@ ApplicationWindow {
         view.contentY = ty;
     }
 
+    function currentChapterTitle() {
+        const toc = backend.toc || [];
+        const cur = backend.page;
+        let title = "";
+        for (let i = 0; i < toc.length; ++i) {
+            const entry = toc[i];
+            if (entry && (entry.page || 1) <= cur && entry.title)
+                title = String(entry.title);
+        }
+        return title;
+    }
+
+    function estimatedMinutesLeft() {
+        const remaining = Math.max(0, backend.size - (backend.position + 1));
+        if (remaining <= 0)
+            return 0;
+        const speed = Math.max(0.25, backend.playbackSpeed || 1.0);
+        return Math.max(1, Math.round((remaining * 12) / speed / 60));
+    }
+
+    function jumpChapter(delta) {
+        const toc = backend.toc || [];
+        if (toc.length === 0) {
+            if (delta > 0) backend.nextPage();
+            else if (delta < 0) backend.previousPage();
+            return;
+        }
+        const cur = backend.page;
+        if (delta > 0) {
+            for (let i = 0; i < toc.length; ++i) {
+                const p = toc[i] ? (toc[i].page || 1) : 1;
+                if (p > cur) {
+                    backend.goToPage(p);
+                    return;
+                }
+            }
+            backend.nextPage();
+        } else if (delta < 0) {
+            for (let i = toc.length - 1; i >= 0; --i) {
+                const p = toc[i] ? (toc[i].page || 1) : 1;
+                if (p < cur) {
+                    backend.goToPage(p);
+                    return;
+                }
+            }
+            backend.previousPage();
+        }
+    }
+
+    function filteredCommands(query) {
+        const q = String(query || "").trim().toLowerCase();
+        const items = [
+            { label: qsTr("Tema Oscuro"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("dark"); } },
+            { label: qsTr("Tema Sepia"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("sepia"); } },
+            { label: qsTr("Tema Papel"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("paper"); } },
+            { label: qsTr("Alternar E-Ink"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleEinkMode(); } },
+            { label: qsTr("Alternar Recorte"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleAutocrop(); } },
+            { label: qsTr("Modo foco"), hint: "Z", kind: "action", run: function() { win.focusMode = !win.focusMode; } },
+            { label: qsTr("Enviar a Tablet"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("tablet"); } },
+            { label: qsTr("Enviar a Kindle"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("kindle"); } },
+            { label: qsTr("Sincronizar"), hint: "Sync", kind: "action", run: function() { backend.triggerSync(); } },
+            { label: qsTr("Smart Jump"), hint: "Ctrl+J", kind: "action", run: function() { backend.smartJump(); } },
+            { label: qsTr("Ir a página"), hint: "Ctrl+G", kind: "action", run: function() {
+                if (backend.pages > 1) {
+                    goToPageInput.text = String(backend.page);
+                    goToPageDialog.open();
+                    goToPageInput.forceActiveFocus();
+                    goToPageInput.selectAll();
+                }
+            } },
+            { label: backend.textView ? qsTr("Ver página") : qsTr("Ver texto"), hint: "PDF", kind: "action", run: function() {
+                if (backend.format === "pdf" && backend.size > 0) backend.toggleTextView();
+            } },
+            { label: qsTr("Configuración"), hint: "Ctrl+,", kind: "action", run: function() { settingsDialog.open(); } },
+            { label: qsTr("Atajos de teclado"), hint: "?", kind: "action", run: function() { help.open(); } }
+        ];
+        const books = backend.library || [];
+        for (let i = 0; i < books.length; ++i) {
+            const book = books[i];
+            if (!book || !book.id) continue;
+            const id = book.id;
+            const title = book.title || id;
+            items.push({
+                label: qsTr("Libro · %1").arg(title),
+                hint: qsTr("Abrir"),
+                kind: "book",
+                run: function() { backend.openBook(id); }
+            });
+        }
+        const toc = backend.toc || [];
+        for (let i = 0; i < toc.length; ++i) {
+            const ch = toc[i];
+            if (!ch || !ch.title) continue;
+            const p = ch.page || 1;
+            items.push({
+                label: qsTr("Capítulo · %1 (p. %2)").arg(ch.title).arg(p),
+                hint: qsTr("Índice"),
+                kind: "chapter",
+                run: function() { backend.goToPage(p); }
+            });
+        }
+        if (q.length === 0)
+            return items;
+        const out = [];
+        for (let i = 0; i < items.length; ++i) {
+            const it = items[i];
+            if (it.label.toLowerCase().indexOf(q) !== -1 || (it.hint && it.hint.toLowerCase().indexOf(q) !== -1))
+                out.push(it);
+        }
+        return out;
+    }
+
     Shortcut {
         sequence: "Ctrl+M"
         enabled: win.barControlsAvailable && backend.ready && !settingsDialog.opened
@@ -205,6 +318,18 @@ ApplicationWindow {
     Shortcut { sequence: "Up"; enabled: win.readerShortcuts; onActivated: backend.previousPart() }
     Shortcut { sequence: "PageDown"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.nextPage() }
     Shortcut { sequence: "PageUp"; enabled: win.readerShortcuts && backend.pages > 1; onActivated: backend.previousPage() }
+    Shortcut { sequence: "Ctrl+PageDown"; enabled: win.readerShortcuts; onActivated: win.jumpChapter(1) }
+    Shortcut { sequence: "Ctrl+PageUp"; enabled: win.readerShortcuts; onActivated: win.jumpChapter(-1) }
+    Shortcut {
+        sequence: "Ctrl+K"
+        enabled: backend.ready && !settingsDialog.opened
+        onActivated: {
+            commandPaletteInput.text = "";
+            commandPaletteList.currentIndex = 0;
+            commandPaletteDialog.open();
+            commandPaletteInput.forceActiveFocus();
+        }
+    }
     Shortcut {
         sequence: "Ctrl+G"
         enabled: backend.ready && backend.pages > 1 && !settingsDialog.opened
@@ -247,7 +372,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened
+        enabled: (win.focusMode || win.editingText || win.studyOpen) && !help.opened && !settingsDialog.opened && !commandPaletteDialog.opened
         onActivated: {
             if (win.focusMode) win.focusMode = false
             else if (win.editingText) view.forceActiveFocus()
@@ -652,12 +777,22 @@ ApplicationWindow {
                     objectName: "page"
                     Layout.fillWidth: true
                     visible: !win.focusMode && backend.size > 0
-                    text: qsTr("Página %1 de %2 · %3% · Fragmento %4 de %5")
-                          .arg(backend.page)
-                          .arg(backend.pages)
-                          .arg(backend.size > 0 ? Math.round(((backend.position + 1) / backend.size) * 100) : 0)
-                          .arg(backend.position + 1)
-                          .arg(backend.size)
+                    text: {
+                        const pct = backend.size > 0 ? Math.round(((backend.position + 1) / backend.size) * 100) : 0;
+                        let s = qsTr("Página %1 de %2 · %3% · Fragmento %4 de %5")
+                                .arg(backend.page)
+                                .arg(backend.pages)
+                                .arg(pct)
+                                .arg(backend.position + 1)
+                                .arg(backend.size);
+                        const ch = win.currentChapterTitle();
+                        if (ch.length > 0)
+                            s += " · " + ch;
+                        const eta = win.estimatedMinutesLeft();
+                        if (eta > 0)
+                            s += qsTr(" · ~%1 min").arg(eta);
+                        return s;
+                    }
                     color: backend.readingTheme === "sepia" ? "#6b5a42"
                          : (backend.readingTheme === "paper" ? "#5a5a55" : (theme.colors.muted || theme.foreground))
                 }
@@ -1668,6 +1803,107 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: commandPaletteDialog
+        objectName: "commandPaletteDialog"
+        title: qsTr("Comandos")
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(480, win.width - 32)
+        modal: true
+        focus: true
+        topPadding: 16
+        bottomPadding: 12
+        leftPadding: 20
+        rightPadding: 20
+        Material.elevation: 8
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            border.width: 1
+            radius: theme.radius
+        }
+        Overlay.modal: Rectangle { color: "#80000000" }
+
+        contentItem: ColumnLayout {
+            spacing: 8
+
+            TextField {
+                id: commandPaletteInput
+                objectName: "commandPaletteInput"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Buscar libro, capítulo o comando…")
+                onTextChanged: commandPaletteList.currentIndex = 0
+                Keys.onDownPressed: function(event) {
+                    if (commandPaletteList.count > 0) {
+                        commandPaletteList.currentIndex = Math.min(commandPaletteList.count - 1, commandPaletteList.currentIndex + 1);
+                        commandPaletteList.positionViewAtIndex(commandPaletteList.currentIndex, ListView.Contain);
+                    }
+                    event.accepted = true;
+                }
+                Keys.onUpPressed: function(event) {
+                    if (commandPaletteList.count > 0) {
+                        commandPaletteList.currentIndex = Math.max(0, commandPaletteList.currentIndex - 1);
+                        commandPaletteList.positionViewAtIndex(commandPaletteList.currentIndex, ListView.Contain);
+                    }
+                    event.accepted = true;
+                }
+                onAccepted: {
+                    const items = commandPaletteList.model || [];
+                    const idx = commandPaletteList.currentIndex;
+                    if (idx >= 0 && idx < items.length && items[idx] && items[idx].run) {
+                        const action = items[idx].run;
+                        commandPaletteDialog.close();
+                        action();
+                    }
+                }
+            }
+
+            ListView {
+                id: commandPaletteList
+                objectName: "commandPaletteList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(300, Math.max(44, contentHeight))
+                clip: true
+                spacing: 2
+                model: commandPaletteDialog.opened ? win.filteredCommands(commandPaletteInput.text) : []
+                delegate: ItemDelegate {
+                    id: cmdDelegate
+                    required property var modelData
+                    required property int index
+                    width: ListView.view ? ListView.view.width : 0
+                    highlighted: ListView.isCurrentItem
+                    onClicked: {
+                        if (modelData && modelData.run) {
+                            const action = modelData.run;
+                            commandPaletteDialog.close();
+                            action();
+                        }
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            text: cmdDelegate.modelData.label
+                            elide: Text.ElideRight
+                            color: cmdDelegate.highlighted ? theme.accentForeground : theme.foreground
+                        }
+                        Label {
+                            visible: (cmdDelegate.modelData.hint || "").length > 0
+                            text: cmdDelegate.modelData.hint || ""
+                            font.pixelSize: 11
+                            opacity: 0.7
+                            color: cmdDelegate.highlighted ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                        }
+                    }
+                    background: Rectangle {
+                        radius: theme.radius
+                        color: cmdDelegate.highlighted ? theme.accent : (cmdDelegate.hovered ? (theme.colors.selection || "#20ffffff") : "transparent")
+                    }
+                }
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -1689,6 +1925,8 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Reproducir o pausar la lectura") },
                     { keys: "← →", action: qsTr("Avanzar o retroceder un fragmento") },
                     { keys: "PgUp / PgDn", action: qsTr("Página anterior o siguiente") },
+                    { keys: "Ctrl+K", action: qsTr("Abrir paleta de comandos") },
+                    { keys: "Ctrl+PgUp/Dn", action: qsTr("Capítulo anterior o siguiente") },
                     { keys: "Ctrl+G", action: qsTr("Ir a una página") },
                     { keys: "h j k l", action: qsTr("Desplazarse por el PDF") },
                     { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },

@@ -11,6 +11,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -98,10 +99,28 @@ def _store_toc_safe(conn, identifier, name, data):
 _FTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lumbre-fts')
 _STATIC_CACHE = {}
 _CATALOG_CACHE = {}
+_STATUS_DISK_CACHE = {}
+_STATUS_DISK_TTL = 5.0
 
 
 def _invalidate_catalog_cache():
     _CATALOG_CACHE.pop(str(DB_PATH), None)
+
+
+def _invalidate_status_disk_cache():
+    _STATUS_DISK_CACHE.pop((str(LIBRARY), str(NOTEBOOKS_DIR)), None)
+
+
+def _status_disk_counts():
+    key = (str(LIBRARY), str(NOTEBOOKS_DIR))
+    now = time.monotonic()
+    cached = _STATUS_DISK_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < _STATUS_DISK_TTL:
+        return cached[1], cached[2]
+    books_disk = len(opds_mod.list_library_books(LIBRARY))
+    notebooks_count = len(notebooks_mod.list_notebooks(NOTEBOOKS_DIR))
+    _STATUS_DISK_CACHE[key] = (now, books_disk, notebooks_count)
+    return books_disk, notebooks_count
 
 
 def _read_static_cached(file: Path):
@@ -533,6 +552,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/config':
                 return self.output(self._config_payload())
             if path == '/api/status':
+                books_disk, notebooks_count = _status_disk_counts()
                 with database() as conn:
                     mem_count = conn.execute('SELECT COUNT(*) FROM memory_entries').fetchone()[0]
                     dev_count = len(stats_mod.list_devices(conn))
@@ -544,8 +564,8 @@ class Handler(BaseHTTPRequestHandler):
                     'device_id': getattr(self.server, 'device_id', DEVICE_ID),
                     'hub_url': getattr(self.server, 'hub_url', HUB_URL),
                     'books_catalog': len(_list_catalog()),
-                    'books_disk': len(opds_mod.list_library_books(LIBRARY)),
-                    'notebooks': len(notebooks_mod.list_notebooks(NOTEBOOKS_DIR)),
+                    'books_disk': books_disk,
+                    'notebooks': notebooks_count,
                     'memory_entries': mem_count,
                     'memory_seq': latest_mem_seq,
                     'devices': dev_count,
@@ -762,6 +782,7 @@ class Handler(BaseHTTPRequestHandler):
                 db_mod.index_book_fragments(conn, book['id'], book.get('parts', []))
                 _store_toc_safe(conn, book['id'], name, data)
             _invalidate_catalog_cache()
+            _invalidate_status_disk_cache()
             return self.output(dict(id=book['id']))
         if path == '/transcribe':
             return self.output(dict(text=transcribe(self.body(2 * 1024 * 1024))))
@@ -795,6 +816,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(content, str):
                 raise ValueError('Contenido de notebook inválido.')
             status_word = notebooks_mod.sync_notebook_content(NOTEBOOKS_DIR, name, content)
+            _invalidate_status_disk_cache()
             return self.output({'name': name, 'status': status_word})
 
         if path == '/api/sync/memory':

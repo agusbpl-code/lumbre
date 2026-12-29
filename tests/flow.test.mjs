@@ -4,6 +4,7 @@ import {
   initial,
   transition as step,
   clampSpeed,
+  estimateReadingMinutes,
   normalizeColor,
   getPrefetchPages,
   findPageStartPosition,
@@ -62,6 +63,18 @@ test('clampSpeed bounds UI rate cleanly between 0.75 and 2.0', () => {
   assert.equal(clampSpeed('1.25'), 1.25);
   assert.equal(clampSpeed(NaN), 1.0);
   assert.equal(clampSpeed(undefined), 1.0);
+});
+
+test('estimateReadingMinutes computes deterministic ETA with clamped speed', () => {
+  assert.equal(estimateReadingMinutes(0), 0);
+  assert.equal(estimateReadingMinutes(-5), 0);
+  assert.equal(estimateReadingMinutes(NaN), 0);
+  assert.equal(estimateReadingMinutes(1, 2.0), 1);
+  assert.equal(estimateReadingMinutes(5, 1.0), 1);
+  assert.equal(estimateReadingMinutes(30, 1.0), 6);
+  assert.equal(estimateReadingMinutes(30, 2.0), 3);
+  assert.equal(estimateReadingMinutes(30, 5.0), 3);
+  assert.equal(estimateReadingMinutes(30, 0.2), 8);
 });
 
 test('normalizeColor maps Spanish and English names to supported palette', () => {

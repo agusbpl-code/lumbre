@@ -2085,6 +2085,48 @@ private slots:
             QVERIFY(qAbs(restored.readingLineHeight() - 1.35) < 0.001);
         }
     }
+
+    void commandPaletteOpensWithCtrlKAndExecutesAction() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        controller.setReadingTheme(QStringLiteral("dark"));
+
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("commandPaletteDialog"));
+        QVERIFY(dialog);
+        QVERIFY(!dialog->property("opened").toBool());
+
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 3000);
+
+        auto *input = dialog->findChild<QQuickItem *>(QStringLiteral("commandPaletteInput"));
+        QVERIFY(input);
+        input->setProperty("text", QStringLiteral("sepia"));
+        input->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+
+        QTRY_COMPARE_WITH_TIMEOUT(controller.readingTheme(), QStringLiteral("sepia"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("opened").toBool(), 3000);
+
+        // Restore default theme so subsequent tests start clean
+        controller.setReadingTheme(QStringLiteral("dark"));
+        QCOMPARE(controller.readingTheme(), QStringLiteral("dark"));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
 };
 
 QTEST_MAIN(NativeTests)

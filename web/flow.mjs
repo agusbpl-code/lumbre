@@ -38,6 +38,13 @@ export function clampSpeed(rate, min = SPEED_MIN, max = SPEED_MAX) {
   return Math.round(Math.max(min, Math.min(max, n)) * 100) / 100;
 }
 
+export function estimateReadingMinutes(remainingFragments, speed = 1.0) {
+  const remaining = Number(remainingFragments);
+  if (!Number.isFinite(remaining) || remaining <= 0) return 0;
+  const clampedSpeed = clampSpeed(speed);
+  return Math.max(1, Math.round((remaining * 12) / (60 * clampedSpeed)));
+}
+
 export function normalizeColor(color) {
   const c = String(color || '').toLowerCase();
   if (c === 'amarillo' || c === 'yellow') return 'yellow';

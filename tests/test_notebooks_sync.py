@@ -189,6 +189,26 @@ class SyncHttpServerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
         ctx.exception.close()
 
+    def test_status_counts_update_immediately_after_notebook_sync(self):
+        _, raw1 = self._get('/api/status')
+        s1 = json.loads(raw1)
+        self.assertEqual(s1['books_disk'], 0)
+        self.assertEqual(s1['notebooks'], 0)
+
+        # Repeated poll within TTL returns consistent counts
+        _, raw2 = self._get('/api/status')
+        s2 = json.loads(raw2)
+        self.assertEqual((s2['books_disk'], s2['notebooks']), (0, 0))
+
+        # POST /api/sync/notebooks invalidates _STATUS_DISK_CACHE immediately
+        _, nb = self._post('/api/sync/notebooks', {'name': 'cache-test.md', 'content': '---\ntitle: Cache\n---\n\nHola\n'})
+        self.assertEqual(nb['status'], 'added')
+
+        _, raw3 = self._get('/api/status')
+        s3 = json.loads(raw3)
+        self.assertEqual(s3['books_disk'], 0)
+        self.assertEqual(s3['notebooks'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

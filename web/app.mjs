@@ -4,6 +4,7 @@ import {
   initial,
   transition,
   clampSpeed,
+  estimateReadingMinutes,
   normalizeColor,
   getPrefetchPages,
   findPageStartPosition,
@@ -147,6 +148,7 @@ function setSpeed(rate, persist = true) {
   if (persist) {
     post('/config', { playback_speed: clamped }).catch(() => {});
   }
+  if (book) drawEta(book.parts[state.position]);
 }
 
 function fail(error, epoch) {
@@ -297,6 +299,26 @@ function drawDocument(part) {
   container.querySelector(`[data-part="${state.position}"]`)?.classList.add('active');
 }
 
+function drawEta(part) {
+  const etaEl = $('eta');
+  if (!etaEl || !book || !part) return;
+  const remaining = state.mode === 'finished' ? 0 : Math.max(0, state.size - state.position);
+  const mins = estimateReadingMinutes(remaining, playbackSpeed);
+  let activeChapter = '';
+  let bestPage = -Infinity;
+  for (const item of tocItems) {
+    const itemPage = Number(item?.page);
+    if (item?.page != null && Number.isFinite(itemPage) && itemPage <= part.page && itemPage >= bestPage && item.title) {
+      bestPage = itemPage;
+      activeChapter = String(item.title).trim();
+    }
+  }
+  const parts = [];
+  if (mins > 0) parts.push(`~${mins} min`);
+  if (activeChapter) parts.push(activeChapter);
+  etaEl.textContent = parts.join(' · ');
+}
+
 function draw() {
   if (!book) return;
   const part = book.parts[state.position];
@@ -305,6 +327,7 @@ function draw() {
   $('view').hidden = book.kind !== 'pdf';
   $('view').textContent = textView ? 'Ver página' : 'Ver texto';
   $('page').textContent = `${part.page} / ${book.pages}`;
+  drawEta(part);
   $('previous').disabled = part.page === book.parts[0].page;
   $('next').disabled = part.page === book.parts.at(-1).page;
   $('fragment').textContent = part.text;
@@ -651,6 +674,7 @@ async function refreshToc(bookId = book?.id) {
     tocItems = [];
   }
   drawToc();
+  if (book?.id === bookId) drawEta(book.parts[state.position]);
 }
 
 async function createAnnotation({ fragment_idx, page, quote, note, color } = {}) {
@@ -1067,7 +1091,7 @@ $('file').onchange = async event => {
 };
 
 document.addEventListener('keydown', event => {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+  if ((event.ctrlKey || event.metaKey) && ['f', 'k'].includes(event.key.toLowerCase())) {
     event.preventDefault();
     setStudyOpen(true);
     setStudyTab('search');
