@@ -783,7 +783,8 @@ ApplicationWindow {
                     visible: view.showingPdf
                     radius: 4
                     color: backend.readingTheme === "sepia" ? "#f4ecd8" : "#faf9f5"
-                    border.color: theme.colors.selection
+                    border.color: backend.readingTheme === "sepia" ? "#d4c4a4"
+                                : (backend.readingTheme === "paper" ? "#d8d6ce" : theme.colors.selection)
                     border.width: 1
 
                     Image {
@@ -2114,7 +2115,7 @@ ApplicationWindow {
                         spacing: 24
 
                         Label {
-                            Layout.preferredWidth: 96
+                            Layout.preferredWidth: 120
                             text: modelData.keys
                             color: theme.accent
                             font.bold: true

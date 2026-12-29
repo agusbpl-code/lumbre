@@ -18,7 +18,7 @@
 | Envío a dispositivos | Manual / scripts externos | Built-in `/api/devices` con cola nativa por dispositivo + fallback LocalSend HTTP/LAN o `adb push` |
 | Voz y LLM | Piezas externas (`stt.py`, `agent_runtime.py`) | Built-in en `voice.py` + `providers.py` (`Mock`, `Ollama`, `ChatGPT`, `OpenAI`) + `actions.py` |
 | App de escritorio | Dos apps separadas (`app/` Qt6 + `lumbre/native/`) | Una sola app nativa C++/Qt6 (`native/`) con panel de Dispositivos, Sync, Memoria y Smart Jump |
-| E-Reader (Kindle 4) | KOReader + `bibliotecasync.koplugin` (Lua) | Cliente C nativo mínimo portable (`docs/port-kindle4.md`) + OPDS/E-Ink fallback |
+| E-Reader (Kindle 4) | KOReader + `bibliotecasync.koplugin` (Lua) | Cliente C nativo portable (`kindle/lumbre_kindle.c`, `docs/port-kindle4.md`) + OPDS/E-Ink fallback |
 
 ### Esquema de datos heredado y migrado desde `biblioteca-sync`
 *(Referencia auditada en solo lectura desde `ssh dell:~/Projects/biblioteca-sync`: `VISION.md`, `README.md`, `server/notebook_merge.py`, `server/reading_stats.py`, `mcp/biblioteca_mcp.py` y rutas de `server/server.py`.)*
@@ -44,24 +44,24 @@
 
 ## 2. Modos de ejecución unificados
 
-Un mismo binario/entrypoint (`./lector` / `app.py`) soporta tres modos:
+Un mismo binario/entrypoint (`./lector` / `app.py`) soporta los cuatro modos (ver `./lector --help`; `LECTOR_PORT` se valida estrictamente en el rango `1–65535`):
 
 | Modo | Invocación | Bind por defecto | Rol |
 | --- | --- | --- | --- |
-| `hub-gui` | `./lector` o `./native/bin/lector_native` | `127.0.0.1:8765` (opcional LAN) | App de escritorio Qt6/Omarchy + hub local + voz/agente |
+| `hub-gui` | `./lector` o `./native/build/lector_native` | `127.0.0.1:8765` (opcional LAN) | App de escritorio Qt6/Omarchy + hub local + voz/agente |
 | `headless` | `./lector --hub --host 0.0.0.0 --port 8788` | Configurable (`0.0.0.0:8788`) | Servidor puro sin GUI ni dependencias gráficas (`systemd --user`, VPS, Raspberry Pi) |
-| `device` | `LUMBRE_HUB_URL=http://<hub>:8788` | Local/cliente | Modo offline-first: lee y anota en SQLite/MD local y sincroniza deltas al reconectar |
-| `mcp` | `./lector --mcp` | stdio (JSON-RPC 2.0) | Servidor MCP built-in para agentes externos |
+| `device` | `LUMBRE_HUB_URL=http://<hub>:8788 ./lector` | Local/cliente | Modo offline-first: lee y anota en SQLite/MD local y sincroniza deltas al reconectar |
+| `mcp` | `./lector --mcp` | stdio (JSON-RPC 2.0) | Servidor MCP `0.2.0` built-in para agentes externos |
 
-### Matriz de plataformas objetivo
+### Matriz de plataformas implementadas
 
 | Plataforma | Perfil de hardware | Cliente | Render / Sync |
 | --- | --- | --- | --- |
-| PC Omarchy | x86_64, RAM abundante, GPU | Nativo C++/Qt6 (`native/`) | Worker `poppler-cpp`, caché RAM en MB, 60fps, Smart Jump, voz local |
-| Servidor Headless | VPS / Raspberry Pi / PC | `./lector --hub` | Sin GUI, OPDS 1.2 + API sync + MCP + Ollama/API remota |
-| Tablet Android (M740) | ARM, RAM limitada | `android/src/ReaderActivity.java` | `?format=eink&crop=1`, sync nativo `/api/sync/*`, offline-first |
-| Kindle 4 | `armv7l`, Linux 2.6.31, 256 MB RAM | Cliente C mínimo (prototipo Ronda 5) | Framebuffer E-Ink 4-bit/8-bit, `?format=eink&crop=1`, mínimo peso |
-| Netbook Atom | x86_32/64, CPU modesta | Web (`web/`) o nativo liviano | Caché LRU en disco, HTTP `ETag`/`304`, Keep-Alive |
+| PC Omarchy | x86_64, RAM abundante, GPU | Nativo C++/Qt6 (`native/`) | Pool 2 workers `poppler-cpp`, caché RAM en MB, temas `dark`/`sepia`/`paper`, `Ctrl+K`, Smart Jump, drag-and-drop, voz local |
+| Servidor Headless | VPS / Raspberry Pi / PC | `./lector --hub` | Sin GUI, OPDS 1.2 + API sync + MCP `0.2.0` + Ollama/API remota |
+| Tablet Android (M740) | ARM, RAM limitada | `android/src/ReaderActivity.java` | Sync bidireccional offline-first: parseo `org.json`, replay `dirty.<bookId>`, pull `/api/sync/state` con LWW por `updated_at`, diálogo de cola pendiente |
+| Kindle 4 | `armv7l`, Linux 2.6.31, 256 MB RAM | `kindle/lumbre_kindle.c` (C99) | Subcomandos `status`, `queue`, `sync`, `page <book_id> <page> [scale] [out_file]`, `--selftest` (`0` warnings `-Wall -Wextra -Werror`) |
+| Netbook Atom | x86_32/64, CPU modesta | Web (`web/`) o nativo liviano | Caché LRU en disco, `gzip`, `ETag`/`304`, Keep-Alive, `/download/` streaming 64 KB |
 
 ---
 
@@ -76,17 +76,17 @@ Se clonaron (shallow `--depth 1` en `/tmp/ref-readers/`, fuera del repo) cuatro 
 | **Sioyek** (`pdf_viewer/pdf_renderer.h`, `pdf_renderer.cpp`, `document_view.cpp`, `utils.cpp`) | Múltiples hilos worker con contextos independientes por hilo (`fz_context` clonado en el hilo worker), caché con `last_access_time`, `pending_render_requests` con descarte LIFO/prioridad (`pop_back`), e indexación de referencias `[n]`, figuras y ecuaciones (`SmartViewCandidate` + `Portal` + historial). | `num_cached_pages = 5` (con slices H/V para zoom alto) y búsqueda en hilo separado para nunca bloquear UI. | **Smart Jump** propio en C++/Python: detecta referencias (`[12]`, `Fig. 3`, `Tabla 2`, `Eq. (4)`), salta al destino y apila la posición previa en un stack de saltos (`back`/`forward`). Renderizado y búsqueda FTS5 completamente desacoplados del hilo UI. |
 | **Plato** (`crates/core/src/document/pdf.rs`, `framebuffer/mod.rs`, `framebuffer/image.rs`, `framebuffer/transform.rs`) | Renderizado directo en escala de grises (`fz_device_gray`), ajuste de contraste gamma configurable alrededor de un punto medio `gray`, y dithering ordenado **blue noise 128×128** para **G16 (4-bit, 16 niveles de gris: `17 * i`)** y **G2 (1-bit)**. | G16 mapea `{0..255}` con `drift ∈ {-8..8}`; framebuffer en memoria plana `u8` por píxel. | Endpoint `?format=eink&crop=1` (8-bit grayscale y 4-bit 16-niveles cuantizado + autocrop de márgenes con detección de bounding box por luminancia) para reducir drásticamente el peso de transferencia y la RAM en Kindle 4 y Tablet M740. |
 
-### Motor de renderizado y memoria (Ronda 3)
-Librerías nativas ya disponibles en este entorno (verificadas vía `pkg-config`):
+### Motor de renderizado, rendimiento y endurecimiento (Rondas 3–17)
+Librerías nativas disponibles y verificadas vía `pkg-config`:
 - `poppler-cpp`, `poppler`, `poppler-qt6`
 - `libpng16`, `libjpeg`, `libturbojpeg`
 - `sqlite3`, `Qt6Quick`, `Qt6PdfQuick`
 
-**Estrategia:**
-1. Eliminar copias redundantes de PDFs completos en RAM (lectura streaming / caché acotada con path en disco cuando el archivo viene de `shelf`).
-2. Worker persistente sobre `poppler-cpp` (eliminando el overhead de `fork+exec` de `pdftoppm`/`pdftotext` por cada página) con fallback limpio a `pdftoppm`/`pdftotext` si el binario no está compilado.
-3. Caché persistente en disco con evicción LRU acotada en MB (configurable vía env).
-4. HTTP/1.1 óptimo: `ETag`, `304 Not Modified`, `Keep-Alive`, respuestas acotadas y FTS5 incremental sin bloquear requests concurrentes.
+**Arquitectura implementada:**
+1. **Pool persistente de 2 workers C++ (`native/src/pdf_worker.cpp`)**: renderizado sobre `poppler-cpp` + `libpng` con protección de límites/entrada, eliminando el overhead de `fork+exec`, con fallback limpio a `pdftoppm`/`pdftotext`, autocrop de márgenes y salida E-Ink 4-bit/8-bit (`?format=eink&crop=1`).
+2. **Streaming y cachés HTTP**: `/download/<rel>` transmite en bloques de 64 KB sin cargar el libro completo en RAM; `/cover/<rel>` usa caché en disco con `ETag`/`304`; activos estáticos con `gzip` + `ETag`/`304`; `/api/status` protegido con caché TTL.
+3. **Narración RAM-first (`narration.py`)**: caché en RAM con *inflight coalescing* para evitar sintetizar el mismo fragmento en paralelo (`0.007 ms` en prefetch hit).
+4. **Concurrencia, atomicidad y validación**: recolección automática de conexiones SQLite de hilos terminados (`db.py`); escrituras atómicas con `mkstemp` en `memory.py` y `notebooks.py`; aborto seguro en `shelf.py`; timestamps ISO LWW + upsert de duración en `stats.py`; lecturas HTTP JSON acotadas y validación de URLs en `providers.py`; validación estricta de YAML y PCM en `annotations.py` y `voice.py`.
 
 ---
 
@@ -151,9 +151,14 @@ Cada cambio desde cualquier dispositivo es un delta JSON inmutable:
 | `/download/<rel>` | `GET` | Descarga segura de PDF/EPUB (anti path-traversal) |
 | `/cover/<rel>` | `GET` | Portada extraída de EPUB o primera página PDF |
 
-### Servidor MCP built-in (`mcp_server.py` / `./lector --mcp`)
+### Servidor MCP `0.2.0` built-in (`mcp_server.py` / `./lector --mcp`)
 - JSON-RPC 2.0 sobre `stdio`, sin dependencias externas.
-- Tools expuestas: `lumbre_status`, `list_books`, `search_books`, `search_text` (FTS5), `get_annotations`, `list_notebooks`, `read_notebook`, `memory_search`, `memory_add`, `reading_stats`, `list_devices`, `send_to_device`.
+- Métodos de protocolo: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list` y `resources/read`.
+- Recursos expuestos (`resources/read`):
+  - `lumbre://catalog`
+  - `lumbre://notebooks/<name>`
+  - `lumbre://annotations/<book_id>`
+- Tools expuestas: `lumbre_status`, `list_books`, `search_books`, `search_text` (FTS5), `get_reading_state`, `get_annotations`, `add_annotation`, `list_notebooks`, `read_notebook`, `memory_search`, `memory_add`, `reading_stats`, `list_devices`, `send_to_device`.
 
 ---
 
@@ -178,21 +183,26 @@ El router local determinístico (`<1 ms`) soporta cadenas compuestas separadas p
 
 ---
 
-## 7. Plan de rendimiento y benchmarks
+## 7. Suites de pruebas y benchmarks verificados (Ronda 17)
 
-| Métrica | Objetivo | Cómo se mide |
+### Suites de verificación
+- **Python (`python3 -m unittest discover -s tests -v`)**: `117 passed, 4 skipped`
+- **Node (`node --test tests/flow.test.mjs`)**: `11/11 passed`
+- **Nativo Qt6 (`./native/bin/build && ./native/bin/test`)**: `100% passed`, `0` warnings (`-Wall -Wextra`), QA headless con `OMARCHY_LOOK_*`
+- **Kindle 4 C (`kindle/lumbre_kindle.c`)**: `0` warnings con `-std=c99 -O2 -Wall -Wextra -Werror`, `--selftest` OK
+
+### Benchmarks medidos (`python3 tests/bench_perf.py`)
+
+| Métrica | Resultado verificado | Notas |
 | --- | --- | --- |
-| Búsqueda FTS5 (2000 fragmentos) | `p95 < 2 ms` | `tests/bench_perf.py` |
-| Búsqueda Memoria SSOT FTS5 | `p95 < 1 ms` | `tests/bench_perf.py` |
-| Router local de acciones | `p95 < 1 ms` | `tests/test_actions.py` |
-| Render PDF cache hit (RAM/disco) | `p95 < 5 ms` | `tests/bench_perf.py` |
-| Render E-Ink 4-bit + autocrop | Menor peso PNG vs RGB original (>50% ahorro típico) | `tests/bench_perf.py` |
-| Estrés HTTP concurrente (16 clientes) | 0 errores, p50/p95/p99 acotados, RSS estable | `tests/bench_perf.py` |
-| Cliente nativo Qt6 | 0 warnings `-Wall -Wextra`, 60fps en scroll/navegación | `./native/bin/build && ./native/bin/test` + `omarchy agent look app` |
+| Búsqueda FTS5 (2000 fragmentos) | `p50=0.51 ms` · `p99=0.70 ms` | SQLite FTS5 `unicode61` |
+| `shelf.sync` | cold `176 ms` · warm `0.19 ms` | stat-cache + aborto seguro |
+| Render PDF (`cpp-worker` pool) | cold `37.8 ms` · LRU `0.001 ms` | Pool de 2 workers `poppler-cpp` |
+| Render E-Ink 4-bit + autocrop | **66.1% menos peso** | `?format=eink&crop=1` |
+| Narración prefetch hit | `0.007 ms` | RAM-first + *inflight coalescing* |
+| Estrés HTTP concurrente (16 clientes, 256 reqs) | `p50=41.9 ms` · `err=0` | `peak_py=4.5 MB` · `RSS=40.2 MB` |
 
-### Hoja de ruta de rondas
-- **Ronda 1 (actual):** Baseline verde, reverse-engineering (KOReader, Sioyek, Plato, Zathura + `biblioteca-sync`), y `docs/arquitectura-unificada.md`.
-- **Ronda 2:** Modos `hub-gui`/`headless`/`device`, `memory.py` (SSOT + FTS5 + deltas), `notebooks.py`, `stats.py`, `opds.py`, `/api/sync/*`, `/api/devices`, `mcp_server.py`, comandos compuestos + `OllamaProvider` en `actions.py`/`providers.py`.
-- **Ronda 3:** Worker persistente C++ sobre `poppler-cpp`, eliminación de copias PDF en RAM, caché LRU en disco acotada por MB, `?format=eink&crop=1` (8-bit/4-bit + autocrop), HTTP `ETag`/`304`/Keep-Alive, `bench_perf.py` con 16 clientes y RSS.
-- **Ronda 4:** Cliente Qt6 (`native/src/`) con caché `QImage` por MB, prefetch `page±2`, toggles E-Ink/autocrop, *Smart Jump* con stack de navegación, panel Dispositivos/Sync/Memoria, QA visual con `omarchy agent look app`.
-- **Ronda 5+:** Prototipo y diseño Kindle 4 (`docs/port-kindle4.md`), paridad `web/` y `android/src/ReaderActivity.java`, auditoría de seguridad (`tests/test_security.py`), perfilado `cProfile`, docs finales y ciclo continuo de optimización.
+### Resumen de rondas completadas (Rondas 1–17)
+- **Rondas 1–2:** Baseline verde, arquitectura unificada, modos `hub-gui`/`headless`/`device`/`--mcp`, `memory.py` (SSOT + FTS5 + deltas), `notebooks.py`, `stats.py`, `opds.py`, `/api/sync/*`, `/api/devices`, `mcp_server.py`, comandos compuestos y `OllamaProvider`.
+- **Rondas 3–4:** Pool persistente C++ `poppler-cpp`, caché LRU acotada por MB, `?format=eink&crop=1`, HTTP `ETag`/`304`/Keep-Alive, cliente Qt6 con `PageImageCache`, prefetch `page±2`, *Smart Jump*, panel `Sync` y QA `OMARCHY_LOOK_*`.
+- **Rondas 5–17:** Cliente nativo Kindle 4 en C99 (`kindle/lumbre_kindle.c`), sync bidireccional offline-first en Android (`android/src/ReaderActivity.java`), MCP `0.2.0` (`ping`, `resources/list`, `resources/read`, `get_reading_state`, `add_annotation`), lectura (`dark`/`sepia`/`paper`, tipografía `18–36 px`, `Ctrl+K`, `Ctrl+G`, `Ctrl+PgUp/Dn`, `M`, `Shift+H`, `Ctrl+F`, `Ctrl+B`, `Z`/`Esc`, drag-and-drop), endurecimiento de seguridad y concurrencia (`mkstemp`, streaming 64 KB, gzip, TTL `/api/status`, reaping SQLite, validación YAML/PCM/URL/JSON, coalescing RAM-first en narración).

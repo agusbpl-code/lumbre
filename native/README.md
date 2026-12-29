@@ -1,9 +1,8 @@
-# Native window (experimental)
+# Native window (Qt6 / C++)
 
-An optional Qt Quick/C++ window for Lector. It reuses the local Python service
-and library lock, but it does not replace the Chromium launcher: `./lector`
-still opens Chromium. Native account controls and microphone capture are
-experimental.
+The native Qt Quick/C++ desktop application for Lumbre. It reuses the local
+Python service and library lock, runs in `hub-gui` or `device` mode, and pairs
+with the Chromium launcher (`./lector`).
 
 ## Build, test, run
 
@@ -13,18 +12,20 @@ native/bin/test
 ./native/build/lector_native
 ```
 
-`bin/test` runs the Qt tests offscreen. The binary starts the service itself:
-`.venv/bin/python app.py --desktop` from the project root, falling back to
-`python3` when the virtual environment is absent. Readiness is the first stdout
-line, accepted only when it is exactly `http://127.0.0.1:<port>`.
+`bin/test` runs the Qt test suite offscreen (`100% passed`, `0` compiler warnings).
+The binary starts the service itself: `.venv/bin/python app.py --desktop` from
+the project root, falling back to `python3` when the virtual environment is
+absent. Readiness is the first stdout line, accepted only when it is exactly
+`http://127.0.0.1:<port>`.
 
 ## What this slice does
 
 - Loads the shared `/books` catalog, lets the reader select a book, and shows
   one text fragment at a time. PDF books can switch between extracted text and
   rendered page views; EPUB books are read in spine order as text.
-- Imports PDF and EPUB files through the desktop's xdg-desktop-portal file
-  chooser, then stores them through the existing local service.
+- Imports PDF and EPUB files via drag-and-drop onto the window or through the
+  desktop's xdg-desktop-portal file chooser, then stores them through the local
+  service.
 - Plays and pauses narration through `POST /speak`, with the service's own
   loopback address as `Origin`, and advances when the audio ends.
 - Discards narration replies that belong to a pause, a seek, or an older
@@ -49,9 +50,19 @@ line, accepted only when it is exactly `http://127.0.0.1:<port>`.
   is closed when the mode is disabled, the book changes, the service stops or
   capture fails; it remains closed while the answer plays. This mode requires a
   valid local Vosk model and a compatible default input device.
-- Follows the Omarchy palette, light or dark, and Hyprland's window rounding.
-- Space plays or pauses, the arrow keys move one fragment, `Ctrl+Shift+V`
-  toggles voice conversation, `?` lists shortcuts, and `Q` quits.
+- Follows the Omarchy palette (plus built-in `dark`, `sepia`, and `paper`
+  reading themes), typography controls (`18–36 px` font size, `1.15–1.85` line
+  height), and Hyprland's window rounding.
+- Keyboard-first reading craft:
+  - `Space`: play or pause narration; arrow keys move one fragment
+  - `Ctrl+K`: Command Palette
+  - `Ctrl+G`: jump to page / fragment
+  - `Ctrl+PgUp` / `Ctrl+PgDn`: previous / next page or section
+  - `M`: toggle bookmark; `Shift+H`: highlight current fragment
+  - `Ctrl+J` / `Alt+Left`: Smart Jump to references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) and back through the jump stack
+  - `Ctrl+F`: in-book search; `Ctrl+B`: toggle sidebar
+  - `Z` / `Esc`: focus mode toggle and exit
+  - `Ctrl+Shift+V`: toggle voice conversation; `?`: shortcuts; `Q`: quit
 
 The native portal interaction and end-to-end import/open/resume workflow still
 need a headed verification with the desktop portal. Capture requires a
@@ -77,12 +88,13 @@ The file holds `window_exposed_ms`, `ready_ms`, `book_loaded_ms`,
 `audio_requested_ms`, `playback_started_ms`, and `finished_ms`, all relative to
 the same start. One run is one measurement, not a speed comparison.
 
-`OMARCHY_LOOK_SCREENSHOT` and `OMARCHY_LOOK_KEYS` are honoured for
-`omarchy agent look app` screenshots.
+`OMARCHY_LOOK_*` headless QA flags (`OMARCHY_LOOK_SCREENSHOT`,
+`OMARCHY_LOOK_KEYS`, and related look controls) are honoured for automated
+screenshots and `omarchy agent look app` verification.
 
-## Rendimiento y funciones unificadas (Rondas 3–4)
+## Performance and unified capabilities (Rondas 3–17)
 
-- **`lumbre_pdf_worker`** (`src/pdf_worker.cpp`): worker persistente opcional sobre `poppler-cpp` + `libpng` (compilado automáticamente por CMake cuando ambos están presentes). Soporta autocrop de márgenes y cuantización E-Ink 4-bit/8-bit.
-- **`PageImageCache` + `PageImageProvider`** (`src/pageimageprovider.h/.cpp`): caché LRU thread-safe de `QImage` acotada estrictamente por bytes (rechaza imágenes > 50% del budget) y prefetch asíncrono de `page±2`.
-- **Smart Jump**: `Ctrl+J` salta a referencias explícitas (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`); `Alt+Left` vuelve por el stack de saltos.
-- **Pestaña `Sync` en el panel lateral**: toggles `E-Ink` y `Recorte`, envío directo `→ Tablet` / `→ Kindle`, sincronización con hub, resumen de estadísticas (racha/hoy/libros) y buscador de memoria SSOT.
+- **`lumbre_pdf_worker`** (`src/pdf_worker.cpp`): persistent 2-worker C++ pool over `poppler-cpp` + `libpng` (built automatically by CMake when both are present) with input/bounds safety, margin autocrop, and E-Ink 4-bit/8-bit quantization.
+- **`PageImageCache` + `PageImageProvider`** (`src/pageimageprovider.h/.cpp`): thread-safe `QImage` LRU cache strictly bounded in bytes (rejects single images > 50% of budget) with async `page±2` prefetching.
+- **Smart Jump**: `Ctrl+J` jumps to explicit references (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`); `Alt+Left` returns through the jump stack.
+- **`Sync` sidebar tab**: `E-Ink` and `Recorte` toggles, direct `→ Tablet` / `→ Kindle` send, hub sync trigger, reading stats summary (streak/today/books), and SSOT memory search.

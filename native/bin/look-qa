@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+
+# Headless visual QA screenshot matrix for Lumbre (lector_native).
+# Usage: native/bin/look-qa [output_dir]
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$root/build/lector_native"
+out_dir="${1:-/tmp/lumbre-qa}"
+min_bytes=5000
+
+if [[ ! -x "$bin" ]]; then
+    echo "look-qa: missing binary $bin (build it first with ./native/bin/build)" >&2
+    exit 1
+fi
+
+mkdir -p "$out_dir"
+
+tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/lumbre-look-qa.XXXXXX")"
+trap 'rm -rf "$tmp_root"' EXIT
+
+# Pre-seed isolated XDG_CONFIG_HOME directories for QSettings(IniFormat, UserScope, "Lumbre", "lector-native").
+for theme in dark sepia paper; do
+    cfg_dir="$tmp_root/$theme/Lumbre"
+    mkdir -p "$cfg_dir"
+    cat >"$cfg_dir/lector-native.ini" <<EOF
+[General]
+readingTheme=$theme
+EOF
+done
+
+capture() {
+    local filename="$1"
+    local size="$2"
+    local theme="$3"
+    local keys="${4:-}"
+    local out_path="$out_dir/$filename"
+    local xdg_dir="$tmp_root/$theme"
+
+    rm -f "$out_path"
+
+    if ! env \
+        QT_QPA_PLATFORM=offscreen \
+        XDG_CONFIG_HOME="$xdg_dir" \
+        OMARCHY_LOOK_SCREENSHOT="$out_path" \
+        OMARCHY_LOOK_SIZE="$size" \
+        OMARCHY_LOOK_KEYS="$keys" \
+        OMARCHY_LOOK_DELAY_MS=1600 \
+        "$bin"; then
+        echo "look-qa: capture failed for $filename (size=$size theme=$theme keys=${keys:-none})" >&2
+        exit 1
+    fi
+
+    if [[ ! -f "$out_path" ]]; then
+        echo "look-qa: missing screenshot $out_path" >&2
+        exit 1
+    fi
+
+    local bytes
+    bytes="$(wc -c <"$out_path")"
+    if (( bytes <= min_bytes )); then
+        echo "look-qa: screenshot $out_path is too small (${bytes} bytes <= ${min_bytes} bytes)" >&2
+        exit 1
+    fi
+
+    printf 'ok  %-28s %s  %s bytes\n' "$filename" "$size" "$bytes"
+}
+
+capture "01-dark-default.png"        "920x660" "dark"  ""
+capture "02-sepia.png"               "920x660" "sepia" ""
+capture "03-paper.png"               "920x660" "paper" ""
+capture "04-narrow-760x560.png"      "760x560" "dark"  ""
+capture "05-drawer-notas-narrow.png" "760x560" "dark"  "Ctrl+B"
+capture "06-drawer-buscar.png"       "920x660" "dark"  "Ctrl+F"
+capture "07-command-palette.png"     "920x660" "dark"  "Ctrl+K"
+capture "08-help-narrow.png"         "760x560" "dark"  "?"
+
+echo "look-qa: 8/8 screenshots written to $out_dir"
