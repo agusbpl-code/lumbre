@@ -60,6 +60,11 @@ static int parse_hub_url(const char *url, HubEndpoint *out) {
     memcpy(auth, start, auth_len);
     auth[auth_len] = '\0';
 
+    for (size_t i = 0; i < auth_len; i++) {
+        unsigned char c = (unsigned char)auth[i];
+        if (c < 32 || c == 127 || isspace(c)) return -1;
+    }
+
     char *colon = strchr(auth, ':');
     if (colon) {
         *colon = '\0';
@@ -615,6 +620,13 @@ static int run_selftest(void) {
     if (parse_hub_url("http://host:999999999999999999999", &hub) == 0) return 18;
     if (parse_hub_url("http://host:1", &hub) != 0 || hub.port != 1) return 19;
     if (parse_hub_url("http://host:65535", &hub) != 0 || hub.port != 65535) return 20;
+    if (parse_hub_url("http://host\r\nX-Injected: 1:8788", &hub) == 0) return 91;
+    if (parse_hub_url("http://host\nfoo", &hub) == 0) return 92;
+    if (parse_hub_url("http://host\rfoo", &hub) == 0) return 93;
+    if (parse_hub_url("http://bad host:8788", &hub) == 0) return 94;
+    if (parse_hub_url("http://bad\thost:8788", &hub) == 0) return 95;
+    if (parse_hub_url("http://bad\x01host:8788", &hub) == 0) return 96;
+    if (parse_hub_url("http://bad\x7fhost:8788", &hub) == 0) return 97;
 
     if (!is_valid_book_id("demo") || !is_valid_book_id("book_01-final.v2")) return 21;
     if (is_valid_book_id("") || is_valid_book_id("a\"b") || is_valid_book_id("a/b") ||

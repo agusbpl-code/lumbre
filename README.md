@@ -132,10 +132,12 @@ Tanto la ventana nativa Qt6 como la versión web incluyen herramientas de lectur
 ## Pruebas
 
 ```sh
-python3 -m unittest discover -s tests -v     # 158 passed, 4 skipped
-node --test tests/flow.test.mjs              # 18/18 passed
-./native/bin/build && ./native/bin/test      # Qt6: 69 passed, 1 skipped, 0 warnings
+python3 -W error::ResourceWarning -m unittest discover -s tests -v  # 176 passed, 4 skipped, 0 ResourceWarnings
+node --test tests/flow.test.mjs                                     # 20/20 passed
+./native/bin/build && ./native/bin/test                             # Qt6: 70 passed, 1 skipped, 0 warnings
 cc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lumbre_kindle && /tmp/lumbre_kindle --selftest
+cc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle_offline.c -o /tmp/lumbre_kindle_offline && /tmp/lumbre_kindle_offline --selftest
+python3 tests/bench_head_to_head.py                                 # Head-to-head en PDFs pesados
 npm install --no-save playwright
 PYTHON=.venv/bin/python node tests/browser.cjs
 ```
@@ -167,18 +169,42 @@ Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin
 | `device` | `LUMBRE_HUB_URL=http://<hub>:8788 ./lector` | Cliente offline-first con sincronización de deltas |
 | `mcp` | `./lector --mcp` | Servidor MCP built-in (JSON-RPC 2.0 sobre `stdio`, stdlib pura) |
 
-### Capacidades built-in (Rondas 1–23)
-- **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), escrituras atómicas con `mkstemp`, indexados en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
-- **Notebooks Markdown (`notebooks.py`, `annotations.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con bloques gestionados (`<!-- lumbre:annotations:start -->` / `<!-- lumbre:annotations:end -->`), escrituras atómicas (`mkstemp`), validación YAML, edición `PATCH` con color `orange` y marcas `annotations.updated_at` sincronizadas bidireccionalmente con SQLite.
-- **Sync nativo, respaldo + OPDS 1.2 (`stats.py`, `opds.py`, `app.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (batch + LWW por `updated_at`), cursores de delta persistentes con `_sync_with_hub()` completo, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW, racha de 14/7 días y upsert de duración), respaldo/restauración ZIP (`/api/backup`), `/api/devices`, `/api/devices/<id>/queue`, `/opds` con paridad de 8 extensiones (`.epub`, `.pdf`, `.azw3`, `.mobi`, `.fb2`, `.djvu`, `.cbz`, `.cbr`) y caché LRU en RAM, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
+### Capacidades built-in (Rondas 1–26)
+- **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), escrituras atómicas con `mkstemp`, consistencia SSOT reforzada e indexado en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
+- **Notebooks Markdown (`notebooks.py`, `annotations.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con bloques gestionados (`<!-- lumbre:annotations:start -->` / `<!-- lumbre:annotations:end -->`), slugs libres de colisiones (*collision-safe*), escrituras atómicas (`mkstemp`), validación YAML, edición `PATCH` con color `orange` y marcas `annotations.updated_at` sincronizadas bidireccionalmente con SQLite.
+- **Sync nativo, respaldo + OPDS 1.2 (`stats.py`, `opds.py`, `app.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (batch + LWW multi-dispositivo por `updated_at`), cursores de delta persistentes con `_sync_with_hub()` completo, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW, racha de 14/7 días y upsert de duración), respaldo/restauración ZIP (`/api/backup`) con rollback atómico, `/api/devices`, `/api/devices/<id>/queue`, `/opds` con paridad de 8 extensiones (`.epub`, `.pdf`, `.azw3`, `.mobi`, `.fb2`, `.djvu`, `.cbz`, `.cbr`) y caché LRU en RAM, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
 - **Servidor MCP `0.3.0` (`mcp_server.py`)**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://memory/*`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `get_reading_state`, `add_annotation`, `update_annotation`, `delete_annotation`, `export_study_pack`, búsqueda FTS5, memoria SSOT y envío a dispositivos.
 - **Clientes multi-dispositivo**:
   - **Android (`android/src/ReaderActivity.java`)**: sincronización bidireccional offline-first con parseo `org.json`, replay de cola local `dirty.<bookId>`, pull desde `/api/sync/state` con resolución LWW por `updated_at`, descarga interactiva desde la cola del dispositivo y sincronización de estadísticas (`stats.pending_events`).
-  - **Kindle 4 (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`) con `TCP_NODELAY`, subcomandos `status`, `queue`, `sync` (con `updated_at`), `pull`, `ack`, `page <book_id> <page> [scale] [out_file]` y `--selftest`.
+  - **Kindle 4 online (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`, `--selftest` OK) con `TCP_NODELAY`, validación de `Content-Length` y escrituras atómicas `.tmp`, subcomandos `status`, `queue`, `sync` (con `updated_at`), `pull`, `ack`, `page <book_id> <page> [scale] [out_file]`.
+  - **Kindle 4 100% offline (`kindle/lumbre_kindle_offline.c`)**: prototipo C99 sin dependencias (`0` warnings con `-Wall -Wextra -Werror`, `--selftest` OK) con framebuffer `/dev/fb0`, `mxcfb_update_data`, cuantización E-Ink Pearl de 16 niveles (4-bit) y persistencia de estado atómica (`.tmp` + `rename`).
 - **Agente omnipotente (`actions.py`, `providers.py`)**: comandos compuestos en español rioplatense con ordinales (*"andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave"*), `send_to_device`, `sync_devices`, `undo_last_action`, proveedor local `OllamaProvider`, lecturas HTTP JSON acotadas y validación de URLs.
-- **Renderizado C++, narración y lectura (`native/src/pdf_worker.cpp`, `books.py`, `narration.py`, `db.py`, `shelf.py`, `voice.py`)**: pool persistente de 2 workers `poppler-cpp` + `libpng`, autocrop de márgenes y cuantización E-Ink 4-bit/8-bit (`?format=eink&crop=1`), `/locate` zero-RAM, `shelf.sync` en paralelo, caché RAM de narración acotada por bytes con prioridad a Piper, *warmup* e *inflight coalescing*, recolección de conexiones SQLite de hilos terminados, aborto seguro en `shelf.py` y validación PCM en `voice.py`.
+- **Renderizado C++, narración y lectura (`native/src/pdf_worker.cpp`, `books.py`, `narration.py`, `db.py`, `shelf.py`, `voice.py`)**: pool persistente de 2 workers con backend opcional `libmupdf` (`LUMBRE_HAVE_MUPDF=1`, autodetectado por CMake; `sudo pacman -S libmupdf` en Arch/Omarchy) y fallback automático a `poppler-cpp` + `libpng`, autocrop de márgenes y cuantización E-Ink 4-bit/8-bit (`?format=eink&crop=1`), `/locate` zero-RAM, `shelf.sync` en paralelo, caché RAM de narración acotada por bytes con prioridad a Piper, *warmup* e *inflight coalescing*, recolección de conexiones SQLite de hilos terminados, aborto seguro en `shelf.py` y validación PCM en `voice.py`.
+- **Calidad y QA (Rondas 24–26)**: slugs de notebooks sin colisiones, modo doble página en Web (*Web Spread Mode*, `S`), `0` `ResourceWarning`s (verificado con `-W error::ResourceWarning`), `Content-Length` + `.tmp` atómico en Kindle, corrección LWW multi-dispositivo, rollback atómico en backup, consistencia SSOT de memoria y `native/bin/look-qa` aislado (`13/13` capturas).
 
-### Benchmarks verificados (`python3 tests/bench_perf.py`)
+### Benchmarks head-to-head en PDFs pesados (`python3 tests/bench_head_to_head.py`)
+
+#### `ISLP.pdf` (19.1 MB, 613 páginas)
+
+| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| --- | --- | --- | --- |
+| Render PDF (cold) | `pdftoppm` `268.07 ms` | `cpp-worker` **`50.15 ms`** | **5.35×** |
+| Render PDF (LRU) | `pdftoppm` `268.07 ms` | **`0.0017 ms`** | **157,969×** |
+| Render PDF (prefetch) | `pdftoppm` `268.07 ms` | **`0.0035 ms`** | **75,770×** |
+| Peso E-Ink 4-bit + autocrop | `240.5 KB` | **`72.3 KB`** | **69.9% menos peso** |
+| Búsqueda texto completo | `pdftotext` full scan `5,097.71 ms` | FTS5 **`1.03 ms`** | **4,956×** |
+| `/locate` (warm) | `pdftotext -bbox` `47.98 ms` | **`0.697 ms`** | **68.8×** |
+
+#### `Introduction to Probability` (10.5 MB, 630 páginas)
+
+| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| --- | --- | --- | --- |
+| Render PDF (cold) | `pdftoppm` `432.45 ms` | `cpp-worker` **`70.23 ms`** | **6.16×** |
+| Render PDF (LRU) | `pdftoppm` `432.45 ms` | **`0.0042 ms`** | **102,719×** |
+| Peso E-Ink 4-bit + autocrop | `236.9 KB` | **`74.6 KB`** | **68.5% menos peso** |
+| Búsqueda texto completo | `pdftotext` full scan `4,152.00 ms` | FTS5 **`2.70 ms`** | **1,539×** |
+
+### Benchmarks internos (`python3 tests/bench_perf.py`)
 
 | Operación | Resultado | Notas |
 | --- | --- | --- |

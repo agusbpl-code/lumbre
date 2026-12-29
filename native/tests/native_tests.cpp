@@ -2162,6 +2162,32 @@ private slots:
             QVERIFY(qAbs(controller.readingLineHeight() - 1.85) < 0.001);
             controller.setReadingLineHeight(1.6);
             QVERIFY(qAbs(controller.readingLineHeight() - 1.6) < 0.001);
+
+            QCOMPARE(controller.readingFontFamily(), QStringLiteral("sans"));
+            controller.setReadingFontFamily(QStringLiteral("serif"));
+            QCOMPARE(controller.readingFontFamily(), QStringLiteral("serif"));
+            controller.setReadingFontFamily(QStringLiteral("invalid-font"));
+            QCOMPARE(controller.readingFontFamily(), QStringLiteral("sans"));
+            controller.setReadingFontFamily(QStringLiteral("mono"));
+            QCOMPARE(controller.readingFontFamily(), QStringLiteral("mono"));
+
+            QCOMPARE(controller.readingWidthCh(), 64);
+            controller.setReadingWidthCh(20);
+            QCOMPARE(controller.readingWidthCh(), 40);
+            controller.setReadingWidthCh(200);
+            QCOMPARE(controller.readingWidthCh(), 120);
+            controller.setReadingWidthCh(54);
+            QCOMPARE(controller.readingWidthCh(), 54);
+            controller.setReadingWidthCh(78);
+            QCOMPARE(controller.readingWidthCh(), 78);
+
+            QCOMPARE(controller.readingAlign(), QStringLiteral("left"));
+            controller.setReadingAlign(QStringLiteral("justify"));
+            QCOMPARE(controller.readingAlign(), QStringLiteral("justify"));
+            controller.setReadingAlign(QStringLiteral("center"));
+            QCOMPARE(controller.readingAlign(), QStringLiteral("left"));
+            controller.setReadingAlign(QStringLiteral("justify"));
+            QCOMPARE(controller.readingAlign(), QStringLiteral("justify"));
         }
 
         // Verify persistence across Controller instances
@@ -2170,15 +2196,85 @@ private slots:
             QCOMPARE(restored.readingTheme(), QStringLiteral("paper"));
             QCOMPARE(restored.readingFontSize(), 30);
             QVERIFY(qAbs(restored.readingLineHeight() - 1.6) < 0.001);
+            QCOMPARE(restored.readingFontFamily(), QStringLiteral("mono"));
+            QCOMPARE(restored.readingWidthCh(), 78);
+            QCOMPARE(restored.readingAlign(), QStringLiteral("justify"));
 
             // Restore defaults so subsequent tests start clean
             restored.setReadingTheme(QStringLiteral("dark"));
             restored.setReadingFontSize(26);
             restored.setReadingLineHeight(1.35);
+            restored.setReadingFontFamily(QStringLiteral("sans"));
+            restored.setReadingWidthCh(64);
+            restored.setReadingAlign(QStringLiteral("left"));
             QCOMPARE(restored.readingTheme(), QStringLiteral("dark"));
             QCOMPARE(restored.readingFontSize(), 26);
             QVERIFY(qAbs(restored.readingLineHeight() - 1.35) < 0.001);
+            QCOMPARE(restored.readingFontFamily(), QStringLiteral("sans"));
+            QCOMPARE(restored.readingWidthCh(), 64);
+            QCOMPARE(restored.readingAlign(), QStringLiteral("left"));
         }
+    }
+
+    void readingTypographyUpdatesTextViewBindings() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1200, 700);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        auto *readingColumn = item(window->contentItem(), QStringLiteral("readingColumn"));
+        auto *fragment = item(window->contentItem(), QStringLiteral("fragment"));
+        QVERIFY(readingColumn && fragment);
+
+        controller.setReadingFontFamily(QStringLiteral("serif"));
+        QTRY_COMPARE_WITH_TIMEOUT(fragment->property("font").value<QFont>().family(), QStringLiteral("serif"), 3000);
+        controller.setReadingFontFamily(QStringLiteral("mono"));
+        QTRY_COMPARE_WITH_TIMEOUT(fragment->property("font").value<QFont>().family(), QStringLiteral("monospace"), 3000);
+        controller.setReadingFontFamily(QStringLiteral("sans"));
+        QTRY_COMPARE_WITH_TIMEOUT(fragment->property("font").value<QFont>().family(), QStringLiteral("sans-serif"), 3000);
+
+        controller.setReadingWidthCh(54);
+        QTRY_VERIFY_WITH_TIMEOUT(readingColumn->width() > 0, 3000);
+        const qreal narrowWidth = readingColumn->width();
+        controller.setReadingWidthCh(64);
+        QTRY_VERIFY_WITH_TIMEOUT(readingColumn->width() > narrowWidth, 3000);
+        const qreal mediumWidth = readingColumn->width();
+        controller.setReadingWidthCh(78);
+        QTRY_VERIFY_WITH_TIMEOUT(readingColumn->width() > mediumWidth, 3000);
+
+        controller.setReadingAlign(QStringLiteral("justify"));
+        QTRY_COMPARE_WITH_TIMEOUT(fragment->property("horizontalAlignment").toInt(), int(Qt::AlignJustify), 3000);
+        controller.setReadingAlign(QStringLiteral("left"));
+        QTRY_COMPARE_WITH_TIMEOUT(fragment->property("horizontalAlignment").toInt(), int(Qt::AlignLeft), 3000);
+
+        auto *settingsDialog = window->findChild<QObject *>(QStringLiteral("settingsDialog"));
+        QVERIFY(settingsDialog);
+        QMetaObject::invokeMethod(settingsDialog, "open");
+        QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("opened").toBool(), 3000);
+        auto *settingsContent = settingsDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+        QVERIFY(item(settingsContent, QStringLiteral("readingFontFamilySelector")));
+        QVERIFY(item(settingsContent, QStringLiteral("readingWidthSelector")));
+        QVERIFY(item(settingsContent, QStringLiteral("readingAlignSelector")));
+
+        controller.setReadingFontFamily(QStringLiteral("sans"));
+        controller.setReadingWidthCh(64);
+        controller.setReadingAlign(QStringLiteral("left"));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
     }
 
     void commandPaletteOpensWithCtrlKAndExecutesAction() {
@@ -3339,6 +3435,15 @@ private slots:
         QCOMPARE(controller.size(), 0);
         QVERIFY(!controller.backupError());
         service.hideDemoBook = false;
+
+        // Directory path is rejected cleanly without sending a POST.
+        const int postBeforeDir = service.restorePostRequests;
+        controller.restoreBackup(dir.path());
+        QVERIFY(!controller.backupBusy());
+        QVERIFY(controller.backupError());
+        QVERIFY(controller.backupStatus().contains(QStringLiteral("archivo válido")));
+        QTest::qWait(50);
+        QCOMPARE(service.restorePostRequests, postBeforeDir);
 
         // Server error during restore surfaces backupError cleanly.
         service.rejectRestore = true;

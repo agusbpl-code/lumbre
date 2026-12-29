@@ -296,6 +296,18 @@
     </div>
   </form>
 </dialog>
+<dialog id="restore-confirm-modal" class="restore-confirm-modal" aria-labelledby="restore-confirm-title" aria-describedby="restore-confirm-desc">
+  <div class="playhead">
+    <h2 id="restore-confirm-title">Restaurar copia de seguridad</h2>
+    <button type="button" id="close-restore-confirm" aria-label="Cerrar">✕</button>
+  </div>
+  <p id="restore-confirm-desc" class="restore-confirm-copy">Esta acción reemplazará la base de datos local, la memoria y los cuadernos con el contenido de <strong id="restore-confirm-filename"></strong>.</p>
+  <p class="restore-confirm-warning">Los cambios actuales que no estén en el backup se perderán.</p>
+  <div class="controls restore-confirm-actions">
+    <button type="button" id="confirm-restore-cancel" class="secondary">Cancelar</button>
+    <button type="button" id="confirm-restore-accept" class="danger">Restaurar</button>
+  </div>
+</dialog>
 <dialog id="library-modal" class="library-modal" aria-label="Biblioteca">
   <div class="playhead library-modal-head">
     <div class="library-modal-title">

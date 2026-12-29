@@ -96,6 +96,9 @@ class Controller : public QObject {
     Q_PROPERTY(QString readingTheme READ readingTheme NOTIFY readingStyleChanged)
     Q_PROPERTY(int readingFontSize READ readingFontSize NOTIFY readingStyleChanged)
     Q_PROPERTY(double readingLineHeight READ readingLineHeight NOTIFY readingStyleChanged)
+    Q_PROPERTY(QString readingFontFamily READ readingFontFamily NOTIFY readingStyleChanged)
+    Q_PROPERTY(int readingWidthCh READ readingWidthCh NOTIFY readingStyleChanged)
+    Q_PROPERTY(QString readingAlign READ readingAlign NOTIFY readingStyleChanged)
     Q_PROPERTY(bool canJumpBack READ canJumpBack NOTIFY jumpHistoryChanged)
     Q_PROPERTY(bool canJumpForward READ canJumpForward NOTIFY jumpHistoryChanged)
     Q_PROPERTY(int jumpDepth READ jumpDepth NOTIFY jumpHistoryChanged)
@@ -174,6 +177,9 @@ public:
     QString readingTheme() const { return m_readingTheme; }
     int readingFontSize() const { return m_readingFontSize; }
     double readingLineHeight() const { return m_readingLineHeight; }
+    QString readingFontFamily() const { return m_readingFontFamily; }
+    int readingWidthCh() const { return m_readingWidthCh; }
+    QString readingAlign() const { return m_readingAlign; }
     bool canJumpBack() const { return !m_jumpStack.isEmpty(); }
     bool canJumpForward() const { return !m_jumpForwardStack.isEmpty(); }
     int jumpDepth() const { return m_jumpStack.size(); }
@@ -198,6 +204,9 @@ public:
     Q_INVOKABLE void setReadingTheme(const QString &theme);
     Q_INVOKABLE void setReadingFontSize(int size);
     Q_INVOKABLE void setReadingLineHeight(double height);
+    Q_INVOKABLE void setReadingFontFamily(const QString &family);
+    Q_INVOKABLE void setReadingWidthCh(int widthCh);
+    Q_INVOKABLE void setReadingAlign(const QString &align);
     Q_INVOKABLE bool smartJump(const QString &referenceText = QString());
     Q_INVOKABLE void jumpBack();
     Q_INVOKABLE void jumpForward();
@@ -453,6 +462,9 @@ private:
     QString m_readingTheme = QStringLiteral("dark");
     int m_readingFontSize = 26;
     double m_readingLineHeight = 1.35;
+    QString m_readingFontFamily = QStringLiteral("sans");
+    int m_readingWidthCh = 64;
+    QString m_readingAlign = QStringLiteral("left");
     QList<int> m_jumpStack;
     QList<int> m_jumpForwardStack;
     QString m_backupStatus;

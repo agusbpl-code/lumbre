@@ -101,6 +101,11 @@ let lastStatsRes = null;
 let editingAnnotationId = null;
 let typoPopoverOpen = false;
 let lastFocusBeforeGoto = null;
+let lastFocusBeforeRestoreConfirm = null;
+let resolveRestoreConfirm = null;
+let pendingRestoreDecision = false;
+let backupBusy = false;
+const MAX_BACKUP_BYTES = 256 * 1024 * 1024;
 
 let playbackSpeed = clampSpeed(localStorage.getItem('playbackSpeed') || 1.0);
 let annotations = [];
@@ -1887,7 +1892,12 @@ $('provider').onchange = event => {
   draw();
 };
 function hasOpenDialog() {
-  return Boolean($('preferences')?.open || $('library-modal')?.open || $('goto-page-modal')?.open);
+  return Boolean(
+    $('preferences')?.open ||
+    $('library-modal')?.open ||
+    $('goto-page-modal')?.open ||
+    $('restore-confirm-modal')?.open
+  );
 }
 
 function stepPlaybackSpeed(direction) {
@@ -1928,17 +1938,76 @@ function closeGotoPageModal() {
   if (modal?.open) modal.close();
 }
 
-function setBackupStatus(text) {
+function setBackupStatus(text, { isError = false } = {}) {
   const el = $('backup-status');
   if (!el) return;
   el.textContent = text || '';
   el.hidden = !text;
+  el.classList.toggle('is-error', Boolean(text && isError));
+}
+
+function setBackupControlsDisabled(disabled) {
+  const flag = Boolean(disabled);
+  const downloadBtn = $('backup-download');
+  const restoreInput = $('backup-restore');
+  const includeBooks = $('backup-include-books');
+  if (downloadBtn) downloadBtn.disabled = flag;
+  if (restoreInput) restoreInput.disabled = flag;
+  if (includeBooks) includeBooks.disabled = flag;
+  restoreInput?.closest?.('label.import')?.classList.toggle('is-disabled', flag);
+}
+
+function finishRestoreConfirmModal() {
+  const modal = $('restore-confirm-modal');
+  const confirmed = pendingRestoreDecision;
+  pendingRestoreDecision = false;
+  const candidates = [lastFocusBeforeRestoreConfirm, $('backup-restore'), $('backup-download'), $('close'), $('settings'), $('document')];
+  lastFocusBeforeRestoreConfirm = null;
+  for (const el of candidates) {
+    if (el && !modal?.contains(el) && isFocusableVisible(el)) {
+      el.focus();
+      break;
+    }
+  }
+  if (resolveRestoreConfirm) {
+    const resolve = resolveRestoreConfirm;
+    resolveRestoreConfirm = null;
+    resolve(confirmed);
+  }
+}
+
+function closeRestoreConfirmModal(confirmed = false) {
+  const modal = $('restore-confirm-modal');
+  pendingRestoreDecision = Boolean(confirmed);
+  if (modal?.open) modal.close();
+  else finishRestoreConfirmModal();
+}
+
+function confirmRestoreBackup(file) {
+  const modal = $('restore-confirm-modal');
+  if (!modal) return Promise.resolve(false);
+  if (resolveRestoreConfirm) {
+    const prev = resolveRestoreConfirm;
+    resolveRestoreConfirm = null;
+    prev(false);
+  }
+  const nameEl = $('restore-confirm-filename');
+  if (nameEl) nameEl.textContent = file?.name || 'backup.zip';
+  const active = document.activeElement;
+  lastFocusBeforeRestoreConfirm = isFocusableVisible(active) && !modal.contains(active) ? active : $('backup-restore');
+  pendingRestoreDecision = false;
+  return new Promise(resolve => {
+    resolveRestoreConfirm = resolve;
+    if (!modal.open) modal.showModal();
+    $('confirm-restore-cancel')?.focus();
+  });
 }
 
 async function downloadBackup() {
-  const btn = $('backup-download');
+  if (backupBusy) return;
   const includeBooks = Boolean($('backup-include-books')?.checked);
-  if (btn) btn.disabled = true;
+  backupBusy = true;
+  setBackupControlsDisabled(true);
   setBackupStatus('Preparando copia de seguridad…');
   try {
     const res = await request(`/api/backup?include_books=${includeBooks ? '1' : '0'}`);
@@ -1954,14 +2023,27 @@ async function downloadBackup() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     setBackupStatus('Backup descargado.');
   } catch (error) {
-    setBackupStatus(error.message || 'No se pudo descargar el backup.');
+    setBackupStatus(error.message || 'No se pudo descargar el backup.', { isError: true });
   } finally {
-    if (btn) btn.disabled = false;
+    setBackupControlsDisabled(false);
+    backupBusy = false;
   }
 }
 
 async function restoreBackupFile(file) {
-  if (!file) return;
+  if (!file || backupBusy) return;
+  if (file.size > MAX_BACKUP_BYTES) {
+    setBackupStatus('El archivo supera el tamaño máximo permitido de 256 MB.', { isError: true });
+    return;
+  }
+  const confirmed = await confirmRestoreBackup(file);
+  if (!confirmed) {
+    setBackupStatus('Restauración cancelada.');
+    return;
+  }
+  if (backupBusy) return;
+  backupBusy = true;
+  setBackupControlsDisabled(true);
   setBackupStatus('Restaurando backup…');
   try {
     const bytes = await file.arrayBuffer();
@@ -1978,7 +2060,10 @@ async function restoreBackupFile(file) {
     ]);
     setBackupStatus('Backup restaurado correctamente.');
   } catch (error) {
-    setBackupStatus(error.message || 'No se pudo restaurar el backup.');
+    setBackupStatus(error.message || 'No se pudo restaurar el backup.', { isError: true });
+  } finally {
+    setBackupControlsDisabled(false);
+    backupBusy = false;
   }
 }
 
@@ -2010,6 +2095,16 @@ $('backup-restore')?.addEventListener('change', async event => {
   event.target.value = '';
   if (file) await restoreBackupFile(file);
 });
+$('close-restore-confirm')?.addEventListener('click', () => closeRestoreConfirmModal(false));
+$('confirm-restore-cancel')?.addEventListener('click', () => closeRestoreConfirmModal(false));
+$('confirm-restore-accept')?.addEventListener('click', () => closeRestoreConfirmModal(true));
+$('restore-confirm-modal')?.addEventListener('cancel', () => {
+  pendingRestoreDecision = false;
+});
+$('restore-confirm-modal')?.addEventListener('click', event => {
+  if (event.target === $('restore-confirm-modal')) closeRestoreConfirmModal(false);
+});
+$('restore-confirm-modal')?.addEventListener('close', finishRestoreConfirmModal);
 $('goto-page-form')?.addEventListener('submit', event => {
   event.preventDefault();
   const input = $('goto-page-input');

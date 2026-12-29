@@ -67,8 +67,11 @@ button, .button, select, textarea, input[type="search"], input[type="number"] {
 }
 button, .button, select { cursor: pointer; }
 .button { display: inline-block; text-decoration: none; }
-button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
-button:disabled { opacity: .45; cursor: default; }
+button:hover:not(:disabled), .button:hover:not(.is-disabled) { border-color: var(--accent); }
+button:disabled, .button.is-disabled { opacity: .45; cursor: default; }
+.button.is-disabled { pointer-events: none; }
+.danger { background: #5a2525; border-color: #a84d45; color: #ffe3de; font-weight: 700; }
+.danger:hover:not(:disabled) { background: #6f2d2b; border-color: #ffc1a8; }
 :focus-visible, .import:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
 .primary { background: var(--accent); color: #17281c; font-weight: 700; }
 .secondary { background: transparent; }
@@ -368,6 +371,7 @@ dialog label { display: block; margin: 1rem 0 .4rem; }
 }
 .pref-section h3 { margin: 0; font-size: .92rem; }
 .pref-section .empty { margin: 0; }
+.pref-section .empty.is-error { color: #ffc1a8; }
 dialog label.pref-check {
   display: flex; align-items: center; gap: .45rem; margin: 0; cursor: pointer;
 }
@@ -376,6 +380,10 @@ dialog.goto-modal { width: min(21rem, 92vw); }
 dialog.goto-modal form { margin-top: 0; gap: .55rem; }
 dialog.goto-modal label { margin: .35rem 0 0; }
 .goto-error { margin: 0; font-size: .82rem; color: #ffc1a8; }
+dialog.restore-confirm-modal { width: min(24rem, 92vw); }
+.restore-confirm-copy { margin: .85rem 0 .45rem; line-height: 1.48; font-size: .92rem; overflow-wrap: anywhere; }
+.restore-confirm-warning { margin: 0 0 1rem; font-size: .84rem; line-height: 1.42; color: #ffc1a8; }
+.restore-confirm-actions { justify-content: flex-end; }
 dialog.library-modal {
   width: min(58rem, 94vw); max-height: 86vh; padding: 1.15rem 1.25rem;
   overflow: hidden;

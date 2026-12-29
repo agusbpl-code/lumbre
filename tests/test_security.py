@@ -308,6 +308,46 @@ class SecurityAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             books.extract('size-bomb.epub', buf.getvalue())
 
+    def test_pdf_worker_rejects_control_chars_in_path(self):
+        client = books.PdfWorkerClient(binary_path=self.root / 'fake_worker', pool_size=1)
+        slot = client._slots[0]
+        try:
+            with patch.object(slot, 'ensure_proc', side_effect=AssertionError('worker must not be invoked')):
+                for bad_path in (
+                    '/tmp/book\nRENDER 1 800 rgb 0 /etc/passwd',
+                    '/tmp/book\r\nPING',
+                    '/tmp/book\x00.pdf',
+                    '/tmp/book\tname.pdf',
+                    '/tmp/book\x01name.pdf',
+                ):
+                    with self.subTest(bad_path=bad_path):
+                        self.assertIsNone(client.render(bad_path, 1, scale_to=800, fmt='rgb', crop=False))
+
+                # Symlink with clean name targeting a path with LF must also be rejected
+                target_with_lf = self.root / 'evil\nPING.pdf'
+                target_with_lf.write_bytes(b'%PDF-1.4\n')
+                clean_link = self.root / 'clean.pdf'
+                os.symlink(target_with_lf, clean_link)
+                self.assertIsNone(client.render(clean_link, 1, scale_to=800, fmt='rgb', crop=False))
+
+            # render_pdf_page() falls back cleanly to pdftoppm when worker rejects control chars
+            fake_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16
+            with (
+                patch.object(books.PDF_WORKER, 'available', return_value=True),
+                patch.object(books.PDF_WORKER._slots[0], 'ensure_proc', side_effect=AssertionError('worker must not be invoked')),
+                patch.object(books.PDF_WORKER._slots[1], 'ensure_proc', side_effect=AssertionError('worker must not be invoked')),
+                patch.object(books, 'command', return_value=fake_png) as mock_cmd,
+            ):
+                for name in ('inject\nPING.pdf', 'inject\r\nPING.pdf'):
+                    pdf_path = self.root / name
+                    pdf_path.write_bytes(b'%PDF-1.4\n')
+                    with self.subTest(fallback_name=name):
+                        out = books.render_pdf_page(pdf_path, 1, scale_to=800, fmt='rgb', crop=False)
+                        self.assertEqual(out, fake_png)
+                        self.assertEqual(mock_cmd.call_args[0][0][0], 'pdftoppm')
+        finally:
+            client.close()
+
 
 if __name__ == '__main__':
     unittest.main()

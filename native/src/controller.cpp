@@ -104,6 +104,13 @@ Controller::Controller(QObject *parent)
         m_readingTheme = savedTheme;
     m_readingFontSize = qBound(18, settings.value(QStringLiteral("readingFontSize"), 26).toInt(), 36);
     m_readingLineHeight = qBound(1.15, settings.value(QStringLiteral("readingLineHeight"), 1.35).toDouble(), 1.85);
+    const QString savedFontFamily = settings.value(QStringLiteral("readingFontFamily"), QStringLiteral("sans")).toString();
+    if (savedFontFamily == QStringLiteral("serif") || savedFontFamily == QStringLiteral("mono") || savedFontFamily == QStringLiteral("sans"))
+        m_readingFontFamily = savedFontFamily;
+    m_readingWidthCh = qBound(40, settings.value(QStringLiteral("readingWidthCh"), 64).toInt(), 120);
+    const QString savedAlign = settings.value(QStringLiteral("readingAlign"), QStringLiteral("left")).toString();
+    if (savedAlign == QStringLiteral("justify") || savedAlign == QStringLiteral("left"))
+        m_readingAlign = savedAlign;
 
     const QString root = QString::fromUtf8(LECTOR_ROOT);
     QString python = root + QStringLiteral("/.venv/bin/python");
@@ -2054,6 +2061,35 @@ void Controller::setReadingLineHeight(double height) {
     emit readingStyleChanged();
 }
 
+void Controller::setReadingFontFamily(const QString &family) {
+    const QString normalized = (family == QStringLiteral("serif") || family == QStringLiteral("mono"))
+        ? family : QStringLiteral("sans");
+    if (m_readingFontFamily == normalized)
+        return;
+    m_readingFontFamily = normalized;
+    readerSettings().setValue(QStringLiteral("readingFontFamily"), normalized);
+    emit readingStyleChanged();
+}
+
+void Controller::setReadingWidthCh(int widthCh) {
+    const int clamped = qBound(40, widthCh, 120);
+    if (m_readingWidthCh == clamped)
+        return;
+    m_readingWidthCh = clamped;
+    readerSettings().setValue(QStringLiteral("readingWidthCh"), clamped);
+    emit readingStyleChanged();
+}
+
+void Controller::setReadingAlign(const QString &align) {
+    const QString normalized = (align == QStringLiteral("justify"))
+        ? QStringLiteral("justify") : QStringLiteral("left");
+    if (m_readingAlign == normalized)
+        return;
+    m_readingAlign = normalized;
+    readerSettings().setValue(QStringLiteral("readingAlign"), normalized);
+    emit readingStyleChanged();
+}
+
 bool Controller::smartJump(const QString &referenceText) {
     const QString source = referenceText.trimmed().isEmpty() ? text() : referenceText.trimmed();
     if (source.isEmpty() || m_parts.isEmpty())
@@ -2322,6 +2358,10 @@ void Controller::restoreBackup(const QString &srcPath) {
     const QString localPath = parsed.isLocalFile() ? parsed.toLocalFile() : trimmed;
     if (localPath.isEmpty()) {
         setBackupState(false, true, tr("Indicá la ruta del archivo ZIP a restaurar."));
+        return;
+    }
+    if (!QFileInfo(localPath).isFile()) {
+        setBackupState(false, true, tr("La ruta indicada no es un archivo válido: %1.").arg(localPath));
         return;
     }
     QFile file(localPath);
@@ -2616,6 +2656,16 @@ void Controller::prefetchAdjacentPages(int currentPage) {
                 m_inflightPages.remove(cacheKey);
                 if (inserted) {
                     m_prefetchedPages.insert(target);
+                    constexpr int maxPrefetchedPages = 64;
+                    if (m_prefetchedPages.size() > maxPrefetchedPages) {
+                        const int cur = page();
+                        for (auto it = m_prefetchedPages.begin(); it != m_prefetchedPages.end(); ) {
+                            if (qAbs(*it - cur) > 16)
+                                it = m_prefetchedPages.erase(it);
+                            else
+                                ++it;
+                        }
+                    }
                     const int cur = page();
                     const bool isSpreadSibling = m_spreadMode
                         && ((cur >= 2 && cur % 2 == 0 && target == cur + 1)

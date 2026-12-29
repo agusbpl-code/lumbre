@@ -138,6 +138,14 @@ ApplicationWindow {
             win.rebuildCommandCache();
     }
 
+    function readingFontFamilyName(family) {
+        switch (family) {
+        case "serif": return "serif";
+        case "mono": return "monospace";
+        default: return "sans-serif";
+        }
+    }
+
     function statusLabel(mode) {
         switch (mode) {
         case "loading": return qsTr("Abriendo la biblioteca local…")
@@ -474,6 +482,14 @@ ApplicationWindow {
             { label: qsTr("Tema Oscuro"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("dark"); } },
             { label: qsTr("Tema Sepia"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("sepia"); } },
             { label: qsTr("Tema Papel"), hint: qsTr("Lectura"), kind: "action", run: function() { backend.setReadingTheme("paper"); } },
+            { label: qsTr("Fuente Sans"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingFontFamily("sans"); } },
+            { label: qsTr("Fuente Serif"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingFontFamily("serif"); } },
+            { label: qsTr("Fuente Mono"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingFontFamily("mono"); } },
+            { label: qsTr("Ancho 54ch"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingWidthCh(54); } },
+            { label: qsTr("Ancho 64ch"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingWidthCh(64); } },
+            { label: qsTr("Ancho 78ch"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingWidthCh(78); } },
+            { label: qsTr("Alineación Izquierda"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingAlign("left"); } },
+            { label: qsTr("Alineación Justificada"), hint: qsTr("Tipografía"), kind: "action", run: function() { backend.setReadingAlign("justify"); } },
             { label: qsTr("Alternar E-Ink"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleEinkMode(); } },
             { label: qsTr("Alternar Recorte"), hint: qsTr("Vista"), kind: "action", run: function() { backend.toggleAutocrop(); } },
             { label: backend.spreadMode ? qsTr("Desactivar doble página") : qsTr("Activar doble página"), hint: "S", kind: "action", run: function() { backend.spreadMode = !backend.spreadMode; } },
@@ -1192,17 +1208,19 @@ ApplicationWindow {
 
             ColumnLayout {
                 id: reading
+                objectName: "readingColumn"
                 readonly property real spreadGap: 12
                 readonly property real singleFrameWidth: (view.showingSpread && view.spreadRightPage > 0)
                                                          ? Math.max(100, (width - spreadGap) / 2)
                                                          : width
+                readonly property real maxTextWidth: Math.round(backend.readingWidthCh * 11.25)
                 x: (view.contentWidth - width) / 2
                 y: view.pageMargin
                 width: view.showingPdf
                        ? ((view.showingSpread && view.spreadRightPage > 0)
                           ? Math.min(1360, view.width - 2 * y) * view.zoom
                           : Math.min(760, view.width - 2 * y) * view.zoom)
-                       : Math.min(720, view.width - 2 * y)
+                       : Math.min(maxTextWidth, view.width - 2 * y)
                 spacing: 20
 
                 Label {
@@ -1212,6 +1230,8 @@ ApplicationWindow {
                     visible: !view.showingPdf
                     text: backend.text.length > 0 ? backend.text : qsTr("Preparando el libro de muestra…")
                     wrapMode: Text.Wrap
+                    horizontalAlignment: backend.readingAlign === "justify" ? Text.AlignJustify : Text.AlignLeft
+                    font.family: win.readingFontFamilyName(backend.readingFontFamily)
                     font.pixelSize: Math.round(backend.readingFontSize * view.zoom)
                     lineHeight: backend.readingLineHeight
                     color: backend.readingTheme === "sepia" ? "#3b2f1e"
@@ -2698,6 +2718,64 @@ ApplicationWindow {
                     snapMode: Slider.SnapAlways
                     value: backend.readingLineHeight
                     onMoved: backend.setReadingLineHeight(value)
+                }
+
+                Label { text: qsTr("Fuente de lectura") }
+
+                ComboBox {
+                    objectName: "readingFontFamilySelector"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Fuente de lectura")
+                    model: [
+                        { text: qsTr("Sans"), value: "sans" },
+                        { text: qsTr("Serif"), value: "serif" },
+                        { text: qsTr("Monoespaciada"), value: "mono" }
+                    ]
+                    textRole: "text"
+                    valueRole: "value"
+                    currentIndex: model.findIndex(option => option.value === backend.readingFontFamily)
+                    onActivated: backend.setReadingFontFamily(model[index].value)
+                }
+
+                Label { text: qsTr("Ancho de lectura (%1 ch)").arg(backend.readingWidthCh) }
+
+                ComboBox {
+                    objectName: "readingWidthSelector"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Ancho de lectura")
+                    model: [
+                        { text: qsTr("Estrecho (54 ch)"), value: 54 },
+                        { text: qsTr("Medio (64 ch)"), value: 64 },
+                        { text: qsTr("Amplio (78 ch)"), value: 78 }
+                    ]
+                    textRole: "text"
+                    valueRole: "value"
+                    currentIndex: {
+                        let best = 1;
+                        let diff = 999;
+                        for (let i = 0; i < model.length; ++i) {
+                            const d = Math.abs(model[i].value - backend.readingWidthCh);
+                            if (d < diff) { diff = d; best = i; }
+                        }
+                        return best;
+                    }
+                    onActivated: backend.setReadingWidthCh(model[index].value)
+                }
+
+                Label { text: qsTr("Alineación de lectura") }
+
+                ComboBox {
+                    objectName: "readingAlignSelector"
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Alineación de lectura")
+                    model: [
+                        { text: qsTr("Izquierda"), value: "left" },
+                        { text: qsTr("Justificado"), value: "justify" }
+                    ]
+                    textRole: "text"
+                    valueRole: "value"
+                    currentIndex: model.findIndex(option => option.value === backend.readingAlign)
+                    onActivated: backend.setReadingAlign(model[index].value)
                 }
 
                 Label { text: qsTr("Velocidad de lectura") }

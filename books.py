@@ -738,7 +738,12 @@ class PdfWorkerClient:
 
     def render(self, pdf_path, page, scale_to=1500, fmt='rgb', crop=False):
         norm_fmt = normalize_render_format(fmt)
-        path_str = str(Path(pdf_path).resolve())
+        raw_path = str(pdf_path)
+        if any(ord(c) < 32 for c in raw_path):
+            return None
+        path_str = str(Path(raw_path).resolve())
+        if any(ord(c) < 32 for c in path_str):
+            return None
         cmd = f'RENDER {int(page)} {int(scale_to)} {norm_fmt} {1 if crop else 0} {path_str}\n'.encode('utf-8')
         slot = self._acquire_slot()
         try:
