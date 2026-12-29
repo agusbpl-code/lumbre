@@ -233,7 +233,7 @@ def _cached_image_size(layout_dict):
 
 
 def render_size(data, page, book_id=None):
-    """Tamaño en píxeles de la página renderizada por pdftoppm a escala fija."""
+    """Tamaño en píxeles de la página renderizada a escala fija (worker C++ o pdftoppm)."""
     cache_id = _source_cache_id(data, book_id)
     cached_layout = DEFAULT_PAGE_CACHE.get_layout(cache_id, page, dpi=1500)
     img_sz = _cached_image_size(cached_layout)
@@ -242,12 +242,7 @@ def render_size(data, page, book_id=None):
     cached = DEFAULT_PAGE_CACHE.get_png(cache_id, page, dpi=1500)
     if cached is not None:
         return png_size(cached)
-    if isinstance(data, (str, Path)):
-        png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
-                       '-singlefile', '-png', str(data)])
-    else:
-        png = command(['pdftoppm', '-f', str(page), '-l', str(page), '-scale-to', '1500',
-                       '-singlefile', '-png', '-'], data)
+    png = render_pdf_page(data, page, scale_to=1500, fmt='rgb', crop=False)
     DEFAULT_PAGE_CACHE.put_png(cache_id, page, png, dpi=1500)
     return png_size(png)
 

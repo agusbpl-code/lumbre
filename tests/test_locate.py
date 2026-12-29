@@ -67,6 +67,8 @@ def build_two_pages_pdf():
 class LocateTests(unittest.TestCase):
     def setUp(self):
         self.pdf = build_two_pages_pdf()
+        # poppler-cpp truncates/rounds 612 * 1500 / 792 = 1159.09 -> 1159; pdftoppm rounds up -> 1160.
+        self.expected_width = 1159 if books.PDF_WORKER.available() else 1160
 
     def test_locate_each_fragment_on_two_pages(self):
         expected = {
@@ -81,7 +83,7 @@ class LocateTests(unittest.TestCase):
             self.assertAlmostEqual(loc['x'], ex, places=0, msg=text)
             self.assertAlmostEqual(loc['y'], ey, places=0, msg=text)
             self.assertAlmostEqual(loc['width'], ew, places=0, msg=text)
-            self.assertEqual(loc['imageWidth'], 1160)
+            self.assertEqual(loc['imageWidth'], self.expected_width)
             self.assertEqual(loc['imageHeight'], 1500)
 
     def test_repeated_page_same_fragment_same_rect(self):
@@ -110,8 +112,25 @@ class LocateTests(unittest.TestCase):
         self.assertAlmostEqual(loc['x'], 94.8, places=0)
         self.assertAlmostEqual(loc['y'], 110.5, places=0)
         self.assertAlmostEqual(loc['width'], 272.2, places=0)
-        self.assertEqual(loc['imageWidth'], 1160)
+        self.assertEqual(loc['imageWidth'], self.expected_width)
         self.assertEqual(loc['imageHeight'], 1500)
+
+    def test_render_size_delegates_to_render_pdf_page_on_cache_miss(self):
+        books.DEFAULT_PAGE_CACHE.clear()
+        book_id = 'test-render-size-delegate'
+        # Minimal valid 1159x1500 PNG header bytes for png_size()
+        fake_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' + (1159).to_bytes(4, 'big') + (1500).to_bytes(4, 'big')
+        try:
+            with mock.patch.object(books, 'render_pdf_page', return_value=fake_png) as render_spy:
+                sz = books.render_size(self.pdf, 1, book_id=book_id)
+            render_spy.assert_called_once_with(self.pdf, 1, scale_to=1500, fmt='rgb', crop=False)
+            self.assertEqual(sz, (1159, 1500))
+            # Subsequent call hits cache without calling render_pdf_page again
+            with mock.patch.object(books, 'render_pdf_page', side_effect=AssertionError('should hit cache')):
+                sz2 = books.render_size(self.pdf, 1, book_id=book_id)
+            self.assertEqual(sz2, (1159, 1500))
+        finally:
+            books.DEFAULT_PAGE_CACHE.clear()
 
     def test_locate_caches_words_and_layout_and_supports_path_source(self):
         books.DEFAULT_PAGE_CACHE.clear()
@@ -124,7 +143,7 @@ class LocateTests(unittest.TestCase):
             with mock.patch.object(books, 'command', wraps=books.command) as cmd_spy:
                 loc1 = fragment_location(pdf_path, 1, 'La primera frase.', book_id=book_id)
             self.assertIsNotNone(loc1)
-            self.assertEqual(loc1['imageWidth'], 1160)
+            self.assertEqual(loc1['imageWidth'], self.expected_width)
             self.assertEqual(loc1['imageHeight'], 1500)
             # Zero-copy: pdftotext receives the disk Path instead of '-' with stdin bytes
             bbox_calls = [c for c in cmd_spy.call_args_list if c.args and c.args[0][0] == 'pdftotext']
@@ -135,7 +154,7 @@ class LocateTests(unittest.TestCase):
             self.assertIsNotNone(books.DEFAULT_PAGE_CACHE.get_words(book_id, 1, dpi=1500))
             cached_layout = books.DEFAULT_PAGE_CACHE.get_layout(book_id, 1, dpi=1500)
             self.assertIsNotNone(cached_layout)
-            self.assertEqual(cached_layout['imageSize'], {'width': 1160, 'height': 1500})
+            self.assertEqual(cached_layout['imageSize'], {'width': self.expected_width, 'height': 1500})
 
             # Warm call: zero subprocesses and zero PDF worker calls
             with mock.patch.object(books, 'command', side_effect=AssertionError('should not invoke command')), \
@@ -145,7 +164,7 @@ class LocateTests(unittest.TestCase):
                 words = books.page_words(pdf_path, 1, book_id=book_id)
             self.assertIsNotNone(loc2)
             self.assertNotAlmostEqual(loc1['x'], loc2['x'])
-            self.assertEqual(sz, (1160, 1500))
+            self.assertEqual(sz, (self.expected_width, 1500))
             self.assertTrue(words['words'])
         finally:
             pdf_path.unlink(missing_ok=True)

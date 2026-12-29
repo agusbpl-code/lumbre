@@ -97,7 +97,11 @@ class Controller : public QObject {
     Q_PROPERTY(int readingFontSize READ readingFontSize NOTIFY readingStyleChanged)
     Q_PROPERTY(double readingLineHeight READ readingLineHeight NOTIFY readingStyleChanged)
     Q_PROPERTY(bool canJumpBack READ canJumpBack NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(bool canJumpForward READ canJumpForward NOTIFY jumpHistoryChanged)
     Q_PROPERTY(int jumpDepth READ jumpDepth NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY backupChanged)
+    Q_PROPERTY(bool backupBusy READ backupBusy NOTIFY backupChanged)
+    Q_PROPERTY(bool backupError READ backupError NOTIFY backupChanged)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY syncPanelChanged)
     Q_PROPERTY(QVariantList memoryResults READ memoryResults NOTIFY syncPanelChanged)
     Q_PROPERTY(QVariantMap readingStats READ readingStats NOTIFY syncPanelChanged)
@@ -171,7 +175,11 @@ public:
     int readingFontSize() const { return m_readingFontSize; }
     double readingLineHeight() const { return m_readingLineHeight; }
     bool canJumpBack() const { return !m_jumpStack.isEmpty(); }
+    bool canJumpForward() const { return !m_jumpForwardStack.isEmpty(); }
     int jumpDepth() const { return m_jumpStack.size(); }
+    QString backupStatus() const { return m_backupStatus; }
+    bool backupBusy() const { return m_backupBusy; }
+    bool backupError() const { return m_backupError; }
     QVariantList devices() const { return m_devices; }
     QVariantList memoryResults() const { return m_memoryResults; }
     QVariantMap readingStats() const { return m_readingStats; }
@@ -192,6 +200,9 @@ public:
     Q_INVOKABLE void setReadingLineHeight(double height);
     Q_INVOKABLE bool smartJump(const QString &referenceText = QString());
     Q_INVOKABLE void jumpBack();
+    Q_INVOKABLE void jumpForward();
+    Q_INVOKABLE void downloadBackup(const QString &destPath, bool includeBooks = false);
+    Q_INVOKABLE void restoreBackup(const QString &srcPath);
     Q_INVOKABLE void refreshSyncPanel();
     Q_INVOKABLE void sendCurrentBookToDevice(const QString &deviceId);
     Q_INVOKABLE void triggerSync();
@@ -297,6 +308,7 @@ signals:
     void spreadModeChanged();
     void readingStyleChanged();
     void jumpHistoryChanged();
+    void backupChanged();
     void syncPanelChanged();
     void askingChanged();
 
@@ -442,6 +454,10 @@ private:
     int m_readingFontSize = 26;
     double m_readingLineHeight = 1.35;
     QList<int> m_jumpStack;
+    QList<int> m_jumpForwardStack;
+    QString m_backupStatus;
+    bool m_backupBusy = false;
+    bool m_backupError = false;
     QVariantList m_devices;
     QVariantList m_memoryResults;
     QVariantMap m_readingStats;

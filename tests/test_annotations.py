@@ -177,11 +177,78 @@ class AnnotationsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             annotations.update_annotation(self.conn, book_id, created['id'], quote=['no'])
 
-        # If schema includes updated_at column, it gets populated and returned
-        self.conn.execute('ALTER TABLE annotations ADD COLUMN updated_at TEXT')
-        with_ts = annotations.update_annotation(self.conn, book_id, created['id'], note='con ts')
-        self.assertIn('updated_at', with_ts)
-        self.assertTrue(with_ts['updated_at'])
+        # updated_at exists by default, matches created_at on create, and advances on update
+        self.assertIn('updated_at', created)
+        self.assertEqual(created['updated_at'], created['created_at'])
+        self.assertIn('updated_at', updated)
+        self.assertGreater(updated['updated_at'], created['updated_at'])
+        self.assertGreater(bounded['updated_at'], updated['updated_at'])
+
+        listed = annotations.list_annotations(self.conn, book_id)
+        self.assertEqual(listed[0]['updated_at'], bounded['updated_at'])
+
+    def test_updated_at_schema_fresh_and_migration_backfill(self):
+        # Fresh DB created by init_schema has updated_at column.
+        cols = {row[1] for row in self.conn.execute('PRAGMA table_info(annotations)').fetchall()}
+        self.assertIn('updated_at', cols)
+
+        # Calling create -> list -> update returns and advances updated_at.
+        book_id = 'e' * 64
+        created = annotations.create_annotation(
+            self.conn, book_id, fragment_idx=0, page=1,
+            quote='Cita con timestamp.', note='inicial', color='yellow',
+        )
+        self.assertTrue(created['created_at'])
+        self.assertEqual(created['updated_at'], created['created_at'])
+
+        listed_before = annotations.list_annotations(self.conn, book_id)
+        self.assertEqual(listed_before[0]['updated_at'], created['created_at'])
+
+        updated = annotations.update_annotation(self.conn, book_id, created['id'], note='editada')
+        self.assertGreater(updated['updated_at'], created['updated_at'])
+
+        listed_after = annotations.list_annotations(self.conn, book_id)
+        self.assertEqual(listed_after[0]['updated_at'], updated['updated_at'])
+
+        # Existing DB without updated_at column is migrated and backfilled idempotently.
+        legacy_path = Path(self.tmpdir.name) / 'legacy.sqlite3'
+        legacy_conn = db_mod.get_connection(legacy_path)
+        try:
+            legacy_conn.execute(
+                'CREATE TABLE annotations ('
+                'id TEXT PRIMARY KEY, '
+                'book_id TEXT NOT NULL, '
+                'fragment_idx INTEGER NOT NULL, '
+                'page INTEGER, '
+                'quote TEXT NOT NULL, '
+                "note TEXT NOT NULL DEFAULT '', "
+                "color TEXT NOT NULL DEFAULT 'yellow', "
+                'rect_json TEXT, '
+                "source TEXT NOT NULL DEFAULT 'user', "
+                'created_at TEXT NOT NULL)'
+            )
+            legacy_conn.execute(
+                'INSERT INTO annotations '
+                '(id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ('legacy1', book_id, 0, 1, 'Cita vieja.', 'nota vieja', 'yellow', None, 'user', '2025-01-02T03:04:05+00:00'),
+            )
+            legacy_conn.commit()
+
+            db_mod.init_schema(legacy_conn)
+            db_mod.init_schema(legacy_conn)  # idempotent second run
+
+            migrated_cols = {row[1] for row in legacy_conn.execute('PRAGMA table_info(annotations)').fetchall()}
+            self.assertIn('updated_at', migrated_cols)
+
+            migrated_rows = annotations.list_annotations(legacy_conn, book_id)
+            self.assertEqual(len(migrated_rows), 1)
+            self.assertEqual(migrated_rows[0]['updated_at'], '2025-01-02T03:04:05+00:00')
+
+            after_edit = annotations.update_annotation(legacy_conn, book_id, 'legacy1', note='nota nueva')
+            self.assertGreater(after_edit['updated_at'], '2025-01-02T03:04:05+00:00')
+        finally:
+            db_mod.close_all(legacy_path)
 
 
 if __name__ == '__main__':

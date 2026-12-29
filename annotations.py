@@ -2,7 +2,7 @@
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from actions import normalize_color
 from books import fragment_location as book_fragment_location
@@ -46,22 +46,34 @@ def _row_to_dict(row):
         'rect': rect,
         'source': row['source'],
         'created_at': row['created_at'],
+        'updated_at': row['updated_at'] if 'updated_at' in row.keys() and row['updated_at'] is not None else row['created_at'],
     }
-    if 'updated_at' in row.keys():
-        item['updated_at'] = row['updated_at']
     return item
 
 
-def _has_updated_at_column(conn):
-    cols = conn.execute('PRAGMA table_info(annotations)').fetchall()
-    return any(col[1] == 'updated_at' for col in cols)
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec='microseconds')
+
+
+def _next_timestamp(prev_ts):
+    now_dt = datetime.now(timezone.utc)
+    if prev_ts:
+        try:
+            prev_dt = datetime.fromisoformat(prev_ts.replace('Z', '+00:00'))
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            if now_dt <= prev_dt:
+                now_dt = prev_dt + timedelta(microseconds=1)
+        except ValueError:
+            pass
+    return now_dt.isoformat(timespec='microseconds')
 
 
 def list_annotations(conn, book_id):
     """Return all annotations for a book ordered by page, fragment index, and creation time."""
     rows = conn.execute(
         '''
-        SELECT id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at
+        SELECT id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at, updated_at
         FROM annotations
         WHERE book_id = ?
         ORDER BY COALESCE(page, 0) ASC, fragment_idx ASC, created_at ASC
@@ -126,17 +138,18 @@ def create_annotation(
         rect_json = None
 
     annotation_id = uuid.uuid4().hex
-    created_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    created_at = _now_iso()
+    updated_at = created_at
     conn.execute(
         '''
-        INSERT INTO annotations (id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO annotations (id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''',
-        (annotation_id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at),
+        (annotation_id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at, updated_at),
     )
     row = conn.execute(
         '''
-        SELECT id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at
+        SELECT id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at, updated_at
         FROM annotations
         WHERE id = ?
         ''',
@@ -152,10 +165,7 @@ def update_annotation(conn, book_id, annotation_id, *, note=None, color=None, qu
     if not isinstance(annotation_id, str) or not annotation_id.strip():
         return None
 
-    has_updated_at = _has_updated_at_column(conn)
-    select_cols = 'id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at'
-    if has_updated_at:
-        select_cols += ', updated_at'
+    select_cols = 'id, book_id, fragment_idx, page, quote, note, color, rect_json, source, created_at, updated_at'
 
     existing = conn.execute(
         f'SELECT {select_cols} FROM annotations WHERE id = ? AND book_id = ?',
@@ -185,10 +195,10 @@ def update_annotation(conn, book_id, annotation_id, *, note=None, color=None, qu
         params.append(quote.strip()[:4000])
 
     if updates:
-        if has_updated_at:
-            updated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-            updates.append('updated_at = ?')
-            params.append(updated_at)
+        prev_ts = existing['updated_at'] or existing['created_at']
+        updated_at = _next_timestamp(prev_ts)
+        updates.append('updated_at = ?')
+        params.append(updated_at)
         params.extend((annotation_id, book_id))
         conn.execute(
             f"UPDATE annotations SET {', '.join(updates)} WHERE id = ? AND book_id = ?",

@@ -27,6 +27,7 @@ ApplicationWindow {
     property int visualEnd: 0
     property bool studyOpen: false
     property int studyTab: 0
+    property string notesFilter: "all"
     property string selectedNoteColor: "yellow"
     property string editingNoteId: ""
     property string editingNoteText: ""
@@ -232,6 +233,38 @@ ApplicationWindow {
         return value ? String(value).replace(/<\/?mark>/g, "") : "";
     }
 
+    function isBookmarkAnnotation(ann) {
+        return !!(ann && String(ann.source || "").toLowerCase() === "bookmark");
+    }
+
+    function filteredAnnotations(filterMode) {
+        const items = backend.annotations || [];
+        if (!filterMode || filterMode === "all")
+            return items;
+        const wantBookmarks = filterMode === "bookmarks";
+        const out = [];
+        for (let i = 0; i < items.length; ++i) {
+            const ann = items[i];
+            if (win.isBookmarkAnnotation(ann) === wantBookmarks)
+                out.push(ann);
+        }
+        return out;
+    }
+
+    function annotationFilterCounts() {
+        const items = backend.annotations || [];
+        let bookmarks = 0;
+        for (let i = 0; i < items.length; ++i) {
+            if (win.isBookmarkAnnotation(items[i]))
+                ++bookmarks;
+        }
+        return {
+            all: items.length,
+            highlights: items.length - bookmarks,
+            bookmarks: bookmarks
+        };
+    }
+
     function lastSevenDays() {
         const raw = (backend.readingStats && backend.readingStats.daily) ? backend.readingStats.daily : [];
         const slice = raw.length > 7 ? raw.slice(raw.length - 7) : raw;
@@ -419,6 +452,8 @@ ApplicationWindow {
             { label: qsTr("Enviar a Kindle"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("kindle"); } },
             { label: qsTr("Sincronizar"), hint: "Sync", kind: "action", run: function() { backend.triggerSync(); } },
             { label: qsTr("Smart Jump"), hint: "Ctrl+J", kind: "action", run: function() { backend.smartJump(); } },
+            { label: qsTr("Volver del salto"), hint: "Alt+←", kind: "action", run: function() { if (backend.canJumpBack) backend.jumpBack(); } },
+            { label: qsTr("Avanzar salto"), hint: "Alt+→", kind: "action", run: function() { if (backend.canJumpForward) backend.jumpForward(); } },
             { label: qsTr("Marcar página"), hint: "M", kind: "action", run: function() {
                 if (backend.size > 0) backend.addAnnotation(qsTr("Marcador · Pág. %1").arg(backend.page), "cyan");
             } },
@@ -546,6 +581,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+V"; enabled: !settingsDialog.opened; onActivated: backend.toggleConversation() }
     Shortcut { sequence: "Ctrl+J"; enabled: !settingsDialog.opened && backend.ready; onActivated: backend.smartJump() }
     Shortcut { sequence: "Alt+Left"; enabled: !settingsDialog.opened && backend.canJumpBack; onActivated: backend.jumpBack() }
+    Shortcut { sequence: "Alt+Right"; enabled: !settingsDialog.opened && backend.canJumpForward; onActivated: backend.jumpForward() }
 
     Shortcut { sequence: "H"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(-1, 0) }
     Shortcut { sequence: "J"; enabled: win.pdfNavigationEnabled && !win.visualMode; onActivated: view.pan(0, 1) }
@@ -1461,19 +1497,74 @@ ApplicationWindow {
                                 }
                             }
 
+                            RowLayout {
+                                id: notesFilterRow
+                                Layout.fillWidth: true
+                                spacing: 4
+                                readonly property var counts: win.annotationFilterCounts()
+
+                                Repeater {
+                                    model: [
+                                        { key: "all", name: "notesFilterAll", title: qsTr("Todas") },
+                                        { key: "highlights", name: "notesFilterHighlights", title: qsTr("Resaltados") },
+                                        { key: "bookmarks", name: "notesFilterBookmarks", title: qsTr("Marcadores") }
+                                    ]
+                                    delegate: AbstractButton {
+                                        id: filterChip
+                                        required property var modelData
+                                        objectName: modelData.name
+                                        readonly property bool selected: win.notesFilter === modelData.key
+                                        readonly property int itemCount: notesFilterRow.counts[modelData.key] || 0
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        Layout.preferredHeight: 28
+                                        implicitHeight: 28
+                                        leftPadding: 4
+                                        rightPadding: 4
+                                        topPadding: 2
+                                        bottomPadding: 2
+                                        text: modelData.title + " (" + itemCount + ")"
+                                        Accessible.name: text
+                                        Accessible.checked: selected
+                                        onClicked: win.notesFilter = modelData.key
+                                        background: Rectangle {
+                                            radius: 14
+                                            color: filterChip.selected
+                                                   ? theme.accent
+                                                   : (filterChip.hovered ? theme.colors.selection : "transparent")
+                                            border.width: 1
+                                            border.color: filterChip.selected ? theme.accent : theme.colors.selection
+                                        }
+                                        contentItem: Label {
+                                            text: filterChip.text
+                                            font.pixelSize: 11
+                                            font.bold: filterChip.selected
+                                            color: filterChip.selected ? theme.accentForeground : theme.foreground
+                                            horizontalAlignment: Text.AlignHCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+                            }
+
                             ListView {
                                 objectName: "notesList"
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 clip: true
                                 spacing: 6
-                                model: backend.annotations
+                                model: win.filteredAnnotations(win.notesFilter)
 
                                 Label {
                                     anchors.centerIn: parent
                                     width: parent.width - 16
                                     visible: parent.count === 0
-                                    text: qsTr("Todavía no hay notas en este libro.\nEscribí arriba o pedile al agente «subrayá esto».")
+                                    text: win.notesFilter === "bookmarks"
+                                          ? qsTr("No hay marcadores en este libro.")
+                                          : (win.notesFilter === "highlights"
+                                             ? qsTr("No hay resaltados ni notas en este libro.")
+                                             : qsTr("Todavía no hay notas en este libro.\nEscribí arriba o pedile al agente «subrayá esto»."))
                                     wrapMode: Text.Wrap
                                     horizontalAlignment: Text.AlignHCenter
                                     opacity: 0.65
@@ -2589,6 +2680,66 @@ ApplicationWindow {
                     wrapMode: Text.Wrap
                     text: qsTr("Al reproducir, Lumbre envía texto a Azure Speech y prepara el resto del libro, incluso en pausa. Requiere una clave y puede generar cargos.")
                 }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    height: 1
+                    color: theme.colors.selection
+                }
+
+                Label {
+                    text: qsTr("Respaldo y restauración")
+                    font.bold: true
+                }
+
+                TextField {
+                    id: backupPathInput
+                    objectName: "backupPathInput"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    placeholderText: qsTr("Ruta del archivo .zip (ej. ~/lumbre-backup.zip)")
+                    Accessible.name: qsTr("Ruta de respaldo ZIP")
+                }
+
+                CheckBox {
+                    id: backupIncludeBooks
+                    objectName: "backupIncludeBooks"
+                    text: qsTr("Incluir libros (PDF/EPUB)")
+                    checked: false
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Button {
+                        objectName: "downloadBackupBtn"
+                        Layout.fillWidth: true
+                        text: qsTr("Descargar respaldo")
+                        enabled: backend.ready && !backend.backupBusy
+                        onClicked: backend.downloadBackup(backupPathInput.text, backupIncludeBooks.checked)
+                    }
+
+                    Button {
+                        objectName: "restoreBackupBtn"
+                        Layout.fillWidth: true
+                        text: qsTr("Restaurar respaldo")
+                        enabled: backend.ready && !backend.backupBusy
+                        onClicked: backend.restoreBackup(backupPathInput.text)
+                    }
+                }
+
+                Label {
+                    objectName: "backupStatusLabel"
+                    visible: backend.backupStatus.length > 0
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: backend.backupStatus
+                    wrapMode: Text.Wrap
+                    font.pixelSize: 12
+                    color: backend.backupError ? (theme.colors.red || "#f7768e") : theme.accent
+                }
             }
         }
     }
@@ -3076,6 +3227,7 @@ ApplicationWindow {
                         { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
                         { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
                         { keys: "Alt+←", action: qsTr("Volver del último salto") },
+                        { keys: "Alt+→", action: qsTr("Avanzar en el historial de saltos") },
                         { keys: "[ / ]", action: qsTr("Bajar o subir la velocidad de lectura") },
                         { keys: "Ctrl+Shift+V", action: qsTr("Activar o desactivar la conversación por voz") },
                         { keys: "Ctrl+M", action: qsTr("Escuchar desde la barra") },

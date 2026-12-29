@@ -66,6 +66,160 @@ class NotebooksAndOpdsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 notebooks_mod.safe_notebook_name(bad)
 
+    def test_sync_annotations_managed_section_dedup_and_preserves_prose(self):
+        title = 'Mi Libro Demo'
+        filename = notebooks_mod.notebook_filename_for_title(title)
+        target = self.nb_dir / filename
+
+        def _ann(idx, page, quote, note='', color='yellow'):
+            return {
+                'id': f'ann-{idx}',
+                'fragment_idx': idx,
+                'page': page,
+                'quote': quote,
+                'note': note,
+                'color': color,
+                'source': 'user',
+                'created_at': f'2026-12-29T10:00:0{idx}+00:00',
+            }
+
+        # Add 3 highlights one by one (previously caused O(N^2) duplication).
+        anns = [_ann(0, 1, 'Primera cita destacada.', 'nota uno')]
+        r1 = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r1, {'name': filename, 'status': 'added'})
+
+        anns.append(_ann(1, 2, 'Segunda cita destacada.', 'nota dos', color='cyan'))
+        r2 = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r2, {'name': filename, 'status': 'updated'})
+
+        anns.append(_ann(2, 3, 'Tercera cita destacada.', 'nota tres', color='green'))
+        r3 = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r3, {'name': filename, 'status': 'updated'})
+
+        # Unchanged sync is a no-op.
+        r_same = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r_same, {'name': filename, 'status': 'unchanged'})
+
+        # Insert custom frontmatter and freeform user prose outside the managed markers.
+        current = target.read_text(encoding='utf-8')
+        start_pos = current.index(notebooks_mod.ANNOTATIONS_START_MARKER)
+        end_pos = current.index(notebooks_mod.ANNOTATIONS_END_MARKER) + len(notebooks_mod.ANNOTATIONS_END_MARKER)
+        with_prose = (
+            '---\ntitle: "Mi Libro Demo"\ncustom_tag: personal\n---\n\n'
+            '## Mis reflexiones previas\n\nTexto libre antes.\n\n'
+            f'{current[start_pos:end_pos]}\n\n'
+            '## Conclusión personal\n\nTexto libre después.\n'
+        )
+        target.write_text(with_prose, encoding='utf-8')
+
+        # Edit 1 note.
+        anns[1]['note'] = 'nota dos editada'
+        r_edit = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r_edit, {'name': filename, 'status': 'updated'})
+
+        # Delete 1 annotation.
+        anns.pop(0)
+        r_del = notebooks_mod.sync_annotations_to_notebook(self.nb_dir, title, anns)
+        self.assertEqual(r_del, {'name': filename, 'status': 'updated'})
+
+        final = target.read_text(encoding='utf-8')
+        # Exactly 1 managed block.
+        self.assertEqual(final.count(notebooks_mod.ANNOTATIONS_START_MARKER), 1)
+        self.assertEqual(final.count(notebooks_mod.ANNOTATIONS_END_MARKER), 1)
+        # Deleted quote removed; remaining quotes appear exactly once; edited note applied.
+        self.assertNotIn('Primera cita destacada.', final)
+        self.assertNotIn('nota dos\n', final)
+        self.assertEqual(final.count('Segunda cita destacada.'), 1)
+        self.assertEqual(final.count('nota dos editada'), 1)
+        self.assertEqual(final.count('Tercera cita destacada.'), 1)
+        self.assertEqual(final.count('nota tres'), 1)
+        # Freeform prose & custom frontmatter preserved verbatim.
+        self.assertIn('custom_tag: personal', final)
+        self.assertIn('## Mis reflexiones previas\n\nTexto libre antes.', final)
+        self.assertIn('## Conclusión personal\n\nTexto libre después.', final)
+        # No temp files left behind.
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_sync_annotations_migrates_legacy_file_without_markers(self):
+        title = 'Libro Legado'
+        filename = notebooks_mod.notebook_filename_for_title(title)
+        self.nb_dir.mkdir(parents=True, exist_ok=True)
+        target = self.nb_dir / filename
+
+        # Legacy file with user prose plus two duplicated generated blocks and no markers.
+        legacy_text = (
+            '---\n'
+            'title: "Libro Legado"\n'
+            'tags: [lumbre, lectura]\n'
+            '---\n\n'
+            '## Notas del lector\n\n'
+            'Prosa libre que debe sobrevivir.\n\n'
+            '---\n\n'
+            '# Libro Legado\n\n'
+            '## Página 1\n\n'
+            '> Cita antigua.\n\n'
+            '*`#0` · Amarillo #amarillo*\n\n'
+            '---\n\n'
+            '# Libro Legado\n\n'
+            '## Página 1\n\n'
+            '> Cita antigua.\n\n'
+            '*`#0` · Amarillo #amarillo*\n\n'
+            '## Página 2\n\n'
+            '> Cita vigente.\n\n'
+            '*`#1` · Cian #cian*\n'
+        )
+        target.write_text(legacy_text, encoding='utf-8')
+
+        res = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir,
+            title,
+            [{
+                'id': 'a1',
+                'fragment_idx': 1,
+                'page': 2,
+                'quote': 'Cita vigente.',
+                'note': 'actual',
+                'color': 'cyan',
+                'source': 'user',
+                'created_at': '2026-12-29T10:00:00+00:00',
+            }],
+        )
+        self.assertEqual(res, {'name': filename, 'status': 'updated'})
+
+        migrated = target.read_text(encoding='utf-8')
+        self.assertEqual(migrated.count(notebooks_mod.ANNOTATIONS_START_MARKER), 1)
+        self.assertEqual(migrated.count(notebooks_mod.ANNOTATIONS_END_MARKER), 1)
+        self.assertIn('Prosa libre que debe sobrevivir.', migrated)
+        self.assertNotIn('Cita antigua.', migrated)
+        self.assertEqual(migrated.count('Cita vigente.'), 1)
+        self.assertEqual(migrated.count('# Libro Legado'), 1)
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
+        # Pure freeform file without legacy blocks appends managed section cleanly.
+        freeform_title = 'Notas Libres'
+        freeform_file = self.nb_dir / notebooks_mod.notebook_filename_for_title(freeform_title)
+        freeform_file.write_text('# Apuntes propios\n\nTexto manual.\n', encoding='utf-8')
+        res_free = notebooks_mod.sync_annotations_to_notebook(
+            self.nb_dir,
+            freeform_title,
+            [{
+                'id': 'f1',
+                'fragment_idx': 0,
+                'page': 1,
+                'quote': 'Cita añadida.',
+                'note': '',
+                'color': 'yellow',
+                'source': 'user',
+                'created_at': '2026-12-29T11:00:00+00:00',
+            }],
+        )
+        self.assertEqual(res_free['status'], 'updated')
+        freeform_after = freeform_file.read_text(encoding='utf-8')
+        self.assertIn('# Apuntes propios\n\nTexto manual.', freeform_after)
+        self.assertEqual(freeform_after.count(notebooks_mod.ANNOTATIONS_START_MARKER), 1)
+        self.assertEqual(freeform_after.count('Cita añadida.'), 1)
+        self.assertEqual([p.name for p in self.nb_dir.iterdir() if p.name.endswith('.tmp')], [])
+
     def test_stats_dedup_streak_and_device_queue(self):
         now = int(time.time())
         payload = {

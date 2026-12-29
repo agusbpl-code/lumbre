@@ -15,12 +15,14 @@
 #include <errno.h>
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SOCKET_TIMEOUT_SEC 8
@@ -85,20 +87,101 @@ static int is_valid_book_id(const char *book_id) {
     return 1;
 }
 
+static int is_valid_item_id(const char *item_id) {
+    if (!item_id || item_id[0] == '\0') return 0;
+    size_t len = 0;
+    for (const char *p = item_id; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (++len > 64) return 0;
+        if (!(isalnum(c) || c == '-' || c == '_')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_valid_queue_status(const char *status) {
+    if (!status) return 0;
+    return strcmp(status, "delivered") == 0 ||
+           strcmp(status, "downloaded") == 0 ||
+           strcmp(status, "failed") == 0 ||
+           strcmp(status, "cancelled") == 0;
+}
+
+static int is_valid_iso_ts(const char *ts) {
+    if (!ts || ts[0] == '\0') return 0;
+    size_t len = strlen(ts);
+    if (len > 32) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)ts[i];
+        if (!(isdigit(c) || c == '-' || c == ':' || c == 'T' || c == 'Z' || c == '+' || c == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int format_utc_now(char *buf, size_t cap) {
+    if (!buf || cap < 21) return -1;
+    time_t now = time(NULL);
+    if (now == (time_t)-1) return -1;
+    struct tm *tm_utc = gmtime(&now);
+    if (!tm_utc) return -1;
+    return strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", tm_utc) == 20 ? 0 : -1;
+}
+
 static int build_eink_page_path(char *buf, size_t cap, const char *book_id, int page, int scale) {
     if (!buf || cap == 0 || !is_valid_book_id(book_id) || page < 1 || scale < 200) return -1;
     int n = snprintf(buf, cap, "/books/%s/page/%d?format=eink&crop=1&scale=%d", book_id, page, scale);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
-static int build_sync_body(char *buf, size_t cap, const char *book_id, int page) {
-    if (!buf || cap == 0 || !is_valid_book_id(book_id) || page < 0) return -1;
+static int build_pull_path(char *buf, size_t cap, const char *book_id) {
+    if (!buf || cap == 0 || !is_valid_book_id(book_id)) return -1;
+    int n = snprintf(buf, cap, "/api/sync/state?book_id=%s", book_id);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int build_sync_body(
+    char *buf,
+    size_t cap,
+    const char *book_id,
+    int page,
+    int position,
+    const char *updated_at
+) {
+    if (!buf || cap == 0 || !is_valid_book_id(book_id) || page < 0 || position < 0) return -1;
+    char ts_buf[32];
+    const char *ts = updated_at;
+    if (!ts || ts[0] == '\0') {
+        if (format_utc_now(ts_buf, sizeof(ts_buf)) != 0) return -1;
+        ts = ts_buf;
+    } else if (!is_valid_iso_ts(ts)) {
+        return -1;
+    }
     int n = snprintf(
         buf,
         cap,
-        "{\"book_id\":\"%s\",\"device_id\":\"kindle\",\"position\":0,\"page\":%d}",
+        "{\"book_id\":\"%s\",\"device_id\":\"kindle\",\"position\":%d,\"page\":%d,\"updated_at\":\"%s\"}",
         book_id,
-        page
+        position,
+        page,
+        ts
+    );
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+static int build_ack_body(char *buf, size_t cap, const char *item_id, const char *status) {
+    if (!buf || cap == 0 || !is_valid_item_id(item_id) || !is_valid_queue_status(status)) {
+        return -1;
+    }
+    int n = snprintf(
+        buf,
+        cap,
+        "{\"item_id\":\"%s\",\"status\":\"%s\"}",
+        item_id,
+        status
     );
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
@@ -227,7 +310,11 @@ static int http_exchange(
             fd = -1;
             continue;
         }
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
+            int nodelay = 1;
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            break;
+        }
         close(fd);
         fd = -1;
     }
@@ -361,11 +448,49 @@ static int run_selftest(void) {
     char tiny[16];
     if (build_eink_page_path(tiny, sizeof(tiny), "demo", 5, 800) == 0) return 24;
 
-    char sync_body[128];
-    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 5) <= 0) return 25;
-    if (strcmp(sync_body, "{\"book_id\":\"demo\",\"device_id\":\"kindle\",\"position\":0,\"page\":5}") != 0) return 26;
-    if (build_sync_body(sync_body, sizeof(sync_body), "bad\"id", 5) >= 0) return 27;
-    if (build_sync_body(tiny, sizeof(tiny), "demo", 5) >= 0) return 28;
+    char sync_body[256];
+    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 5, 42, "2026-12-29T12:34:56Z") <= 0) return 25;
+    if (strcmp(sync_body, "{\"book_id\":\"demo\",\"device_id\":\"kindle\",\"position\":42,\"page\":5,\"updated_at\":\"2026-12-29T12:34:56Z\"}") != 0) return 26;
+    if (build_sync_body(sync_body, sizeof(sync_body), "bad\"id", 5, 0, "2026-12-29T12:34:56Z") >= 0) return 27;
+    if (build_sync_body(tiny, sizeof(tiny), "demo", 5, 0, "2026-12-29T12:34:56Z") >= 0) return 28;
+    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 5, -1, "2026-12-29T12:34:56Z") >= 0) return 38;
+    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 5, 0, "bad\"ts") >= 0) return 39;
+    if (build_sync_body(sync_body, sizeof(sync_body), "demo", 3, 0, NULL) <= 0) return 40;
+    if (strstr(sync_body, "\"position\":0,\"page\":3,\"updated_at\":\"") == NULL) return 41;
+    if (strstr(sync_body, "Z\"}") == NULL) return 42;
+
+    if (build_pull_path(path, sizeof(path), "demo") != 0) return 43;
+    if (strcmp(path, "/api/sync/state?book_id=demo") != 0) return 44;
+    if (build_pull_path(path, sizeof(path), "../bad") == 0) return 45;
+
+    if (!is_valid_item_id("0123456789abcdef0123456789abcdef")) return 46;
+    if (!is_valid_item_id("item_01-ok")) return 47;
+    if (is_valid_item_id("") || is_valid_item_id("a\"b") || is_valid_item_id("a/b") ||
+        is_valid_item_id("a b") || is_valid_item_id("a.b")) {
+        return 48;
+    }
+    char over64[66];
+    memset(over64, 'a', 65);
+    over64[65] = '\0';
+    if (is_valid_item_id(over64)) return 49;
+    over64[64] = '\0';
+    if (!is_valid_item_id(over64)) return 50;
+
+    if (!is_valid_queue_status("delivered") || !is_valid_queue_status("downloaded") ||
+        !is_valid_queue_status("failed") || !is_valid_queue_status("cancelled")) {
+        return 51;
+    }
+    if (is_valid_queue_status("") || is_valid_queue_status("pending") ||
+        is_valid_queue_status("unknown") || is_valid_queue_status("delivered\"")) {
+        return 52;
+    }
+
+    char ack_body[128];
+    if (build_ack_body(ack_body, sizeof(ack_body), "0123456789abcdef0123456789abcdef", "downloaded") <= 0) return 53;
+    if (strcmp(ack_body, "{\"item_id\":\"0123456789abcdef0123456789abcdef\",\"status\":\"downloaded\"}") != 0) return 54;
+    if (build_ack_body(ack_body, sizeof(ack_body), "bad/id", "downloaded") >= 0) return 55;
+    if (build_ack_body(ack_body, sizeof(ack_body), "abc123", "pending") >= 0) return 56;
+    if (build_ack_body(tiny, sizeof(tiny), "abc123", "delivered") >= 0) return 57;
 
     char req[1024];
     int n = build_http_request(req, sizeof(req), "POST", "/api/sync/state", &hub, "{\"book_id\":\"demo\",\"page\":5}");
@@ -408,7 +533,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Uso:\n");
         fprintf(stderr, "  %s --selftest\n", argv[0]);
         fprintf(stderr, "  %s <http://hub:8788> status|queue\n", argv[0]);
-        fprintf(stderr, "  %s <http://hub:8788> sync <book_id> <page>\n", argv[0]);
+        fprintf(stderr, "  %s <http://hub:8788> pull <book_id>\n", argv[0]);
+        fprintf(stderr, "  %s <http://hub:8788> ack <item_id> <delivered|downloaded|failed|cancelled>\n", argv[0]);
+        fprintf(stderr, "  %s <http://hub:8788> sync <book_id> <page> [position]\n", argv[0]);
         fprintf(stderr, "  %s <http://hub:8788> page <book_id> <page> [scale] [out_file]\n", argv[0]);
         return 2;
     }
@@ -425,14 +552,35 @@ int main(int argc, char **argv) {
     if (strcmp(argv[2], "queue") == 0) {
         return http_exchange(&hub, "GET", "/api/devices/kindle/queue?status=pending", NULL, NULL) == 0 ? 0 : 1;
     }
+    if (strcmp(argv[2], "pull") == 0 && argc >= 4) {
+        char path[256];
+        if (build_pull_path(path, sizeof(path), argv[3]) != 0) {
+            fprintf(stderr, "book_id inválido: %s\n", argv[3]);
+            return 2;
+        }
+        return http_exchange(&hub, "GET", path, NULL, NULL) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[2], "ack") == 0 && argc >= 5) {
+        char body[256];
+        if (build_ack_body(body, sizeof(body), argv[3], argv[4]) < 0) {
+            fprintf(stderr, "item_id o status inválido: %s %s\n", argv[3], argv[4]);
+            return 2;
+        }
+        return http_exchange(&hub, "POST", "/api/devices/kindle/queue", body, NULL) == 0 ? 0 : 1;
+    }
     if (strcmp(argv[2], "sync") == 0 && argc >= 5) {
         long page = 0;
+        long position = 0;
         if (parse_strict_long(argv[4], 0, INT_MAX, &page) != 0) {
             fprintf(stderr, "Página inválida: %s\n", argv[4]);
             return 2;
         }
+        if (argc >= 6 && parse_strict_long(argv[5], 0, INT_MAX, &position) != 0) {
+            fprintf(stderr, "Posición inválida: %s\n", argv[5]);
+            return 2;
+        }
         char body[256];
-        if (build_sync_body(body, sizeof(body), argv[3], (int)page) < 0) {
+        if (build_sync_body(body, sizeof(body), argv[3], (int)page, (int)position, NULL) < 0) {
             fprintf(stderr, "book_id inválido o payload excede límite: %s\n", argv[3]);
             return 2;
         }

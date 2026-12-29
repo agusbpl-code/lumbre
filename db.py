@@ -168,8 +168,13 @@ def init_schema(conn):
         "color TEXT NOT NULL DEFAULT 'yellow', "
         'rect_json TEXT, '
         "source TEXT NOT NULL DEFAULT 'user', "
-        'created_at TEXT NOT NULL)'
+        'created_at TEXT NOT NULL, '
+        'updated_at TEXT)'
     )
+    ann_columns = {row[1] for row in conn.execute('PRAGMA table_info(annotations)').fetchall()}
+    if 'updated_at' not in ann_columns:
+        conn.execute('ALTER TABLE annotations ADD COLUMN updated_at TEXT')
+    conn.execute('UPDATE annotations SET updated_at = created_at WHERE updated_at IS NULL')
     conn.execute(
         'CREATE INDEX IF NOT EXISTS idx_annotations_book_page_frag '
         'ON annotations (book_id, page, fragment_idx)'

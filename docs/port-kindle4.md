@@ -52,3 +52,21 @@ Para validar el prototipo en Linux de escritorio sin hardware Kindle:
 gcc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lumbre_kindle
 /tmp/lumbre_kindle --selftest
 ```
+
+### Ejemplos de uso CLI
+
+```bash
+# Estado del hub y cola pendiente de Kindle
+./lumbre_kindle http://192.168.1.10:8788 status
+./lumbre_kindle http://192.168.1.10:8788 queue
+
+# Confirmar un ítem de la cola (delivered | downloaded | failed | cancelled)
+./lumbre_kindle http://192.168.1.10:8788 ack 0123456789abcdef0123456789abcdef downloaded
+
+# Consultar y sincronizar progreso de lectura (LWW con timestamp UTC RFC3339)
+./lumbre_kindle http://192.168.1.10:8788 pull <book_id>
+./lumbre_kindle http://192.168.1.10:8788 sync <book_id> <page> [position]
+
+# Descargar una página E-Ink 4-bit recortada
+./lumbre_kindle http://192.168.1.10:8788 page <book_id> 5 800 /tmp/p5.png
+```

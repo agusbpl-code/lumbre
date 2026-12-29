@@ -15,9 +15,14 @@ from typing import Any
 
 import annotations as annotation_store
 
+ANNOTATIONS_START_MARKER = '<!-- lumbre:annotations:start -->'
+ANNOTATIONS_END_MARKER = '<!-- lumbre:annotations:end -->'
+
 _FRONTMATTER_RE = re.compile(r'\A(---\r?\n.*?\r?\n---\r?\n?)', re.DOTALL)
 _SEPARATOR_RE = re.compile(r'\r?\n---\r?\n')
 _SLUG_RE = re.compile(r'[^a-zA-Z0-9_-]+')
+_LEGACY_SUBHEADING_RE = re.compile(r'^(?:## (?:Página \d+|Notas generales)|_Sin anotaciones todavía\._)$')
+_LEGACY_META_RE = re.compile(r'^\*`#\d+` · .+\*$')
 
 
 def notebooks_root(data_dir: Path | str, library_dir: Path | str | None = None) -> Path:
@@ -184,13 +189,98 @@ def notebook_filename_for_title(book_title: str) -> str:
     return f'{slug}.md'
 
 
+def _normalize_book_title(book_title: str) -> str:
+    raw_title = book_title if isinstance(book_title, str) else ''
+    return re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]+', ' ', raw_title)).strip() or 'Sin título'
+
+
+def _managed_annotations_block(rendered_body: str) -> str:
+    body = (rendered_body or '').strip()
+    if body:
+        return f'{ANNOTATIONS_START_MARKER}\n{body}\n{ANNOTATIONS_END_MARKER}'
+    return f'{ANNOTATIONS_START_MARKER}\n{ANNOTATIONS_END_MARKER}'
+
+
+def _is_legacy_generated_block(entry: str, normalized_title: str) -> bool:
+    lines = [line.strip() for line in (entry or '').strip().splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != f'# {normalized_title}':
+        return False
+    if not _LEGACY_SUBHEADING_RE.match(lines[1]):
+        return False
+    for line in lines[2:]:
+        if (
+            _LEGACY_SUBHEADING_RE.match(line)
+            or line.startswith('>')
+            or line.startswith('**Nota:**')
+            or _LEGACY_META_RE.match(line)
+        ):
+            continue
+        return False
+    return True
+
+
+def _apply_managed_annotations(local_text: str, book_title: str, managed_block: str) -> str:
+    """Replace only the managed annotations section, preserving all user prose outside markers."""
+    start_idx = local_text.find(ANNOTATIONS_START_MARKER)
+    if start_idx != -1:
+        end_idx = local_text.find(ANNOTATIONS_END_MARKER, start_idx + len(ANNOTATIONS_START_MARKER))
+        if end_idx != -1:
+            end_after = end_idx + len(ANNOTATIONS_END_MARKER)
+            return f'{local_text[:start_idx]}{managed_block}{local_text[end_after:]}'
+
+    # Initial migration: file has no managed markers yet.
+    local_fm, local_body = split_frontmatter(local_text)
+    normalized_title = _normalize_book_title(book_title)
+    entries = _split_entries(local_body)
+    has_legacy = any(_is_legacy_generated_block(entry, normalized_title) for entry in entries)
+
+    if has_legacy:
+        kept_entries = [entry for entry in entries if not _is_legacy_generated_block(entry, normalized_title)]
+        parts: list[str] = []
+        if kept_entries:
+            parts.append('\n\n---\n\n'.join(kept_entries))
+        parts.append(managed_block)
+        body = '\n\n'.join(parts)
+        if local_fm:
+            fm = local_fm if local_fm.endswith('\n') else f'{local_fm}\n'
+            return f'{fm}\n{body}\n'
+        return f'{body}\n'
+
+    # Pure freeform notebook: preserve existing content verbatim and append managed block once.
+    if not local_text:
+        return f'{managed_block}\n'
+    prefix = local_text.rstrip('\n')
+    if not prefix:
+        return f'{local_text}{managed_block}\n'
+    return f'{prefix}\n\n{managed_block}\n'
+
+
 def sync_annotations_to_notebook(
     nb_dir: Path | str,
     book_title: str,
     annotations_list: list[dict[str, Any]],
 ) -> dict[str, str]:
-    """Export annotations for a book and merge them idempotently into `<slug>.md`."""
+    """Export annotations into an idempotent marker-delimited section in `<slug>.md`."""
     filename = notebook_filename_for_title(book_title)
+    safe_name = safe_notebook_name(filename)
+    root = Path(nb_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / safe_name
+
     rendered = annotation_store.export_markdown(book_title, annotations_list)
-    outcome = sync_notebook_content(nb_dir, filename, rendered)
-    return {'name': filename, 'status': outcome}
+    rendered_fm, rendered_body = split_frontmatter(rendered)
+    managed_block = _managed_annotations_block(rendered_body)
+
+    if not target.exists():
+        fm = rendered_fm if (not rendered_fm or rendered_fm.endswith('\n')) else f'{rendered_fm}\n'
+        content = f'{fm}\n{managed_block}\n' if fm else f'{managed_block}\n'
+        _atomic_write_text(target, content)
+        return {'name': safe_name, 'status': 'added'}
+
+    local_text = target.read_text(encoding='utf-8')
+    updated_text = _apply_managed_annotations(local_text, book_title, managed_block)
+    if updated_text == local_text:
+        return {'name': safe_name, 'status': 'unchanged'}
+
+    _atomic_write_text(target, updated_text)
+    return {'name': safe_name, 'status': 'updated'}

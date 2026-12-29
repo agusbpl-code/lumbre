@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -592,6 +593,7 @@ void Controller::openBook(const QString &id) {
     if (m_pageImageCache)
         m_pageImageCache->clear();
     m_jumpStack.clear();
+    m_jumpForwardStack.clear();
     emit jumpHistoryChanged();
     if (!m_annotations.isEmpty()) {
         m_annotations.clear();
@@ -2058,6 +2060,19 @@ bool Controller::smartJump(const QString &referenceText) {
         return false;
 
     int targetPos = -1;
+    const auto firstPartForPage = [this](int targetPage) -> int {
+        int fallback = -1;
+        for (int i = 0; i < m_parts.size(); ++i) {
+            const int partPage = m_parts[i].toMap().value(QStringLiteral("page")).toInt();
+            const int normalized = partPage > 0 ? partPage : 1;
+            if (normalized == targetPage)
+                return i;
+            if (fallback < 0 && normalized > targetPage)
+                fallback = i;
+        }
+        return fallback;
+    };
+
     static const QRegularExpression pageRefRe(
         QStringLiteral("(?:p[aá]g(?:ina)?\\.?\\s*)(\\d{1,5})"),
         QRegularExpression::CaseInsensitiveOption);
@@ -2065,29 +2080,133 @@ bool Controller::smartJump(const QString &referenceText) {
     if (pm.hasMatch()) {
         const int targetPage = pm.captured(1).toInt();
         if (targetPage >= 1 && targetPage <= m_pages && targetPage != page()) {
-            for (int i = 0; i < m_parts.size(); ++i) {
-                if (m_parts[i].toMap().value(QStringLiteral("page")).toInt() == targetPage) {
-                    targetPos = i;
-                    break;
+            const int idx = firstPartForPage(targetPage);
+            if (idx >= 0)
+                targetPos = idx;
+        }
+    }
+
+    if (targetPos < 0 && !m_toc.isEmpty()) {
+        static const QRegularExpression chapterRefRe(
+            QStringLiteral("\\bcap[ií]tulo\\s+(\\d{1,4})\\b"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch cm = chapterRefRe.match(source);
+        if (cm.hasMatch()) {
+            const int chapterNum = cm.captured(1).toInt();
+            int chapterPage = -1;
+            const QRegularExpression explicitTitleRe(
+                QStringLiteral("(?:\\bcap[ií]tulo\\s+%1\\b|^\\s*%1(?:[.\\s:\\x{2013}\\x{2014}-]|$))").arg(chapterNum),
+                QRegularExpression::CaseInsensitiveOption);
+            for (const QVariant &entryVar : m_toc) {
+                const QVariantMap entry = entryVar.toMap();
+                const QString entryTitle = entry.value(QStringLiteral("title")).toString();
+                if (explicitTitleRe.match(entryTitle).hasMatch()) {
+                    const int p = entry.value(QStringLiteral("page")).toInt();
+                    if (p > 0) {
+                        chapterPage = p;
+                        break;
+                    }
                 }
+            }
+            if (chapterPage < 0 && chapterNum >= 1 && chapterNum <= m_toc.size()) {
+                const int p = m_toc.at(chapterNum - 1).toMap().value(QStringLiteral("page")).toInt();
+                if (p > 0)
+                    chapterPage = p;
+            }
+            if (chapterPage > 0) {
+                const int idx = firstPartForPage(chapterPage);
+                if (idx >= 0 && idx != m_position)
+                    targetPos = idx;
             }
         }
     }
 
     if (targetPos < 0) {
-        static const QRegularExpression entityRe(
-            QStringLiteral("((?:fig(?:ura)?|tabla|ec(?:uaci[oó]n)?|eq)\\.?\\s*\\(?\\d+\\)?|\\[\\d+\\])"),
+        static const QRegularExpression figRe(
+            QStringLiteral("\\bfig(?:ura)?\\.?\\s*(\\d+)\\b"),
             QRegularExpression::CaseInsensitiveOption);
-        const QRegularExpressionMatch em = entityRe.match(source);
-        if (em.hasMatch()) {
-            const QString needle = em.captured(1).simplified();
-            for (int i = 0; i < m_parts.size(); ++i) {
+        static const QRegularExpression tableRe(
+            QStringLiteral("\\btabla\\.?\\s*(\\d+)\\b"),
+            QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression eqRe(
+            QStringLiteral("\\b(?:ec(?:uaci[oó]n)?|eq)\\.?\\s*\\(?(\\d+)\\)?(?!\\d)"),
+            QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression citeRe(QStringLiteral("\\[\\s*(\\d+)\\s*\\]"));
+
+        const QRegularExpressionMatch fm = figRe.match(source);
+        const QRegularExpressionMatch tm = tableRe.match(source);
+        const QRegularExpressionMatch eqm = eqRe.match(source);
+        const QRegularExpressionMatch cim = citeRe.match(source);
+
+        QRegularExpression matchRe;
+        QRegularExpression defRe;
+        bool isNumericCitation = false;
+
+        int bestSourcePos = -1;
+        auto consider = [&](const QRegularExpressionMatch &m, const QRegularExpression &candMatch,
+                            const QRegularExpression &candDef, bool numericCite) {
+            if (m.hasMatch() && (bestSourcePos < 0 || m.capturedStart() < bestSourcePos)) {
+                bestSourcePos = int(m.capturedStart());
+                matchRe = candMatch;
+                defRe = candDef;
+                isNumericCitation = numericCite;
+            }
+        };
+
+        if (fm.hasMatch()) {
+            const QString num = fm.captured(1);
+            consider(fm,
+                     QRegularExpression(QStringLiteral("\\bfig(?:ura)?\\.?\\s*%1\\b").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption),
+                     QRegularExpression(QStringLiteral("^\\s*fig(?:ura)?\\.?\\s*%1\\s*[:.]").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption),
+                     false);
+        }
+        if (tm.hasMatch()) {
+            const QString num = tm.captured(1);
+            consider(tm,
+                     QRegularExpression(QStringLiteral("\\btabla\\.?\\s*%1\\b").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption),
+                     QRegularExpression(QStringLiteral("^\\s*tabla\\.?\\s*%1\\s*[:.]").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption),
+                     false);
+        }
+        if (eqm.hasMatch()) {
+            const QString num = eqm.captured(1);
+            consider(eqm,
+                     QRegularExpression(QStringLiteral("\\b(?:ec(?:uaci[oó]n)?|eq)\\.?\\s*\\(?%1\\)?(?!\\d)").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption),
+                     QRegularExpression(QStringLiteral("(?:^\\s*(?:ec(?:uaci[oó]n)?|eq)\\.?\\s*\\(?%1\\)?\\s*[:.]|\\(\\s*%1\\s*\\)\\s*$)").arg(num),
+                                        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption),
+                     false);
+        }
+        if (cim.hasMatch()) {
+            const QString num = cim.captured(1);
+            consider(cim,
+                     QRegularExpression(QStringLiteral("\\[\\s*%1\\s*\\]").arg(num)),
+                     QRegularExpression(QStringLiteral("^\\s*\\[\\s*%1\\s*\\](?=\\s|$|[:.)])").arg(num),
+                                        QRegularExpression::MultilineOption),
+                     true);
+        }
+
+        if (matchRe.isValid()) {
+            int bestScore = 0;
+            const int totalParts = int(m_parts.size());
+            const int tailStart = totalParts > 0 ? int(double(totalParts) * 0.7) : 0;
+            for (int i = 0; i < totalParts; ++i) {
                 if (i == m_position)
                     continue;
                 const QString body = m_parts[i].toMap().value(QStringLiteral("text")).toString();
-                if (body.contains(needle, Qt::CaseInsensitive)) {
+                if (!matchRe.match(body).hasMatch())
+                    continue;
+                int score = 10;
+                if (defRe.isValid() && defRe.match(body).hasMatch())
+                    score += 100;
+                if (isNumericCitation && i >= tailStart)
+                    score += 50;
+                if (score > bestScore) {
+                    bestScore = score;
                     targetPos = i;
-                    break;
                 }
             }
         }
@@ -2098,6 +2217,7 @@ bool Controller::smartJump(const QString &referenceText) {
     if (m_jumpStack.size() >= 32)
         m_jumpStack.removeFirst();
     m_jumpStack.append(m_position);
+    m_jumpForwardStack.clear();
     emit jumpHistoryChanged();
     seek(targetPos);
     return true;
@@ -2107,8 +2227,131 @@ void Controller::jumpBack() {
     if (m_jumpStack.isEmpty())
         return;
     const int prev = m_jumpStack.takeLast();
+    if (m_jumpForwardStack.size() >= 32)
+        m_jumpForwardStack.removeFirst();
+    m_jumpForwardStack.append(m_position);
     emit jumpHistoryChanged();
     seek(prev);
+}
+
+void Controller::jumpForward() {
+    if (m_jumpForwardStack.isEmpty())
+        return;
+    const int next = m_jumpForwardStack.takeLast();
+    if (m_jumpStack.size() >= 32)
+        m_jumpStack.removeFirst();
+    m_jumpStack.append(m_position);
+    emit jumpHistoryChanged();
+    seek(next);
+}
+
+void Controller::downloadBackup(const QString &destPath, bool includeBooks) {
+    auto setBackupState = [this](bool busy, bool isError, const QString &status) {
+        m_backupBusy = busy;
+        m_backupError = isError;
+        m_backupStatus = status;
+        emit backupChanged();
+    };
+    if (!m_ready) {
+        setBackupState(false, true, tr("El servidor local no está listo."));
+        return;
+    }
+    QString trimmed = destPath.trimmed();
+    if (trimmed.startsWith(QStringLiteral("~/")))
+        trimmed = QDir::homePath() + trimmed.mid(1);
+    const QUrl parsed(trimmed);
+    const QString localPath = parsed.isLocalFile() ? parsed.toLocalFile() : trimmed;
+    if (localPath.isEmpty()) {
+        setBackupState(false, true, tr("Indicá una ruta de destino para el respaldo."));
+        return;
+    }
+    setBackupState(true, false, tr("Generando respaldo…"));
+
+    QUrl url = m_base.resolved(QUrl(QStringLiteral("/api/backup")));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("include_books"), includeBooks ? QStringLiteral("1") : QStringLiteral("0"));
+    url.setQuery(query);
+    QNetworkRequest request(url);
+    request.setTransferTimeout(120000);
+    QNetworkReply *reply = m_network->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, localPath, setBackupState] {
+        reply->deleteLater();
+        const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString detail = QJsonDocument::fromJson(body).object().value(QStringLiteral("error")).toString();
+            setBackupState(false, true, detail.isEmpty() ? tr("No se pudo descargar el respaldo.") : detail);
+            return;
+        }
+        if (body.isEmpty()) {
+            setBackupState(false, true, tr("El respaldo recibido está vacío."));
+            return;
+        }
+        const QString parentDir = QFileInfo(localPath).absolutePath();
+        if (!parentDir.isEmpty())
+            QDir().mkpath(parentDir);
+        QSaveFile out(localPath);
+        if (!out.open(QIODevice::WriteOnly) || out.write(body) != body.size() || !out.commit()) {
+            out.cancelWriting();
+            setBackupState(false, true, tr("No se pudo guardar el respaldo en %1.").arg(localPath));
+            return;
+        }
+        const int kb = qMax(1, int((body.size() + 1023) / 1024));
+        setBackupState(false, false, tr("Respaldo guardado (%1 KB) en %2.").arg(kb).arg(QFileInfo(localPath).fileName()));
+    });
+}
+
+void Controller::restoreBackup(const QString &srcPath) {
+    auto setBackupState = [this](bool busy, bool isError, const QString &status) {
+        m_backupBusy = busy;
+        m_backupError = isError;
+        m_backupStatus = status;
+        emit backupChanged();
+    };
+    if (!m_ready) {
+        setBackupState(false, true, tr("El servidor local no está listo."));
+        return;
+    }
+    QString trimmed = srcPath.trimmed();
+    if (trimmed.startsWith(QStringLiteral("~/")))
+        trimmed = QDir::homePath() + trimmed.mid(1);
+    const QUrl parsed(trimmed);
+    const QString localPath = parsed.isLocalFile() ? parsed.toLocalFile() : trimmed;
+    if (localPath.isEmpty()) {
+        setBackupState(false, true, tr("Indicá la ruta del archivo ZIP a restaurar."));
+        return;
+    }
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setBackupState(false, true, tr("No se pudo leer el archivo %1.").arg(localPath));
+        return;
+    }
+    const QByteArray data = file.readAll();
+    file.close();
+    if (data.isEmpty()) {
+        setBackupState(false, true, tr("El archivo ZIP está vacío."));
+        return;
+    }
+    setBackupState(true, false, tr("Restaurando respaldo…"));
+
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/api/restore"))));
+    request.setTransferTimeout(120000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/zip"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, data);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, setBackupState] {
+        reply->deleteLater();
+        const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
+        const QJsonObject obj = QJsonDocument::fromJson(body).object();
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString detail = obj.value(QStringLiteral("error")).toString();
+            setBackupState(false, true, detail.isEmpty() ? tr("No se pudo restaurar el respaldo.") : detail);
+            return;
+        }
+        refreshLibrary();
+        refreshAnnotations();
+        refreshSyncPanel();
+        setBackupState(false, false, tr("Respaldo restaurado correctamente."));
+    });
 }
 
 void Controller::refreshSyncPanel() {

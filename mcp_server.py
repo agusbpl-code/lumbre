@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -27,7 +28,15 @@ import shelf  # noqa: E402
 import stats as stats_mod  # noqa: E402
 
 PROTOCOL_VERSION = '2024-11-05'
-SERVER_INFO = {'name': 'lumbre', 'version': '0.2.0'}
+SERVER_INFO = {'name': 'lumbre', 'version': '0.3.0'}
+
+_SAFE_SLUG_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$')
+_MEMORY_SINGLETONS: dict[str, tuple[str, str, str]] = {
+    'perfil': ('perfil.md', 'Memoria: perfil del lector', 'Preferencias, estilo y contexto global del lector.'),
+    'dudas': ('dudas.md', 'Memoria: dudas abiertas', 'Conceptos y preguntas abiertas o resueltas.'),
+    'conexiones': ('conexiones.md', 'Memoria: conexiones', 'Conexiones e ideas entre libros.'),
+}
+_VALID_ANNOTATION_COLORS = frozenset({'yellow', 'cyan', 'pink', 'green', 'orange'})
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -89,6 +98,51 @@ TOOLS: list[dict[str, Any]] = [
                 'source': {'type': 'string', 'enum': ['user', 'agent', 'bookmark']},
             },
             'required': ['book_id', 'quote'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'update_annotation',
+        'description': 'Update note, color, and/or quote of an existing annotation and sync the book notebook.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'annotation_id': {'type': 'string'},
+                'note': {'type': 'string'},
+                'color': {'type': 'string', 'enum': ['yellow', 'cyan', 'pink', 'green', 'orange']},
+                'quote': {'type': 'string'},
+            },
+            'required': ['book_id', 'annotation_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'delete_annotation',
+        'description': 'Delete an annotation by id for a book and sync the book notebook.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'annotation_id': {'type': 'string'},
+            },
+            'required': ['book_id', 'annotation_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'export_study_pack',
+        'description': (
+            'Export an Obsidian-ready YAML-frontmatter Markdown study pack combining book metadata, '
+            'reading progress, SSOT memory entries, and grouped annotations/bookmarks.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'write_to_notebook': {'type': 'boolean'},
+            },
+            'required': ['book_id'],
             'additionalProperties': False,
         },
     },
@@ -206,7 +260,7 @@ def _ensure_db(db_path: Path) -> None:
     _INITIALIZED_DBS.add(resolved)
 
 
-def _validate_book_id(book_id: str) -> str:
+def _validate_book_id(book_id: Any) -> str:
     if (
         not isinstance(book_id, str)
         or not book_id.strip()
@@ -218,6 +272,256 @@ def _validate_book_id(book_id: str) -> str:
     ):
         raise ValueError('Identificador de libro inválido.')
     return book_id.strip()
+
+
+def _validate_annotation_id(annotation_id: Any) -> str:
+    if (
+        not isinstance(annotation_id, str)
+        or not annotation_id.strip()
+        or '\x00' in annotation_id
+        or len(annotation_id) > 128
+    ):
+        raise ValueError('Identificador de anotación inválido.')
+    return annotation_id.strip()
+
+
+def _validate_memory_slug(slug: Any) -> str:
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or '\x00' in slug
+        or '?' in slug
+        or '#' in slug
+        or '/' in slug
+        or '\\' in slug
+        or '..' in slug
+        or not _SAFE_SLUG_RE.match(slug)
+    ):
+        raise ValueError('Slug de memoria inválido.')
+    return slug
+
+
+def _yaml_quote(value: str) -> str:
+    cleaned = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value or '')).strip()
+    cleaned = cleaned.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{cleaned}"'
+
+
+def _book_record(conn: Any, book_id: str) -> dict[str, Any] | None:
+    row = conn.execute('SELECT book, position, source FROM books WHERE id = ?', (book_id,)).fetchone()
+    if row is None:
+        return None
+    meta: dict[str, Any] = {}
+    if row[0]:
+        try:
+            parsed = json.loads(row[0])
+            if isinstance(parsed, dict):
+                meta = parsed
+        except (TypeError, ValueError):
+            meta = {}
+    pages_val = meta.get('pages') or meta.get('page_count') or 0
+    try:
+        pages_int = int(pages_val)
+    except (TypeError, ValueError):
+        pages_int = 0
+    return {
+        'id': book_id,
+        'title': str(meta.get('title') or '').strip(),
+        'kind': str(meta.get('kind') or '').strip(),
+        'author': str(meta.get('author') or meta.get('authors') or '').strip(),
+        'pages': max(0, pages_int),
+        'position': row[1] if row[1] is not None else 0,
+        'source': str(row[2] or '').strip(),
+    }
+
+
+def _sync_book_notebook(conn: Any, nbs: Path, book_id: str) -> dict[str, str] | None:
+    record = _book_record(conn, book_id)
+    if not record or not record['title']:
+        return None
+    anns = annotation_store.list_annotations(conn, book_id)
+    return notebooks_mod.sync_annotations_to_notebook(nbs, record['title'], anns)
+
+
+def _format_study_pack_markdown(
+    *,
+    book_id: str,
+    title: str,
+    book_slug: str,
+    book_meta: dict[str, Any] | None,
+    reading_states: list[dict[str, Any]],
+    memory_entries: list[dict[str, Any]],
+    annotations: list[dict[str, Any]],
+) -> str:
+    from datetime import datetime, timezone
+
+    clean_title = re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]+', ' ', title)).strip() or book_id
+    bookmarks = [a for a in annotations if a.get('source') == 'bookmark']
+    highlights = [a for a in annotations if a.get('source') != 'bookmark']
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    fm = [
+        '---',
+        f'title: {_yaml_quote(clean_title)}',
+        f'book_id: {_yaml_quote(book_id)}',
+        f'book_slug: {book_slug}',
+    ]
+    if book_meta:
+        if book_meta.get('author'):
+            fm.append(f'author: {_yaml_quote(book_meta["author"])}')
+        if book_meta.get('kind'):
+            fm.append(f'kind: {_yaml_quote(book_meta["kind"])}')
+        if book_meta.get('pages'):
+            fm.append(f'pages: {book_meta["pages"]}')
+    fm.extend([
+        f'exported: {today}',
+        f'annotations: {len(highlights)}',
+        f'bookmarks: {len(bookmarks)}',
+        f'memory_entries: {len(memory_entries)}',
+        'tags: [lumbre, lectura, study-pack]',
+        '---',
+        '',
+        f'# {clean_title}',
+        '',
+    ])
+
+    lines = list(fm)
+
+    # Book metadata summary
+    meta_items: list[str] = [f'- **ID:** `{book_id}`', f'- **Slug:** `{book_slug}`']
+    if book_meta:
+        if book_meta.get('author'):
+            meta_items.append(f'- **Autor:** {book_meta["author"]}')
+        if book_meta.get('kind'):
+            meta_items.append(f'- **Formato:** {book_meta["kind"]}')
+        if book_meta.get('pages'):
+            meta_items.append(f'- **Páginas:** {book_meta["pages"]}')
+        if book_meta.get('source'):
+            meta_items.append(f'- **Origen:** `{book_meta["source"]}`')
+    lines.append('## Ficha')
+    lines.append('')
+    lines.extend(meta_items)
+    lines.append('')
+
+    # Reading progress
+    lines.append('## Progreso de lectura')
+    lines.append('')
+    if reading_states:
+        for st in reading_states:
+            dev = st.get('device_id') or 'local'
+            page = st.get('page')
+            pct = st.get('percent')
+            pos = st.get('position')
+            upd = st.get('updated_at') or ''
+            parts = [f'**{dev}**']
+            if page is not None:
+                parts.append(f'página {page}')
+            if pct is not None:
+                parts.append(f'{float(pct):.1f}%')
+            if pos is not None:
+                parts.append(f'pos `{pos}`')
+            if upd:
+                parts.append(f'({upd})')
+            lines.append('- ' + ' · '.join(parts))
+        lines.append('')
+    elif book_meta and book_meta.get('position'):
+        lines.append(f'- Posición local: `{book_meta["position"]}`')
+        lines.append('')
+    else:
+        lines.append('_Sin progreso registrado._')
+        lines.append('')
+
+    # Memory entries
+    lines.append('## Memoria del libro')
+    lines.append('')
+    if memory_entries:
+        for entry in memory_entries:
+            heading = str(entry.get('title') or '').strip()
+            tags = str(entry.get('tags') or '').strip()
+            upd = str(entry.get('updated_at') or '').strip()
+            content = str(entry.get('content') or '').strip()
+            if heading:
+                lines.append(f'### {heading}')
+                lines.append('')
+            if content:
+                lines.append(content)
+                lines.append('')
+            meta_bits = []
+            if tags:
+                meta_bits.append(tags)
+            if upd:
+                meta_bits.append(upd)
+            if meta_bits:
+                lines.append(f'*{" · ".join(meta_bits)}*')
+                lines.append('')
+    else:
+        lines.append('_Sin entradas de memoria para este libro._')
+        lines.append('')
+
+    # Bookmarks
+    if bookmarks:
+        lines.append('## Marcadores')
+        lines.append('')
+        ordered_bm = sorted(
+            bookmarks,
+            key=lambda a: (a.get('page') or 0, a.get('fragment_idx', 0), a.get('created_at', '')),
+        )
+        for item in ordered_bm:
+            page = item.get('page')
+            frag_idx = item.get('fragment_idx', 0)
+            quote_text = (item.get('quote') or '').strip()
+            note = (item.get('note') or '').strip()
+            prefix = f'Página {page}' if page else 'General'
+            lines.append(f'- **{prefix}** (`#{frag_idx}` · #marcador)')
+            if quote_text:
+                for qline in quote_text.splitlines():
+                    lines.append(f'  > {qline}')
+            if note:
+                lines.append(f'  - **Nota:** {note}')
+        lines.append('')
+
+    # Grouped highlights and notes
+    lines.append('## Anotaciones')
+    lines.append('')
+    if not highlights:
+        lines.append('_Sin anotaciones todavía._')
+        lines.append('')
+        return '\n'.join(lines)
+
+    ordered = sorted(
+        highlights,
+        key=lambda a: (a.get('page') or 0, a.get('fragment_idx', 0), a.get('created_at', '')),
+    )
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for item in ordered:
+        grouped.setdefault(item.get('page') or 0, []).append(item)
+
+    for page_key in sorted(grouped):
+        heading = f'### Página {page_key}' if page_key else '### Notas generales'
+        lines.append(heading)
+        lines.append('')
+        for item in grouped[page_key]:
+            color = item.get('color', 'yellow')
+            tag = annotation_store.COLOR_TAGS.get(color, f'#{color}')
+            label = annotation_store.COLOR_LABELS.get(color, color)
+            source = item.get('source', 'user')
+            frag_idx = item.get('fragment_idx', 0)
+            quote_text = (item.get('quote') or '').strip()
+            note = (item.get('note') or '').strip()
+            meta = f'`#{frag_idx}` · {label} {tag}'
+            if source == 'agent':
+                meta += ' · #agente'
+            if quote_text:
+                for qline in quote_text.splitlines():
+                    lines.append(f'> {qline}')
+                lines.append('')
+            if note:
+                lines.append(f'**Nota:** {note}')
+                lines.append('')
+            lines.append(f'*{meta}*')
+            lines.append('')
+
+    return '\n'.join(lines)
 
 
 def _tool_result(payload: Any, is_error: bool = False) -> dict[str, Any]:
@@ -302,9 +606,7 @@ def call_tool(
                     return _tool_result({'error': '`book_id` es requerido.'}, is_error=True)
                 return _tool_result({'book_id': bid, 'annotations': annotation_store.list_annotations(conn, bid)})
             if name == 'add_annotation':
-                bid = str(args.get('book_id') or '').strip()
-                if not bid:
-                    return _tool_result({'error': '`book_id` es requerido.'}, is_error=True)
+                bid = _validate_book_id(args.get('book_id'))
                 raw_frag = args.get('fragment_idx', 0)
                 if raw_frag is None:
                     raw_frag = 0
@@ -329,7 +631,103 @@ def call_tool(
                     color=color,
                     source=source,
                 )
-                return _tool_result(created)
+                sync_res = _sync_book_notebook(conn, nbs, bid)
+                result = dict(created)
+                if sync_res is not None:
+                    result['notebook_sync'] = sync_res
+                return _tool_result(result)
+            if name == 'update_annotation':
+                bid = _validate_book_id(args.get('book_id'))
+                ann_id = _validate_annotation_id(args.get('annotation_id'))
+                note_arg = args.get('note')
+                if note_arg is not None and not isinstance(note_arg, str):
+                    return _tool_result({'error': '`note` debe ser texto.'}, is_error=True)
+                color_arg = args.get('color')
+                if color_arg is not None:
+                    if not isinstance(color_arg, str) or color_arg not in _VALID_ANNOTATION_COLORS:
+                        return _tool_result({'error': '`color` inválido.'}, is_error=True)
+                quote_arg = args.get('quote')
+                if quote_arg is not None and not isinstance(quote_arg, str):
+                    return _tool_result({'error': '`quote` debe ser texto.'}, is_error=True)
+                updated = annotation_store.update_annotation(
+                    conn,
+                    bid,
+                    ann_id,
+                    note=note_arg,
+                    color=color_arg,
+                    quote=quote_arg,
+                )
+                if updated is None:
+                    return _tool_result({'error': 'Anotación no encontrada.'}, is_error=True)
+                sync_res = _sync_book_notebook(conn, nbs, bid)
+                result = dict(updated)
+                if sync_res is not None:
+                    result['notebook_sync'] = sync_res
+                return _tool_result(result)
+            if name == 'delete_annotation':
+                bid = _validate_book_id(args.get('book_id'))
+                ann_id = _validate_annotation_id(args.get('annotation_id'))
+                deleted = annotation_store.delete_annotation(conn, bid, ann_id)
+                if not deleted:
+                    return _tool_result({'deleted': False, 'error': 'Anotación no encontrada.'}, is_error=True)
+                sync_res = _sync_book_notebook(conn, nbs, bid)
+                payload: dict[str, Any] = {'deleted': True, 'book_id': bid, 'annotation_id': ann_id}
+                if sync_res is not None:
+                    payload['notebook_sync'] = sync_res
+                return _tool_result(payload)
+            if name == 'export_study_pack':
+                bid = _validate_book_id(args.get('book_id'))
+                raw_write = args.get('write_to_notebook', False)
+                if not isinstance(raw_write, bool):
+                    return _tool_result({'error': '`write_to_notebook` debe ser booleano.'}, is_error=True)
+                book_meta = _book_record(conn, bid)
+                title = (book_meta['title'] if book_meta and book_meta['title'] else bid)
+                book_slug = memory_mod.sanitize_slug(title)
+                bid_slug = memory_mod.sanitize_slug(bid)
+                candidate_slugs = [book_slug] if book_slug == bid_slug else [book_slug, bid_slug]
+                seen_mem_ids: set[str] = set()
+                mem_entries: list[dict[str, Any]] = []
+                for slug in candidate_slugs:
+                    for entry in memory_mod.list_entries(conn, scope='libro', book_slug=slug, limit=100):
+                        eid = str(entry.get('id') or '')
+                        if eid and eid in seen_mem_ids:
+                            continue
+                        if eid:
+                            seen_mem_ids.add(eid)
+                        mem_entries.append(entry)
+                reading_states = stats_mod.get_reading_states(conn, book_id=bid)
+                anns = annotation_store.list_annotations(conn, bid)
+                markdown = _format_study_pack_markdown(
+                    book_id=bid,
+                    title=title,
+                    book_slug=book_slug,
+                    book_meta=book_meta,
+                    reading_states=reading_states,
+                    memory_entries=mem_entries,
+                    annotations=anns,
+                )
+                result = {
+                    'book_id': bid,
+                    'book_slug': book_slug,
+                    'title': title,
+                    'markdown': markdown,
+                    'annotations_count': len(anns),
+                    'memory_count': len(mem_entries),
+                    'reading_states_count': len(reading_states),
+                }
+                if raw_write:
+                    filename = notebooks_mod.safe_notebook_name(notebooks_mod.notebook_filename_for_title(title))
+                    nb_root = nbs.resolve()
+                    target = (nb_root / filename).resolve()
+                    if os.path.commonpath([str(nb_root), str(target)]) != str(nb_root):
+                        raise ValueError('Acceso fuera del directorio de notebooks.')
+                    outcome = notebooks_mod.sync_notebook_content(nb_root, filename, markdown)
+                    result['notebook'] = {
+                        'name': filename,
+                        'path': str(target),
+                        'status': outcome,
+                    }
+                return _tool_result(result)
             if name == 'list_notebooks':
                 return _tool_result({'notebooks': notebooks_mod.list_notebooks(nbs)})
             if name == 'read_notebook':
@@ -374,7 +772,7 @@ def list_resources(
     memory_dir: Path | str | None = None,
     notebooks_dir: Path | str | None = None,
 ) -> list[dict[str, Any]]:
-    _data, _lib, _mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
+    _data, _lib, mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
     resources: list[dict[str, Any]] = [
         {
             'uri': 'lumbre://catalog',
@@ -383,6 +781,23 @@ def list_resources(
             'mimeType': 'application/json',
         }
     ]
+    for scope, (_filename, label, desc) in _MEMORY_SINGLETONS.items():
+        resources.append({
+            'uri': f'lumbre://memory/{scope}',
+            'name': label,
+            'description': desc,
+            'mimeType': 'text/markdown',
+        })
+    book_slugs: set[str] = set()
+    libros_dir = mem / 'libros'
+    if libros_dir.is_dir():
+        for item in sorted(libros_dir.iterdir()):
+            if not item.is_file() or item.is_symlink() or item.name.startswith('.'):
+                continue
+            if item.suffix.lower() != '.md':
+                continue
+            if _SAFE_SLUG_RE.match(item.stem):
+                book_slugs.add(item.stem)
     for nb in notebooks_mod.list_notebooks(nbs):
         nb_name = nb['name']
         resources.append({
@@ -393,6 +808,18 @@ def list_resources(
         })
     _ensure_db(db_path)
     with db_mod.connection(db_path) as conn:
+        for (raw_slug,) in conn.execute(
+            "SELECT DISTINCT book_slug FROM memory_entries WHERE scope = 'libro' AND book_slug != ''"
+        ).fetchall():
+            if isinstance(raw_slug, str) and _SAFE_SLUG_RE.match(raw_slug):
+                book_slugs.add(raw_slug)
+        for slug in sorted(book_slugs):
+            resources.append({
+                'uri': f'lumbre://memory/libro/{quote(slug, safe="")}',
+                'name': f'Memoria: {slug}',
+                'description': f'Memoria episódica del libro "{slug}".',
+                'mimeType': 'text/markdown',
+            })
         for book in _catalog_rows(conn):
             bid = book.get('id', '')
             if not bid:
@@ -417,7 +844,7 @@ def read_resource(
 ) -> dict[str, Any]:
     if not isinstance(uri, str) or not uri.startswith('lumbre://'):
         raise ValueError('URI de recurso inválida.')
-    _data, lib, _mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
+    _data, lib, mem, nbs, db_path = _resolve_dirs(data_dir, library_dir, memory_dir, notebooks_dir)
     if uri == 'lumbre://catalog':
         _ensure_db(db_path)
         with db_mod.connection(db_path) as conn:
@@ -432,6 +859,51 @@ def read_resource(
                 'text': json.dumps(payload, ensure_ascii=False, indent=2),
             }]
         }
+    if uri.startswith('lumbre://memory/'):
+        raw_tail = uri[len('lumbre://memory/'):]
+        if not raw_tail or '\x00' in raw_tail or '?' in raw_tail or '#' in raw_tail:
+            raise ValueError('URI de memoria inválida.')
+        tail = unquote(raw_tail)
+        if not tail or '\x00' in tail or '?' in tail or '#' in tail or '\\' in tail or '..' in tail:
+            raise ValueError('URI de memoria inválida.')
+        mem_root = mem.resolve()
+        if tail in _MEMORY_SINGLETONS:
+            filename = _MEMORY_SINGLETONS[tail][0]
+            target = (mem_root / filename).resolve()
+            if os.path.commonpath([str(mem_root), str(target)]) != str(mem_root):
+                raise ValueError('Acceso fuera del directorio de memoria.')
+            if not target.is_file():
+                raise FileNotFoundError(f'Recurso de memoria no encontrado: {uri}')
+            return {
+                'contents': [{
+                    'uri': uri,
+                    'mimeType': 'text/markdown',
+                    'text': target.read_text(encoding='utf-8'),
+                }]
+            }
+        if tail.startswith('libro/'):
+            slug = _validate_memory_slug(tail[len('libro/'):])
+            libros_root = (mem_root / 'libros').resolve()
+            if os.path.commonpath([str(mem_root), str(libros_root)]) != str(mem_root):
+                raise ValueError('Acceso fuera del directorio de memoria.')
+            target = (libros_root / f'{slug}.md').resolve()
+            if (
+                os.path.commonpath([str(libros_root), str(target)]) != str(libros_root)
+                or os.path.commonpath([str(mem_root), str(target)]) != str(mem_root)
+            ):
+                raise ValueError('Acceso fuera del directorio de memoria.')
+            if not target.is_file():
+                raise FileNotFoundError(f'Recurso de memoria no encontrado: {uri}')
+            return {
+                'contents': [{
+                    'uri': uri,
+                    'mimeType': 'text/markdown',
+                    'text': target.read_text(encoding='utf-8'),
+                }]
+            }
+        if '/' in tail or tail == 'libro':
+            raise ValueError('URI de memoria inválida.')
+        raise LookupError(f'Recurso de memoria no encontrado: {uri}')
     if uri.startswith('lumbre://notebooks/'):
         raw_name = uri[len('lumbre://notebooks/'):]
         nb_name = unquote(raw_name)

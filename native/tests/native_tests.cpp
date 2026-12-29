@@ -171,6 +171,13 @@ public:
     QJsonObject lastStatsPayload;
     int importPosts = 0;
     QByteArray lastImportName;
+    QByteArray backupZipPayload = "PK\x03\x04mock-backup-zip-bytes";
+    int backupGetRequests = 0;
+    QByteArray lastBackupPath;
+    int restorePostRequests = 0;
+    QByteArray lastRestoreContentType;
+    QByteArray lastRestoreBody;
+    bool rejectRestore = false;
 
     bool includeOtherBook = false;
     QByteArray otherBook = QJsonDocument(QJsonObject{
@@ -357,6 +364,21 @@ private:
                 payload = R"({"device":"pc-qt6","books_upserted":1,"events_added":0})";
             } else {
                 payload = statsGetPayload;
+            }
+        } else if (path.startsWith("/api/backup")) {
+            ++backupGetRequests;
+            lastBackupPath = path;
+            payload = backupZipPayload;
+            type = "application/zip";
+        } else if (path == "/api/restore") {
+            ++restorePostRequests;
+            lastRestoreContentType = header(head, "content-type");
+            lastRestoreBody = body;
+            if (rejectRestore) {
+                payload = R"({"error":"zip invalido"})";
+                status = "400 Bad Request";
+            } else {
+                payload = R"({"ok":true,"schema_version":1,"restored_db":true,"restored_memory":2,"restored_notebooks":1,"restored_library":0,"skipped_library":0})";
             }
         } else if (path == "/import") {
             ++importPosts;
@@ -3002,6 +3024,245 @@ private slots:
         QCOMPARE(posted.value(QStringLiteral("color")).toString(), QStringLiteral("pink"));
         QCOMPARE(posted.value(QStringLiteral("quote")).toString(), joined01);
         QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 1, 3000);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void smartJumpV2RankingChaptersAndForwardHistory() {
+        FakeService service;
+        const QJsonObject pdfBook{
+            {QStringLiteral("id"), QStringLiteral("demo")},
+            {QStringLiteral("title"), QStringLiteral("Paper Técnico")},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("pages"), 10},
+            {QStringLiteral("position"), 0},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{{QStringLiteral("page"), 1}, {QStringLiteral("text"), QStringLiteral("Introducción según [12] y Figura 2.")}},
+                QJsonObject{{QStringLiteral("page"), 2}, {QStringLiteral("text"), QStringLiteral("En [12] se menciona este caso.")}},
+                QJsonObject{{QStringLiteral("page"), 3}, {QStringLiteral("text"), QStringLiteral("Ver Figura 2 nuevamente.")}},
+                QJsonObject{{QStringLiteral("page"), 4}, {QStringLiteral("text"), QStringLiteral("Texto de capítulo uno.")}},
+                QJsonObject{{QStringLiteral("page"), 5}, {QStringLiteral("text"), QStringLiteral("Capítulo 2: metodología experimental.")}},
+                QJsonObject{{QStringLiteral("page"), 6}, {QStringLiteral("text"), QStringLiteral("Figura 2: diagrama de bloques.")}},
+                QJsonObject{{QStringLiteral("page"), 7}, {QStringLiteral("text"), QStringLiteral("Desarrollo intermedio.")}},
+                QJsonObject{{QStringLiteral("page"), 8}, {QStringLiteral("text"), QStringLiteral("Más desarrollo.")}},
+                QJsonObject{{QStringLiteral("page"), 9}, {QStringLiteral("text"), QStringLiteral("Conclusiones.")}},
+                QJsonObject{{QStringLiteral("page"), 10}, {QStringLiteral("text"), QStringLiteral("[12] Autor, J. (2025). Referencia bibliográfica.")}},
+            }},
+        };
+        service.book = QJsonDocument(pdfBook).toJson(QJsonDocument::Compact);
+        service.tocList = QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Capítulo 1: Intro")}, {QStringLiteral("page"), 1}},
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Capítulo 2: Metodología")}, {QStringLiteral("page"), 5}},
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 10, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.toc().size(), 2, 3000);
+
+        QVERIFY(!controller.canJumpBack());
+        QVERIFY(!controller.canJumpForward());
+
+        // [12] prefers bibliography definition in last 30% over earlier prose mention at index 1.
+        QVERIFY(controller.smartJump(QStringLiteral("Ver [12]")));
+        QCOMPARE(controller.position(), 9);
+        QVERIFY(controller.canJumpBack());
+        QVERIFY(!controller.canJumpForward());
+
+        // jumpBack preserves forward history.
+        controller.jumpBack();
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(!controller.canJumpBack());
+        QVERIFY(controller.canJumpForward());
+
+        // jumpForward restores position 9 and back stack.
+        controller.jumpForward();
+        QCOMPARE(controller.position(), 9);
+        QVERIFY(controller.canJumpBack());
+        QVERIFY(!controller.canJumpForward());
+
+        // Back again, then a new forward jump clears the forward stack.
+        controller.jumpBack();
+        QCOMPARE(controller.position(), 0);
+        QVERIFY(controller.canJumpForward());
+
+        // Figura 2 prefers caption line "^Figura 2:" (index 5) over prose mention (index 2).
+        QVERIFY(controller.smartJump(QStringLiteral("Figura 2")));
+        QCOMPARE(controller.position(), 5);
+        QVERIFY(controller.canJumpBack());
+        QVERIFY(!controller.canJumpForward());
+
+        // capítulo 2 resolves via m_toc to page 5 (index 4).
+        QVERIFY(controller.smartJump(QStringLiteral("Ver capítulo 2")));
+        QCOMPARE(controller.position(), 4);
+        QVERIFY(controller.canJumpBack());
+        QVERIFY(!controller.canJumpForward());
+
+        // capitulo 1 (without accent) resolves via m_toc to page 1 (index 0).
+        QVERIFY(controller.smartJump(QStringLiteral("capitulo 1")));
+        QCOMPARE(controller.position(), 0);
+
+        // Step back and forward verify QML Alt+Left / Alt+Right shortcuts.
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 4, 3000);
+        QVERIFY(controller.canJumpForward());
+        QTest::keyClick(window, Qt::Key_Right, Qt::AltModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.position(), 0, 3000);
+        QVERIFY(!controller.canJumpForward());
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void notesFilterChipsFilterHighlightsAndBookmarks() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.annotationsList = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("a1")}, {QStringLiteral("page"), 1},
+                        {QStringLiteral("fragment_idx"), 0}, {QStringLiteral("quote"), QStringLiteral("Cita 1")},
+                        {QStringLiteral("note"), QStringLiteral("Nota 1")}, {QStringLiteral("color"), QStringLiteral("yellow")},
+                        {QStringLiteral("source"), QStringLiteral("user")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("a2")}, {QStringLiteral("page"), 2},
+                        {QStringLiteral("fragment_idx"), 1}, {QStringLiteral("quote"), QStringLiteral("Cita 2")},
+                        {QStringLiteral("note"), QStringLiteral("")}, {QStringLiteral("color"), QStringLiteral("green")},
+                        {QStringLiteral("source"), QStringLiteral("user")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("b1")}, {QStringLiteral("page"), 2},
+                        {QStringLiteral("fragment_idx"), 2}, {QStringLiteral("quote"), QStringLiteral("Marcador p2")},
+                        {QStringLiteral("note"), QStringLiteral("Marcador")}, {QStringLiteral("color"), QStringLiteral("cyan")},
+                        {QStringLiteral("source"), QStringLiteral("bookmark")}},
+        };
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.annotations().size(), 3, 3000);
+        window->setProperty("studyOpen", true);
+        window->setProperty("studyTab", 0);
+
+        auto *drawer = item(window->contentItem(), QStringLiteral("studyDrawer"));
+        QVERIFY(drawer);
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->isVisible(), 3000);
+        auto *notesList = item(drawer, QStringLiteral("notesList"));
+        auto *chipAll = item(drawer, QStringLiteral("notesFilterAll"));
+        auto *chipHighlights = item(drawer, QStringLiteral("notesFilterHighlights"));
+        auto *chipBookmarks = item(drawer, QStringLiteral("notesFilterBookmarks"));
+        QVERIFY(notesList && chipAll && chipHighlights && chipBookmarks);
+
+        QTRY_COMPARE_WITH_TIMEOUT(notesList->property("count").toInt(), 3, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipAll->property("text").toString().contains(QStringLiteral("(3)")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipHighlights->property("text").toString().contains(QStringLiteral("(2)")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipBookmarks->property("text").toString().contains(QStringLiteral("(1)")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipBookmarks->width() > 0 && chipBookmarks->height() > 0, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipBookmarks->x() > chipHighlights->x() && chipHighlights->x() > chipAll->x(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(chipBookmarks->mapToScene(QPointF(0, 0)).x() > 0 && drawer->x() > 0, 3000);
+        const QPointF bookmarksPt = chipBookmarks->mapToScene(QPointF(chipBookmarks->width() * 0.5, chipBookmarks->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, bookmarksPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(window->property("notesFilter").toString(), QStringLiteral("bookmarks"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(notesList->property("count").toInt(), 1, 3000);
+
+        const QPointF highlightsPt = chipHighlights->mapToScene(QPointF(chipHighlights->width() * 0.5, chipHighlights->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, highlightsPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(window->property("notesFilter").toString(), QStringLiteral("highlights"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(notesList->property("count").toInt(), 2, 3000);
+
+        const QPointF allPt = chipAll->mapToScene(QPointF(chipAll->width() * 0.5, chipAll->height() * 0.5));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, allPt.toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(window->property("notesFilter").toString(), QStringLiteral("all"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(notesList->property("count").toInt(), 3, 3000);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void backupDownloadAndRestoreWorkInControllerAndSettingsUi() {
+        qmlWarnings.clear();
+        FakeService service;
+        service.backupZipPayload = QByteArray("PK\x03\x04SYNTHETIC_BACKUP_DATA_123");
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+        const int booksBefore = service.booksRequests;
+
+        const QString destZip = dir.path() + QStringLiteral("/nested/out-backup.zip");
+        controller.downloadBackup(destZip, true);
+        QTRY_COMPARE_WITH_TIMEOUT(service.backupGetRequests, 1, 3000);
+        QCOMPARE(service.lastBackupPath, QByteArray("/api/backup?include_books=1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
+        QVERIFY(!controller.backupError());
+        QVERIFY(controller.backupStatus().contains(QStringLiteral("out-backup.zip")));
+        QFile saved(destZip);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), service.backupZipPayload);
+        saved.close();
+
+        // Restore via settingsDialog UI controls (no blocking modal file picker).
+        auto *settingsDialog = window->findChild<QObject *>(QStringLiteral("settingsDialog"));
+        QVERIFY(settingsDialog);
+        QMetaObject::invokeMethod(settingsDialog, "open");
+        QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("opened").toBool(), 3000);
+        auto *settingsContent = settingsDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+        auto *pathInput = item(settingsContent, QStringLiteral("backupPathInput"));
+        auto *includeBooks = item(settingsContent, QStringLiteral("backupIncludeBooks"));
+        auto *downloadBtn = item(settingsContent, QStringLiteral("downloadBackupBtn"));
+        auto *restoreBtn = item(settingsContent, QStringLiteral("restoreBackupBtn"));
+        auto *statusLabel = item(settingsContent, QStringLiteral("backupStatusLabel"));
+        QVERIFY(pathInput && includeBooks && downloadBtn && restoreBtn && statusLabel);
+
+        const QString secondZip = dir.path() + QStringLiteral("/ui-backup.zip");
+        pathInput->setProperty("text", secondZip);
+        includeBooks->setProperty("checked", false);
+        QMetaObject::invokeMethod(downloadBtn, "click");
+        QTRY_COMPARE_WITH_TIMEOUT(service.backupGetRequests, 2, 3000);
+        QCOMPARE(service.lastBackupPath, QByteArray("/api/backup?include_books=0"));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(secondZip), 3000);
+
+        QMetaObject::invokeMethod(restoreBtn, "click");
+        QTRY_COMPARE_WITH_TIMEOUT(service.restorePostRequests, 1, 3000);
+        QCOMPARE(service.lastRestoreContentType, QByteArray("application/zip"));
+        QCOMPARE(service.lastRestoreBody, service.backupZipPayload);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
+        QVERIFY(!controller.backupError());
+        QVERIFY(statusLabel->property("text").toString().contains(QStringLiteral("restaurado")));
+        QTRY_VERIFY_WITH_TIMEOUT(service.booksRequests > booksBefore, 3000);
+
+        // Server error during restore surfaces backupError cleanly.
+        service.rejectRestore = true;
+        controller.restoreBackup(secondZip);
+        QTRY_COMPARE_WITH_TIMEOUT(service.restorePostRequests, 2, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.backupBusy(), 3000);
+        QVERIFY(controller.backupError());
+        QVERIFY(controller.backupStatus().contains(QStringLiteral("zip invalido")));
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
