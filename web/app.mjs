@@ -64,6 +64,9 @@ let searchTimer;
 const prefetchedPages = new Set();
 const followCache = new Map();
 let followVersion = 0;
+let dragDepth = 0;
+let sessionStartMs = null;
+const webDeviceId = localStorage.getItem('deviceId') || 'web-browser';
 
 async function request(path, options = {}) {
   const result = await fetch(path, options);
@@ -820,13 +823,72 @@ async function executeActions(rawActions, createdAnnotations = []) {
   return badges.filter(Boolean);
 }
 
+function flushReadingStats({ keepalive = false } = {}) {
+  if (!book || sessionStartMs == null) return;
+  const nowMs = Date.now();
+  const duration = Math.round((nowMs - sessionStartMs) / 1000);
+  const startTime = Math.floor(sessionStartMs / 1000);
+  sessionStartMs = !document.hidden ? nowMs : null;
+  if (duration < 1) return;
+  const part = book.parts[state.position] || book.parts[0];
+  const pct = book.parts.length
+    ? Math.round((Math.min(state.position + 1, book.parts.length) / book.parts.length) * 10000) / 100
+    : 0;
+  const payload = {
+    device_id: webDeviceId,
+    platform: 'web',
+    books: [{
+      book_id: book.id,
+      title: book.title || book.id,
+      pages: book.pages || 0,
+      current_page: part?.page || 0,
+      percent_finished: pct,
+      last_open: Math.floor(nowMs / 1000),
+    }],
+    page_events: [{
+      book_id: book.id,
+      title: book.title || book.id,
+      page: part?.page || 0,
+      start_time: startTime,
+      duration,
+    }],
+  };
+  try {
+    fetch('/api/sync/stats', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive,
+    }).catch(() => {});
+  } catch { /* ignore stats errors */ }
+}
+
+async function importBookFile(file) {
+  if (!file) return;
+  message('');
+  $('file').disabled = true;
+  try {
+    const { id } = await (await request('/import', {
+      method: 'POST',
+      body: file,
+      headers: { 'X-Book-Name': encodeURIComponent(file.name) },
+    })).json();
+    await listBooks(id);
+  } catch (error) { message(error.message); }
+  finally { $('file').disabled = false; }
+}
+
 async function load(id) {
   const version = ++loadVersion;
-  if (book) dispatch({ type: 'pause' });
+  if (book) {
+    flushReadingStats();
+    dispatch({ type: 'pause' });
+  }
   await queue;
   const result = await get('/books/' + id);
   if (version !== loadVersion) return;
   book = result;
+  sessionStartMs = !document.hidden ? Date.now() : null;
   textView = false;
   annotations = [];
   tocItems = [];
@@ -1077,18 +1139,54 @@ $('file').onchange = async event => {
   const file = event.target.files[0];
   if (!file) return;
   event.target.value = '';
-  message('');
-  $('file').disabled = true;
-  try {
-    const { id } = await (await request('/import', {
-      method: 'POST',
-      body: file,
-      headers: { 'X-Book-Name': encodeURIComponent(file.name) },
-    })).json();
-    await listBooks(id);
-  } catch (error) { message(error.message); }
-  finally { $('file').disabled = false; }
+  await importBookFile(file);
 };
+
+function hasDraggedFiles(event) {
+  return Array.from(event.dataTransfer?.types || []).includes('Files');
+}
+
+document.body.addEventListener('dragenter', event => {
+  if (!hasDraggedFiles(event)) return;
+  dragDepth += 1;
+  document.body.classList.add('drop-active');
+});
+document.body.addEventListener('dragover', event => {
+  if (!hasDraggedFiles(event)) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+  document.body.classList.add('drop-active');
+});
+document.body.addEventListener('dragleave', event => {
+  if (!hasDraggedFiles(event)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) document.body.classList.remove('drop-active');
+});
+document.body.addEventListener('drop', async event => {
+  if (!hasDraggedFiles(event)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('drop-active');
+  const file = event.dataTransfer?.files?.[0];
+  if (!file) return;
+  if (!/\.(pdf|epub)$/i.test(file.name)) {
+    message('Solo se admiten archivos PDF o EPUB.');
+    return;
+  }
+  await importBookFile(file);
+});
+
+setInterval(() => {
+  if (book && !document.hidden) flushReadingStats();
+}, 60_000);
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    flushReadingStats({ keepalive: true });
+  } else if (book && sessionStartMs == null) {
+    sessionStartMs = Date.now();
+  }
+});
 
 document.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && ['f', 'k'].includes(event.key.toLowerCase())) {
@@ -1116,6 +1214,32 @@ document.addEventListener('keydown', event => {
   }
   if (event.key === 'e' || event.key === 'E') { $('eink-toggle').click(); }
   if (event.key === 'c' || event.key === 'C') { $('crop-toggle').click(); }
+  if ((event.key === 'm' || event.key === 'M') && book) {
+    event.preventDefault();
+    const part = book.parts[state.position];
+    if (part) {
+      createAnnotation({
+        fragment_idx: state.position,
+        page: part.page,
+        quote: part.text,
+        note: `Marcador · Pág. ${part.page}`,
+        color: 'cyan',
+      });
+    }
+  }
+  if (event.shiftKey && event.key.toLowerCase() === 'h' && book) {
+    event.preventDefault();
+    const part = book.parts[state.position];
+    if (part) {
+      createAnnotation({
+        fragment_idx: state.position,
+        page: part.page,
+        quote: part.text,
+        note: '',
+        color: selectedColor || 'yellow',
+      });
+    }
+  }
   if (event.key === 'j') { $('document').scrollBy({ top: 140, behavior: 'smooth' }); }
   if (event.key === 'k') { $('document').scrollBy({ top: -140, behavior: 'smooth' }); }
 });

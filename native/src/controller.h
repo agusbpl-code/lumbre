@@ -116,6 +116,7 @@ public:
     void setReadinessTimeout(int milliseconds);
     // Light periodic GET /books; tests shorten it to observe the refresh.
     void setLibraryRefreshInterval(int milliseconds);
+    void setStatsHeartbeatInterval(int milliseconds);
 
     QString mode() const { return m_mode; }
     QString title() const { return m_title; }
@@ -216,6 +217,7 @@ public:
     Q_INVOKABLE void openBook(const QString &id);
     Q_INVOKABLE void ask(const QString &question);
     Q_INVOKABLE void importBook();
+    Q_INVOKABLE void importBookPath(const QString &pathOrUrl);
     Q_INVOKABLE void toggleTextView();
     Q_INVOKABLE void refreshModels();
     Q_INVOKABLE void setVoiceMode(const QString &mode);
@@ -291,6 +293,7 @@ private:
     void loadBook(const QString &id);
     void scheduleProgressSave();
     void saveProgress();
+    void sendStatsHeartbeat();
     void executeSearchBook(const QString &query);
     void prefetchAdjacentPages(int currentPage);
     QUrl pageUrlFor(int pageNum) const;
@@ -411,6 +414,9 @@ private:
     QPointer<QNetworkReply> m_highlightReply;
     QTimer m_progressTimer;
     bool m_progressDirty = false;
+    QTimer m_statsTimer;
+    qint64 m_pageEnteredEpoch = 0;
+    int m_lastStatsPage = 0;
     QSet<int> m_prefetchedPages;
     std::shared_ptr<PageImageCache> m_pageImageCache;
     bool m_imageProviderRegistered = false;

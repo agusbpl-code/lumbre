@@ -160,6 +160,10 @@ public:
     int nextAnnotationId = 1;
     int annotationsPosts = 0;
     int annotationsDeletes = 0;
+    int statsPosts = 0;
+    QJsonObject lastStatsPayload;
+    int importPosts = 0;
+    QByteArray lastImportName;
 
     bool includeOtherBook = false;
     QByteArray otherBook = QJsonDocument(QJsonObject{
@@ -296,6 +300,15 @@ private:
             progressPosition = QJsonDocument::fromJson(body).object()
                                    .value(QStringLiteral("position")).toInt(-1);
             payload = R"({"ok":true})";
+        } else if (path == "/api/sync/stats") {
+            ++statsPosts;
+            lastStatsPayload = QJsonDocument::fromJson(body).object();
+            payload = R"({"device":"pc-qt6","books_upserted":1,"events_added":0})";
+        } else if (path == "/import") {
+            ++importPosts;
+            lastImportName = header(head, "x-book-name");
+            payload = R"({"id":"imported-book"})";
+            addBook(syntheticBook(QStringLiteral("imported-book"), QStringLiteral("Importado")));
         } else if (path == "/models/api") {
             payload = R"(["gpt-4.1-mini","gpt-5-nano"])";
         } else if (path == "/models/chatgpt") {
@@ -2126,6 +2139,102 @@ private slots:
         QCOMPARE(controller.readingTheme(), QStringLiteral("dark"));
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
         controller.stop();
+    }
+
+    void importBookPathValidatesAndImportsFileUrls() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        const QString pdfPath = dir.path() + QStringLiteral("/sample.pdf");
+        QVERIFY(write(pdfPath, "%PDF-1.4\n"));
+        const QString txtPath = dir.path() + QStringLiteral("/notes.txt");
+        QVERIFY(write(txtPath, "hello"));
+
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.importBookPath(QStringLiteral("   "));
+        QVERIFY(controller.error().contains(QStringLiteral("inválida")));
+        QCOMPARE(service.importPosts, 0);
+
+        controller.importBookPath(txtPath);
+        QVERIFY(controller.error().contains(QStringLiteral("PDF o EPUB")));
+        QCOMPARE(service.importPosts, 0);
+
+        controller.importBookPath(QUrl::fromLocalFile(pdfPath).toString());
+        QTRY_COMPARE_WITH_TIMEOUT(service.importPosts, 1, 3000);
+        QCOMPARE(service.lastImportName, QByteArray("sample.pdf"));
+        QTRY_COMPARE_WITH_TIMEOUT(controller.bookId(), QStringLiteral("imported-book"), 3000);
+        controller.stop();
+    }
+
+    void bookmarkAndQuickHighlightShortcutsWork() {
+        qmlWarnings.clear();
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        Theme theme(dir.path());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        auto *dropArea = window->findChild<QQuickItem *>(QStringLiteral("fileDropArea"));
+        QVERIFY(dropArea);
+
+        window->setProperty("selectedNoteColor", QStringLiteral("green"));
+        QTest::keyClick(window, Qt::Key_M);
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 1, 3000);
+        QCOMPARE(service.annotationsList.at(0).toObject().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("cyan"));
+        QCOMPARE(service.annotationsList.at(0).toObject().value(QStringLiteral("note")).toString(),
+                 QStringLiteral("Marcador · Pág. 1"));
+
+        QTest::keyClick(window, Qt::Key_H, Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(service.annotationsPosts, 2, 3000);
+        QCOMPARE(service.annotationsList.at(1).toObject().value(QStringLiteral("color")).toString(),
+                 QStringLiteral("green"));
+        QCOMPARE(service.annotationsList.at(1).toObject().value(QStringLiteral("note")).toString(),
+                 QString());
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.join('\n')));
+        controller.stop();
+    }
+
+    void statsHeartbeatPostsPayloadAndStopFlushesDirtyProgress() {
+        FakeService service;
+        QVERIFY(service.listen());
+        QTemporaryDir dir;
+        Controller controller;
+        controller.setServerCommand(startScript(dir.path(), service.url()), {}, dir.path());
+        controller.start();
+        QTRY_COMPARE_WITH_TIMEOUT(controller.size(), 3, 3000);
+
+        controller.setStatsHeartbeatInterval(60);
+        QTRY_VERIFY_WITH_TIMEOUT(service.statsPosts >= 1, 3000);
+        QCOMPARE(service.lastStatsPayload.value(QStringLiteral("device_id")).toString(),
+                 QStringLiteral("pc-qt6"));
+        QCOMPARE(service.lastStatsPayload.value(QStringLiteral("platform")).toString(),
+                 QStringLiteral("linux-qt6"));
+        const QJsonArray books = service.lastStatsPayload.value(QStringLiteral("books")).toArray();
+        QCOMPARE(books.size(), 1);
+        QCOMPARE(books.at(0).toObject().value(QStringLiteral("book_id")).toString(),
+                 QStringLiteral("demo"));
+        QCOMPARE(books.at(0).toObject().value(QStringLiteral("current_page")).toInt(), 1);
+
+        // Seek and immediately stop before the 250ms debounce fires; stopServer must flush progress.
+        controller.seek(2);
+        controller.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(service.progressPosition, 2, 3000);
     }
 };
 

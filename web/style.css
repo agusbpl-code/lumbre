@@ -27,6 +27,26 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
+body.drop-active {
+  outline: 3px dashed var(--accent);
+  outline-offset: -8px;
+}
+body.drop-active::after {
+  content: 'Soltá un PDF o EPUB para importarlo';
+  position: fixed;
+  inset: 12px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: .85rem;
+  background: rgba(191, 229, 201, 0.1);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel) 55%);
+  color: var(--accent);
+  font-size: 1.1rem;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 100;
+}
 [hidden] { display: none !important; }
 .top, .docbar, .playhead, .top-actions, .navigation, .controls { display: flex; align-items: center; gap: .65rem; }
 .top, .docbar, .playhead { justify-content: space-between; }

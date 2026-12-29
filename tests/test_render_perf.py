@@ -225,6 +225,31 @@ class HttpKeepAliveAndEinkTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_download_streams_multichunk_file(self):
+        rel_name = 'stream-test.pdf'
+        payload = (b'%PDF-1.4\n' + bytes(range(256)) * 600)  # ~153.6 KB (> 65536 chunk size)
+        target = app.LIBRARY / rel_name
+        target.write_bytes(payload)
+
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', f'/download/{rel_name}')
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader('Content-Length'), str(len(payload)))
+            self.assertEqual(resp.getheader('Content-Disposition'), f'attachment; filename="{rel_name}"')
+            self.assertEqual(resp.getheader('Content-Type'), 'application/pdf')
+            self.assertEqual(body, payload)
+
+            # Path traversal remains rejected
+            conn.request('GET', '/download/../data/library.sqlite3')
+            resp2 = conn.getresponse()
+            resp2.read()
+            self.assertEqual(resp2.status, 400)
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

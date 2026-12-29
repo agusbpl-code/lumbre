@@ -430,6 +430,33 @@ class Handler(BaseHTTPRequestHandler):
         if status != 304:
             self.wfile.write(body)
 
+    def stream_file(self, path, mime='application/octet-stream', headers=None, status=200):
+        file_path = Path(path)
+        size = file_path.stat().st_size
+        extra = dict(headers or {})
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(size))
+        if 'Cache-Control' not in extra:
+            self.send_header('Cache-Control', 'no-store')
+        for key, value in extra.items():
+            self.send_header(key, value)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        if status == 304 or self.command == 'HEAD':
+            return
+        try:
+            with file_path.open('rb') as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def body(self, limit):
         size = int(self.headers.get('Content-Length', 0))
         if not 0 < size <= limit:
@@ -643,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     return self.output({'error': 'Archivo no encontrado.'}, status=404)
                 mime = opds_mod.MIME_MAP.get(target.suffix.lower(), 'application/octet-stream')
-                return self.output(target.read_bytes(), mime, headers={'Content-Disposition': f'attachment; filename="{target.name}"'})
+                return self.stream_file(target, mime, headers={'Content-Disposition': f'attachment; filename="{target.name}"'})
             if path.startswith('/cover/'):
                 rel = path.removeprefix('/cover/')
                 try:

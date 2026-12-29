@@ -6,6 +6,7 @@
 #include "voiceinput.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -147,6 +148,8 @@ Controller::Controller(QObject *parent)
     m_progressTimer.setSingleShot(true);
     m_progressTimer.setInterval(250);
     connect(&m_progressTimer, &QTimer::timeout, this, &Controller::saveProgress);
+    m_statsTimer.setInterval(60000);
+    connect(&m_statsTimer, &QTimer::timeout, this, &Controller::sendStatsHeartbeat);
 
     m_searchDebounce.setSingleShot(true);
     m_searchDebounce.setInterval(120);
@@ -397,6 +400,8 @@ void Controller::start() {
 void Controller::stop() {
     m_stopping = true;
     m_starting = false;
+    if (m_progressDirty && m_ready)
+        saveProgress();
     cancelConversation(false);
     setReady(false);
     resetNarration();
@@ -427,8 +432,11 @@ void Controller::stopServer() {
         m_searchReply->abort();
         m_searchReply = nullptr;
     }
+    if (m_progressDirty && m_ready)
+        saveProgress();
     m_progressTimer.stop();
     m_progressDirty = false;
+    m_statsTimer.stop();
     if (m_server->state() == QProcess::NotRunning)
         return;
     m_server->terminate();
@@ -463,6 +471,7 @@ void Controller::readReadiness() {
     m_base = QUrl(QString::fromUtf8(line));
     setReady(true);
     m_libraryRefresh.start();
+    m_statsTimer.start();
     refreshAccountStatus();
     refreshModels();
     loadSample();
@@ -615,6 +624,8 @@ void Controller::loadBook(const QString &id) {
         setPosition(qBound(0, book.value(QStringLiteral("position")).toInt(0), loaded.size() - 1));
         setFormat(book.value(QStringLiteral("kind")).toString());
         setPageImageUrl(pageUrlFor(page()));
+        m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
+        m_lastStatsPage = page();
         setMode(QStringLiteral("paused"));
         if (m_format == QStringLiteral("pdf") || m_format == QStringLiteral("epub")) {
             m_narrationBook = id;
@@ -639,6 +650,57 @@ void Controller::scheduleProgressSave() {
         return;
     m_progressDirty = true;
     m_progressTimer.start();
+}
+
+void Controller::setStatsHeartbeatInterval(int milliseconds) {
+    m_statsTimer.setInterval(qMax(10, milliseconds));
+    if (m_ready && m_statsTimer.isActive())
+        m_statsTimer.start();
+}
+
+void Controller::sendStatsHeartbeat() {
+    if (!m_ready || m_stopping || m_bookId.isEmpty() || m_parts.isEmpty())
+        return;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (m_pageEnteredEpoch <= 0)
+        m_pageEnteredEpoch = now;
+    const qint64 elapsed = qMax<qint64>(0, now - m_pageEnteredEpoch);
+    const int curPage = page();
+    const int totalPages = qMax(1, m_pages);
+    const double percent = qBound(0.0, (double(m_position + 1) / double(m_parts.size())) * 100.0, 100.0);
+
+    QJsonObject bookEntry{
+        {QStringLiteral("book_id"), m_bookId},
+        {QStringLiteral("title"), m_title},
+        {QStringLiteral("pages"), totalPages},
+        {QStringLiteral("current_page"), curPage},
+        {QStringLiteral("percent_finished"), percent},
+        {QStringLiteral("last_open"), now}
+    };
+    QJsonArray events;
+    if (elapsed > 0) {
+        events.append(QJsonObject{
+            {QStringLiteral("book_id"), m_bookId},
+            {QStringLiteral("title"), m_title},
+            {QStringLiteral("page"), curPage},
+            {QStringLiteral("start_time"), m_pageEnteredEpoch},
+            {QStringLiteral("duration"), elapsed}
+        });
+    }
+    QJsonObject payload{
+        {QStringLiteral("device_id"), QStringLiteral("pc-qt6")},
+        {QStringLiteral("platform"), QStringLiteral("linux-qt6")},
+        {QStringLiteral("books"), QJsonArray{bookEntry}},
+        {QStringLiteral("page_events"), events}
+    };
+
+    QNetworkRequest request(m_base.resolved(QUrl(QStringLiteral("/api/sync/stats"))));
+    request.setTransferTimeout(15000);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Origin", m_base.toString().toUtf8());
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    m_pageEnteredEpoch = now;
 }
 
 void Controller::saveProgress() {
@@ -1696,6 +1758,11 @@ void Controller::setPosition(int position) {
     emit textChanged();
     emit pageChanged();
     setPageImageUrl(pageUrlFor(page()));
+    const int newPage = page();
+    if (newPage != m_lastStatsPage) {
+        m_pageEnteredEpoch = QDateTime::currentSecsSinceEpoch();
+        m_lastStatsPage = newPage;
+    }
     scheduleProgressSave();
     if (m_format == QStringLiteral("pdf") && !m_textView && !m_parts.isEmpty())
         requestHighlight(page(), m_position);
@@ -2442,6 +2509,24 @@ void Controller::importBook() {
             return;
         QMetaObject::invokeMethod(this, [this, path] { importBook(path); });
     });
+}
+
+void Controller::importBookPath(const QString &pathOrUrl) {
+    const QString trimmed = pathOrUrl.trimmed();
+    const QUrl url(trimmed);
+    const QString localPath = url.isLocalFile() ? url.toLocalFile() : trimmed;
+    if (localPath.isEmpty()) {
+        setError(tr("Ruta de archivo inválida."));
+        return;
+    }
+    const QString suffix = QFileInfo(localPath).suffix().toLower();
+    if (suffix != QStringLiteral("pdf") && suffix != QStringLiteral("epub")) {
+        setError(tr("Formato no soportado. Solo se admiten archivos PDF o EPUB."));
+        return;
+    }
+    if (!m_ready)
+        return;
+    importBook(localPath);
 }
 
 void Controller::importBook(const QString &path) {

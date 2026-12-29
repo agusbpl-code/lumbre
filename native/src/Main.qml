@@ -255,6 +255,12 @@ ApplicationWindow {
             { label: qsTr("Enviar a Kindle"), hint: "Sync", kind: "action", run: function() { backend.sendCurrentBookToDevice("kindle"); } },
             { label: qsTr("Sincronizar"), hint: "Sync", kind: "action", run: function() { backend.triggerSync(); } },
             { label: qsTr("Smart Jump"), hint: "Ctrl+J", kind: "action", run: function() { backend.smartJump(); } },
+            { label: qsTr("Marcar página"), hint: "M", kind: "action", run: function() {
+                if (backend.size > 0) backend.addAnnotation(qsTr("Marcador · Pág. %1").arg(backend.page), "cyan");
+            } },
+            { label: qsTr("Resaltar fragmento"), hint: "Shift+H", kind: "action", run: function() {
+                if (backend.size > 0) backend.addAnnotation("", win.selectedNoteColor || "yellow");
+            } },
             { label: qsTr("Ir a página"), hint: "Ctrl+G", kind: "action", run: function() {
                 if (backend.pages > 1) {
                     goToPageInput.text = String(backend.page);
@@ -384,6 +390,18 @@ ApplicationWindow {
         sequence: "F"
         enabled: win.readerShortcuts
         onActivated: backend.toggleFollowReader()
+    }
+    Shortcut {
+        sequence: "M"
+        enabled: win.readerShortcuts
+        autoRepeat: false
+        onActivated: backend.addAnnotation(qsTr("Marcador · Pág. %1").arg(backend.page), "cyan")
+    }
+    Shortcut {
+        sequence: "Shift+H"
+        enabled: win.readerShortcuts
+        autoRepeat: false
+        onActivated: backend.addAnnotation("", win.selectedNoteColor || "yellow")
     }
     Shortcut {
         sequence: "Ctrl+F"
@@ -1932,6 +1950,8 @@ ApplicationWindow {
                     { keys: "+ / - / 0", action: qsTr("Acercar, alejar o restablecer el zoom") },
                     { keys: "Z / Esc", action: qsTr("Alternar o salir del modo foco") },
                     { keys: "F", action: qsTr("Seguir o dejar de seguir al lector") },
+                    { keys: "M", action: qsTr("Marcar la página actual") },
+                    { keys: "Shift+H", action: qsTr("Resaltar el fragmento actual") },
                     { keys: "Ctrl+F", action: qsTr("Buscar en el libro") },
                     { keys: "Ctrl+B", action: qsTr("Mostrar u ocultar notas e índice") },
                     { keys: "Ctrl+J", action: qsTr("Smart Jump a figura/referencia") },
@@ -1955,6 +1975,66 @@ ApplicationWindow {
                     Label { text: modelData.action }
                 }
             }
+        }
+    }
+
+    DropArea {
+        id: fileDropArea
+        objectName: "fileDropArea"
+        anchors.fill: parent
+        z: 100
+        keys: ["text/uri-list"]
+
+        function isSupportedUrl(url) {
+            const s = String(url || "").toLowerCase();
+            return s.endsWith(".pdf") || s.endsWith(".epub");
+        }
+
+        onEntered: function(drag) {
+            if (!drag.hasUrls) {
+                drag.accepted = false;
+                return;
+            }
+            for (let i = 0; i < drag.urls.length; ++i) {
+                if (isSupportedUrl(drag.urls[i])) {
+                    drag.accepted = true;
+                    return;
+                }
+            }
+            drag.accepted = false;
+        }
+
+        onDropped: function(drop) {
+            if (!drop.hasUrls)
+                return;
+            for (let i = 0; i < drop.urls.length; ++i) {
+                const candidate = String(drop.urls[i]);
+                if (isSupportedUrl(candidate)) {
+                    backend.importBookPath(candidate);
+                    drop.acceptProposedAction();
+                    return;
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        objectName: "fileDropOverlay"
+        anchors.fill: parent
+        anchors.margins: 12
+        z: 101
+        visible: fileDropArea.containsDrag
+        color: Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.88)
+        border.color: theme.accent
+        border.width: 2
+        radius: theme.radius
+
+        Label {
+            anchors.centerIn: parent
+            text: qsTr("Soltá el PDF o EPUB para importar")
+            color: theme.accent
+            font.pixelSize: 20
+            font.bold: true
         }
     }
 }
