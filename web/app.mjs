@@ -354,11 +354,119 @@ function setStudyOpen(open) {
 }
 
 function setStudyTab(tab) {
-  activeTab = ['notes', 'toc', 'search'].includes(tab) ? tab : 'notes';
-  for (const name of ['notes', 'toc', 'search']) {
+  activeTab = ['notes', 'toc', 'search', 'sync'].includes(tab) ? tab : 'notes';
+  for (const name of ['notes', 'toc', 'search', 'sync']) {
     const selected = name === activeTab;
     $(`tab-${name}`).setAttribute('aria-selected', String(selected));
     $(`pane-${name}`).hidden = !selected;
+  }
+  if (activeTab === 'sync') refreshSyncPanel();
+}
+
+function drawRenderToggles() {
+  const einkBtn = $('eink-toggle');
+  const cropBtn = $('crop-toggle');
+  if (einkBtn) einkBtn.setAttribute('aria-pressed', String(einkMode));
+  if (cropBtn) cropBtn.setAttribute('aria-pressed', String(autocrop));
+}
+
+function setSyncStatus(text) {
+  const el = $('sync-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
+function renderSyncItems(items, mode) {
+  const list = $('memory-list');
+  if (!list) return;
+  list.replaceChildren();
+  if (!Array.isArray(items) || !items.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = mode === 'memory'
+      ? 'Sin coincidencias en memoria SSOT.'
+      : 'Sin dispositivos registrados todavía.';
+    list.append(empty);
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement('div');
+    card.className = 'study-item';
+    const head = document.createElement('div');
+    head.className = 'study-item-head';
+    head.textContent = mode === 'memory'
+      ? `[${item.scope || 'memoria'}]`
+      : `${item.name || item.device_id || 'dispositivo'} · pend: ${item.pending_queue || 0}`;
+    const body = document.createElement('p');
+    body.className = 'study-item-note';
+    body.textContent = mode === 'memory'
+      ? String(item.content || '')
+      : `Última sync: ${item.last_sync || '—'}`;
+    card.append(head, body);
+    list.append(card);
+  }
+}
+
+async function refreshSyncPanel() {
+  try {
+    const [devRes, statsRes] = await Promise.all([
+      get('/api/devices'),
+      get('/api/sync/stats'),
+    ]);
+    const statsEl = $('sync-stats');
+    if (statsEl && statsRes) {
+      const mins = Math.round((statsRes.today_seconds || 0) / 60);
+      statsEl.textContent = `Racha: ${statsRes.streak_days || 0} d · Hoy: ${mins} min · Libros: ${statsRes.total_books || 0}`;
+    }
+    renderSyncItems(devRes && devRes.devices ? devRes.devices : [], 'devices');
+  } catch (err) {
+    setSyncStatus(err.message || 'No se pudo cargar el estado de sync.');
+  }
+}
+
+async function sendCurrentBookToDevice(target) {
+  if (!book || !book.id) return;
+  try {
+    const res = await request(`/api/devices/${encodeURIComponent(target)}/queue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ book_id: book.id, title: book.title || book.id }),
+    });
+    if (!res.ok) throw new Error('No se pudo encolar el libro.');
+    setSyncStatus(`Encolado «${book.title || book.id}» para ${target}.`);
+    refreshSyncPanel();
+  } catch (err) {
+    setSyncStatus(err.message || 'Error al enviar.');
+  }
+}
+
+async function triggerSync() {
+  try {
+    const res = await request('/api/sync/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const data = await res.json();
+    setSyncStatus(data.ok ? 'Sincronización completa.' : 'Modo local (sin hub remoto configurado).');
+    refreshSyncPanel();
+  } catch (err) {
+    setSyncStatus(err.message || 'Error al sincronizar.');
+  }
+}
+
+async function searchMemory(query) {
+  const q = String(query || '').trim();
+  if (!q) {
+    refreshSyncPanel();
+    return;
+  }
+  try {
+    const data = await get(`/api/sync/memory?q=${encodeURIComponent(q)}`);
+    renderSyncItems(data && data.results ? data.results : [], 'memory');
+  } catch (err) {
+    setSyncStatus(err.message || 'Error buscando memoria.');
   }
 }
 
@@ -870,6 +978,25 @@ document.querySelectorAll('.swatch').forEach(btn => {
 });
 $('quick-highlight').onclick = () => createAnnotation();
 $('export-md').onclick = exportAnnotationsMarkdown;
+$('eink-toggle').onclick = () => {
+  einkMode = !einkMode;
+  localStorage.setItem('einkMode', einkMode ? '1' : '0');
+  drawRenderToggles();
+  if (typeof render === 'function') render();
+};
+$('crop-toggle').onclick = () => {
+  autocrop = !autocrop;
+  localStorage.setItem('autocrop', autocrop ? '1' : '0');
+  drawRenderToggles();
+  if (typeof render === 'function') render();
+};
+$('send-tablet').onclick = () => sendCurrentBookToDevice('tablet');
+$('send-kindle').onclick = () => sendCurrentBookToDevice('kindle');
+$('sync-now').onclick = () => triggerSync();
+$('memory-form').onsubmit = event => {
+  event.preventDefault();
+  searchMemory($('memory-input').value);
+};
 $('search-form').onsubmit = event => {
   event.preventDefault();
   runSearch($('search-input').value);
@@ -905,12 +1032,28 @@ document.addEventListener('keydown', event => {
     $('search-input').select();
     return;
   }
+  if (event.key === 'Escape' && studyOpen && !$('preferences').open) {
+    setStudyOpen(false);
+    return;
+  }
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || $('preferences').open ||
-      event.target.closest('input, textarea, select')) return;
+      isEditableTarget(event.target)) return;
   if (event.code === 'Space' && !event.target.closest('button, a')) { event.preventDefault(); toggle(); }
   if (event.code === 'KeyQ') { event.preventDefault(); interrupt(); }
+  if (event.key === '/') {
+    event.preventDefault();
+    setStudyOpen(true);
+    setStudyTab('search');
+    $('search-input').focus();
+    $('search-input').select();
+  }
+  if (event.key === 'e' || event.key === 'E') { $('eink-toggle').click(); }
+  if (event.key === 'c' || event.key === 'C') { $('crop-toggle').click(); }
+  if (event.key === 'j') { $('document').scrollBy({ top: 140, behavior: 'smooth' }); }
+  if (event.key === 'k') { $('document').scrollBy({ top: -140, behavior: 'smooth' }); }
 });
 
+drawRenderToggles();
 setStudyOpen(studyOpen);
 setStudyTab(activeTab);
 drawColorPicker();

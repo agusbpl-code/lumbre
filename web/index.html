@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Lector</title>
+  <title>Lumbre</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.mjs"></script>
 </head>
 <body>
 <header class="top">
-  <div class="brand"><span aria-hidden="true">◒</span> Lector</div>
+  <div class="brand"><span aria-hidden="true">◒</span> Lumbre</div>
   <div class="top-actions">
     <select id="library" aria-label="Biblioteca"></select>
     <button id="toggle-study" class="secondary" aria-expanded="false" aria-controls="study-sidebar" title="Notas, índice y búsqueda (Ctrl+F)">Estudio</button>
@@ -23,6 +23,7 @@
       <button type="button" role="tab" id="tab-notes" data-tab="notes" aria-selected="true" aria-controls="pane-notes">Notas</button>
       <button type="button" role="tab" id="tab-toc" data-tab="toc" aria-selected="false" aria-controls="pane-toc">Índice</button>
       <button type="button" role="tab" id="tab-search" data-tab="search" aria-selected="false" aria-controls="pane-search">Buscar</button>
+      <button type="button" role="tab" id="tab-sync" data-tab="sync" aria-selected="false" aria-controls="pane-sync">Sync</button>
     </div>
 
     <section id="pane-notes" class="study-pane" role="tabpanel" aria-labelledby="tab-notes">
@@ -56,12 +57,32 @@
       </form>
       <div id="search-results" class="study-list"><p class="empty">Escribí para buscar con Ctrl+F.</p></div>
     </section>
+
+    <section id="pane-sync" class="study-pane" role="tabpanel" aria-labelledby="tab-sync" hidden>
+      <div class="sync-grid">
+        <button type="button" id="send-tablet" class="secondary">→ Tablet</button>
+        <button type="button" id="send-kindle" class="secondary">→ Kindle</button>
+        <button type="button" id="sync-now" class="primary">Sincronizar</button>
+      </div>
+      <p id="sync-stats" class="empty">Racha: 0 d · Hoy: 0 min · Libros: 0</p>
+      <p id="sync-status" class="empty" hidden></p>
+      <form id="memory-form" class="search-form">
+        <label for="memory-input">Memoria SSOT</label>
+        <div class="search-row">
+          <input id="memory-input" type="search" placeholder="Buscar memoria…" autocomplete="off">
+          <button type="submit" id="memory-submit" class="secondary">Buscar</button>
+        </div>
+      </form>
+      <div id="memory-list" class="study-list"><p class="empty">Sin dispositivos ni recuerdos todavía.</p></div>
+    </section>
   </aside>
 
   <section class="document" aria-label="Documento">
     <header class="docbar">
       <div><small id="format"></small><h1 id="title">Abriendo biblioteca…</h1></div>
       <div class="navigation">
+        <button id="eink-toggle" class="secondary" aria-pressed="false" title="Vista E-Ink 4-bit (E)">E-Ink</button>
+        <button id="crop-toggle" class="secondary" aria-pressed="false" title="Autocrop de márgenes (C)">Recorte</button>
         <button id="view" title="Alternar entre la página y el texto extraído" hidden>Ver texto</button>
         <button id="previous" aria-label="Página o sección anterior" title="Anterior">←</button>
         <span id="page"></span>

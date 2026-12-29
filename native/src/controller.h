@@ -164,6 +164,7 @@ public:
     QString syncStatus() const { return m_syncStatus; }
     bool asking() const { return m_asking; }
     PageImageCache *pageImageCache() { return &m_pageImageCache; }
+    void setImageProviderRegistered(bool registered) { m_imageProviderRegistered = registered; }
 
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearAnswer();
@@ -279,6 +280,7 @@ private:
     void loadBook(const QString &id);
     void scheduleProgressSave();
     void saveProgress();
+    void executeSearchBook(const QString &query);
     void prefetchAdjacentPages(int currentPage);
     QUrl pageUrlFor(int pageNum) const;
     void refreshCurrentPageUrl();
@@ -400,6 +402,7 @@ private:
     bool m_progressDirty = false;
     QSet<int> m_prefetchedPages;
     PageImageCache m_pageImageCache;
+    bool m_imageProviderRegistered = false;
     bool m_einkMode = false;
     bool m_autocrop = false;
     QList<int> m_jumpStack;
@@ -415,6 +418,8 @@ private:
     double m_playbackSpeed = 1.0;
     QString m_exportedMarkdown;
     QPointer<QNetworkReply> m_searchReply;
+    QTimer m_searchDebounce;
+    QString m_pendingSearch;
     VoiceInput *m_voiceInput = nullptr;
     bool m_wakeAvailable = false;
     bool m_conversationEnabled = false;

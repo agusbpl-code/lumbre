@@ -137,6 +137,12 @@ Controller::Controller(QObject *parent) : QObject(parent), m_network(new QNetwor
     m_progressTimer.setSingleShot(true);
     m_progressTimer.setInterval(250);
     connect(&m_progressTimer, &QTimer::timeout, this, &Controller::saveProgress);
+
+    m_searchDebounce.setSingleShot(true);
+    m_searchDebounce.setInterval(120);
+    connect(&m_searchDebounce, &QTimer::timeout, this, [this] {
+        executeSearchBook(m_pendingSearch);
+    });
     m_audioDirectory.setAutoRemove(true);
     m_filePicker = new PortalFilePicker(this);
     m_voiceInput = new MicrophoneInput(this);
@@ -1752,7 +1758,7 @@ void Controller::setPageImageUrl(const QUrl &url) {
 }
 
 QUrl Controller::fastPageImageUrl() const {
-    if (m_format == QStringLiteral("pdf") && !m_bookId.isEmpty()) {
+    if (m_imageProviderRegistered && m_format == QStringLiteral("pdf") && !m_bookId.isEmpty()) {
         const QString cacheKey = QStringLiteral("%1/%2/%3/%4")
             .arg(m_bookId).arg(page()).arg(m_einkMode ? 1 : 0).arg(m_autocrop ? 1 : 0);
         if (m_pageImageCache.contains(cacheKey))
@@ -1986,7 +1992,7 @@ void Controller::searchMemory(const QString &query) {
 void Controller::prefetchAdjacentPages(int currentPage) {
     if (!m_ready || m_format != QStringLiteral("pdf") || m_bookId.isEmpty())
         return;
-    for (int target : {currentPage + 1, currentPage + 2, currentPage - 1, currentPage - 2}) {
+    for (int target : {currentPage, currentPage + 1, currentPage + 2, currentPage - 1, currentPage - 2}) {
         if (target < 1 || target > m_pages || m_prefetchedPages.contains(target))
             continue;
         m_prefetchedPages.insert(target);
@@ -2253,16 +2259,28 @@ void Controller::searchBook(const QString &query) {
         m_searchQuery = trimmed;
         emit searchQueryChanged();
     }
+    m_pendingSearch = trimmed;
     if (m_searchReply) {
         m_searchReply->abort();
         m_searchReply = nullptr;
     }
     if (!m_ready || trimmed.isEmpty()) {
+        m_searchDebounce.stop();
         if (!m_searchResults.isEmpty()) {
             m_searchResults.clear();
             emit searchResultsChanged();
         }
         return;
+    }
+    m_searchDebounce.start();
+}
+
+void Controller::executeSearchBook(const QString &trimmed) {
+    if (!m_ready || trimmed.isEmpty())
+        return;
+    if (m_searchReply) {
+        m_searchReply->abort();
+        m_searchReply = nullptr;
     }
     QUrl url = m_base.resolved(QUrl(QStringLiteral("/search")));
     QUrlQuery q;
