@@ -864,6 +864,7 @@ void lux_http_stop_audio(void) {
         int st = 0;
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r != pid && !(r < 0 && errno == ECHILD)) {
+            kill(-pid, SIGTERM);
             kill(pid, SIGTERM);
             struct timespec ts;
             ts.tv_sec = 0;
@@ -878,6 +879,7 @@ void lux_http_stop_audio(void) {
                 nanosleep(&ts, NULL);
             }
             if (!reaped) {
+                kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
                 }
@@ -951,27 +953,100 @@ static int write_temp_audio(const uint8_t *data, size_t len, char *out_path, siz
     return 0;
 }
 
-int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
-    if (!host || host[0] == '\0' || port <= 0 || port > 65535 ||
-        !text || text[0] == '\0') {
+static volatile sig_atomic_t g_tts_stop = 0;
+
+static void on_tts_term(int sig) {
+    (void)sig;
+    g_tts_stop = 1;
+}
+
+static size_t tts_utf8_len(const char *s) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) return c ? 1 : 0;
+    if ((c & 0xE0) == 0xC0) return (s[1] != '\0') ? 2 : 1;
+    if ((c & 0xF0) == 0xE0) return (s[1] && s[2]) ? 3 : 1;
+    if ((c & 0xF8) == 0xF0) return (s[1] && s[2] && s[3]) ? 4 : 1;
+    return 1;
+}
+
+static size_t next_speak_chunk(const char *text, size_t *pos, size_t max_bytes) {
+    size_t i = *pos;
+    while (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+        i++;
+    }
+    *pos = i;
+    if (text[i] == '\0') {
         return 0;
     }
 
-    size_t t_esc_len = json_escaped_len(text);
-    /* {"text": ""} */
+    size_t start = i;
+    size_t last_sent = 0;
+    size_t last_space = 0;
+    while (text[i] != '\0' && (i - start) < max_bytes) {
+        size_t cl = tts_utf8_len(text + i);
+        if (cl == 0 || (i - start) + cl > max_bytes) {
+            break;
+        }
+        char ch = text[i];
+        char nx = text[i + cl];
+        if ((ch == '.' || ch == '!' || ch == '?' || ch == '\n') &&
+            (nx == ' ' || nx == '\n' || nx == '\r' || nx == '\0') &&
+            (i - start) >= 40) {
+            last_sent = (i - start) + cl;
+        }
+        if ((ch == ' ' || ch == '\t' || ch == '\n') && (i - start) >= 40) {
+            last_space = i - start;
+        }
+        i += cl;
+    }
+
+    if (text[i] == '\0') {
+        return i - start;
+    }
+    if (last_sent > 0) {
+        return last_sent;
+    }
+    if (last_space > 0) {
+        return last_space;
+    }
+    return (i > start) ? (i - start) : tts_utf8_len(text + start);
+}
+
+static int fetch_speak_wav(
+    const char *host,
+    int32_t port,
+    const char *text_slice,
+    size_t text_len,
+    uint8_t **out_audio,
+    size_t *out_len
+) {
+    *out_audio = NULL;
+    *out_len = 0;
+    if (!host || !text_slice || text_len == 0) {
+        return 0;
+    }
+    char *chunk = (char *)malloc(text_len + 1);
+    if (!chunk) {
+        return 0;
+    }
+    memcpy(chunk, text_slice, text_len);
+    chunk[text_len] = '\0';
+
+    size_t t_esc_len = json_escaped_len(chunk);
     size_t body_cap = t_esc_len + 16;
     char *body = (char *)malloc(body_cap);
     if (!body) {
+        free(chunk);
         return 0;
     }
-
     size_t bpos = 0;
     memcpy(body + bpos, "{\"text\": \"", 10);
     bpos += 10;
-    bpos += write_json_escaped(body + bpos, text);
+    bpos += write_json_escaped(body + bpos, chunk);
     memcpy(body + bpos, "\"}", 2);
     bpos += 2;
     body[bpos] = '\0';
+    free(chunk);
 
     size_t hdr_cap = strlen(host) + 256;
     char *hdr = (char *)malloc(hdr_cap);
@@ -979,7 +1054,6 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
         free(body);
         return 0;
     }
-
     int hdr_len = snprintf(
         hdr,
         hdr_cap,
@@ -1001,21 +1075,19 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
         return 0;
     }
 
-    int64_t deadline_ms = now_ms() + LUX_HTTP_SPEAK_TIMEOUT_MS;
+    int64_t deadline_ms = now_ms() + 25000;
     int fd = connect_with_timeout(host, port, deadline_ms);
     if (fd < 0) {
         free(hdr);
         free(body);
         return 0;
     }
-
     int send_rc = send_all(fd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms);
     if (send_rc == 0) {
         send_rc = send_all(fd, (const uint8_t *)body, bpos, deadline_ms);
     }
     free(hdr);
     free(body);
-
     if (send_rc < 0) {
         close(fd);
         return 0;
@@ -1028,19 +1100,16 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
     if (recv_rc < 0) {
         return 0;
     }
-
     if (parse_http_status((const char *)resp, resp_len) != 200) {
         free(resp);
         return 0;
     }
-
     const char *resp_str = (const char *)resp;
     const char *sep = strstr(resp_str, "\r\n\r\n");
     if (!sep) {
         free(resp);
         return 0;
     }
-
     size_t resp_hdr_len = (size_t)(sep - resp_str);
     const char *resp_body = sep + 4;
     size_t resp_body_len = resp_len - resp_hdr_len - 4;
@@ -1055,26 +1124,29 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
         }
         audio_ptr = (const uint8_t *)decoded;
     }
-
     if (audio_len <= 100) {
         free(decoded);
         free(resp);
         return 0;
     }
-
-    lux_http_stop_audio();
-
-    int wrote = write_temp_audio(audio_ptr, audio_len, g_audio_path, sizeof(g_audio_path));
-    free(decoded);
-    free(resp);
-    if (wrote < 0) {
+    uint8_t *out = (uint8_t *)malloc(audio_len);
+    if (!out) {
+        free(decoded);
+        free(resp);
         return 0;
     }
+    memcpy(out, audio_ptr, audio_len);
+    free(decoded);
+    free(resp);
+    *out_audio = out;
+    *out_len = audio_len;
+    return 1;
+}
 
+static pid_t spawn_audio_player(const char *path) {
     pid_t pid = fork();
     if (pid < 0) {
-        unlink_audio_file();
-        return 0;
+        return -1;
     }
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -1087,29 +1159,150 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
             }
         }
         close_extra_fds(-1);
-        execlp("pw-play", "pw-play", g_audio_path, (char *)NULL);
-        execlp("paplay", "paplay", g_audio_path, (char *)NULL);
+        execlp("pw-play", "pw-play", path, (char *)NULL);
+        execlp("paplay", "paplay", path, (char *)NULL);
         execlp("ffplay", "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-               g_audio_path, (char *)NULL);
-        execlp("aplay", "aplay", g_audio_path, (char *)NULL);
+               path, (char *)NULL);
+        execlp("aplay", "aplay", path, (char *)NULL);
         _exit(127);
     }
+    return pid;
+}
 
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 20 * 1000 * 1000;
-    nanosleep(&ts, NULL);
-    int st = 0;
-    pid_t r = waitpid(pid, &st, WNOHANG);
-    if (r == pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
-        unlink_audio_file();
+int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535 ||
+        !text || text[0] == '\0') {
         return 0;
     }
 
-    g_audio_pid = (r == 0) ? pid : -1;
-    if (r != 0) {
-        unlink_audio_file();
+    lux_http_stop_audio();
+
+    size_t pos = 0;
+    size_t first_len = next_speak_chunk(text, &pos, 260);
+    if (first_len == 0) {
+        return 0;
     }
+    size_t first_start = pos;
+    pos += first_len;
+
+    uint8_t *first_audio = NULL;
+    size_t first_audio_len = 0;
+    if (!fetch_speak_wav(host, port, text + first_start, first_len, &first_audio, &first_audio_len)) {
+        return 0;
+    }
+
+    int wrote = write_temp_audio(first_audio, first_audio_len, g_audio_path, sizeof(g_audio_path));
+    free(first_audio);
+    if (wrote < 0) {
+        return 0;
+    }
+
+    size_t peek_pos = pos;
+    int has_more = (next_speak_chunk(text, &peek_pos, 280) > 0);
+    if (!has_more) {
+        pid_t pid = spawn_audio_player(g_audio_path);
+        if (pid < 0) {
+            unlink_audio_file();
+            return 0;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 20 * 1000 * 1000;
+        nanosleep(&ts, NULL);
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+            unlink_audio_file();
+            return 0;
+        }
+        g_audio_pid = (r == 0) ? pid : -1;
+        if (r != 0) {
+            unlink_audio_file();
+        }
+        return 1;
+    }
+
+    /* Stream remaining chunks in a dedicated process group with 1-chunk prefetch */
+    char *rest_copy = strdup(text + pos);
+    if (!rest_copy) {
+        unlink_audio_file();
+        return 0;
+    }
+    char first_path[256];
+    strncpy(first_path, g_audio_path, sizeof(first_path) - 1);
+    first_path[sizeof(first_path) - 1] = '\0';
+
+    pid_t worker = fork();
+    if (worker < 0) {
+        free(rest_copy);
+        unlink_audio_file();
+        return 0;
+    }
+    if (worker == 0) {
+        setsid();
+        signal(SIGTERM, on_tts_term);
+        signal(SIGINT, on_tts_term);
+        close_extra_fds(-1);
+
+        char cur_path[256];
+        strncpy(cur_path, first_path, sizeof(cur_path) - 1);
+        cur_path[sizeof(cur_path) - 1] = '\0';
+        size_t rpos = 0;
+
+        while (!g_tts_stop && cur_path[0] != '\0') {
+            pid_t player = spawn_audio_player(cur_path);
+
+            /* Prefetch next chunk while current chunk plays */
+            char next_path[256];
+            next_path[0] = '\0';
+            if (!g_tts_stop) {
+                size_t nlen = next_speak_chunk(rest_copy, &rpos, 280);
+                if (nlen > 0) {
+                    size_t nstart = rpos;
+                    rpos += nlen;
+                    uint8_t *naudio = NULL;
+                    size_t naudio_len = 0;
+                    if (fetch_speak_wav(host, port, rest_copy + nstart, nlen, &naudio, &naudio_len)) {
+                        write_temp_audio(naudio, naudio_len, next_path, sizeof(next_path));
+                        free(naudio);
+                    }
+                }
+            }
+
+            if (player > 0) {
+                int pst = 0;
+                while (!g_tts_stop) {
+                    pid_t wr = waitpid(player, &pst, WNOHANG);
+                    if (wr == player || (wr < 0 && errno == ECHILD)) {
+                        break;
+                    }
+                    struct timespec nap;
+                    nap.tv_sec = 0;
+                    nap.tv_nsec = 25 * 1000 * 1000;
+                    nanosleep(&nap, NULL);
+                }
+                if (g_tts_stop) {
+                    kill(player, SIGTERM);
+                    waitpid(player, &pst, 0);
+                }
+            }
+
+            unlink(cur_path);
+            if (g_tts_stop) {
+                if (next_path[0] != '\0') {
+                    unlink(next_path);
+                }
+                break;
+            }
+            strncpy(cur_path, next_path, sizeof(cur_path) - 1);
+            cur_path[sizeof(cur_path) - 1] = '\0';
+        }
+        free(rest_copy);
+        _exit(0);
+    }
+
+    free(rest_copy);
+    g_audio_pid = worker;
     return 1;
 }
 
