@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -81,6 +82,7 @@ typedef struct {
     char *modal_title;
     char *modal_lines;
     int32_t is_playing;
+    int32_t is_recording;
     int32_t spread_mode;
     int32_t last_stage_w;
 } LuxX11;
@@ -592,11 +594,43 @@ void *lux_x11_open(int32_t w, int32_t h, const char *title) {
 
 static void draw_text_clipped(cairo_t *cr, const char *txt, double tx, double ty, double max_w, double clip_top, double clip_h) {
     if (!txt || !txt[0] || max_w <= 4.0) return;
+    cairo_text_extents_t full_ext;
+    cairo_text_extents(cr, txt, &full_ext);
+    if (full_ext.width <= max_w) {
+        cairo_save(cr);
+        cairo_rectangle(cr, tx - 1.0, clip_top, max_w + 2.0, clip_h);
+        cairo_clip(cr);
+        cairo_move_to(cr, tx, ty);
+        cairo_show_text(cr, txt);
+        cairo_restore(cr);
+        return;
+    }
+
+    static const char ellipsis[] = "\xE2\x80\xA6"; /* … */
+    char buf[512];
+    size_t len = 0;
+    size_t best_len = 0;
+    while (txt[len] && len + 8 < sizeof(buf)) {
+        size_t cl = utf8_char_len(txt + len);
+        if (cl == 0 || len + cl + 4 >= sizeof(buf)) break;
+        memcpy(buf, txt, len + cl);
+        memcpy(buf + len + cl, ellipsis, sizeof(ellipsis));
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, buf, &ext);
+        if (ext.width > max_w) {
+            break;
+        }
+        len += cl;
+        best_len = len;
+    }
+    memcpy(buf, txt, best_len);
+    memcpy(buf + best_len, ellipsis, sizeof(ellipsis));
+
     cairo_save(cr);
     cairo_rectangle(cr, tx - 1.0, clip_top, max_w + 2.0, clip_h);
     cairo_clip(cr);
     cairo_move_to(cr, tx, ty);
-    cairo_show_text(cr, txt);
+    cairo_show_text(cr, buf);
     cairo_restore(cr);
 }
 
@@ -832,8 +866,9 @@ static void draw_modal(
     int cw = ww - 48;
     if (cw > 580) cw = 580;
     if (cw < 200) cw = 200;
+    int max_ch = (x->modal_mode == 3 || x->modal_mode == 4) ? 500 : 420;
     int ch = wh - 48;
-    if (ch > 420) ch = 420;
+    if (ch > max_ch) ch = max_ch;
     if (ch < 160) ch = 160;
     int cx = (ww - cw) / 2;
     int cy = (wh - ch) / 2;
@@ -859,7 +894,9 @@ static void draw_modal(
     const int th = 42;
     const char *mtitle = (x->modal_title && x->modal_title[0])
         ? x->modal_title
-        : (x->modal_mode == 1 ? "Biblioteca" : "Atajos de teclado");
+        : (x->modal_mode == 1 ? "Biblioteca"
+            : (x->modal_mode == 3 ? "Configuraci\xC3\xB3n"
+                : (x->modal_mode == 4 ? "Elegir modelo IA" : "Atajos de teclado")));
     cairo_set_font_size(cr, 13.5);
     set_rgb(cr, fg);
     draw_text_clipped(cr, mtitle, cx + 18, cy + th * 0.5 + 4.5, cw - 92, cy, th);
@@ -881,7 +918,7 @@ static void draw_modal(
     set_rgb(cr, muted);
     cairo_move_to(cr, ex + (ew - eext.width) * 0.5, ey + eh * 0.5 + 3.5);
     cairo_show_text(cr, "Esc");
-    add_btn_ev(x, ex, ey, ew, eh, 3, 9);
+    add_btn_ev(x, ex, ey, ew, eh, 3, 29);
 
     set_rgb(cr, bar_line);
     cairo_rectangle(cr, cx + 1, cy + th, cw - 2, 1);
@@ -891,26 +928,31 @@ static void draw_modal(
     cairo_rectangle(cr, cx + 1, cy + th + 1, cw - 2, ch - th - 2);
     cairo_clip(cr);
 
-    int body_y = cy + th + 10;
-    if (x->modal_mode == 1) {
-        /* Library modal: "<idx>\t<title>\t<page>" rows */
+    int body_y = cy + th + 8;
+    if (x->modal_mode == 1 || x->modal_mode == 3 || x->modal_mode == 4) {
+        /* Library (1), Settings (3), or Model Picker (4): "<idx>\t<title>\t<badge>" rows */
         const char *mlines = (x->modal_lines && x->modal_lines[0]) ? x->modal_lines : "";
         if (!mlines[0]) {
             cairo_set_font_size(cr, 12.0);
             set_rgb(cr, muted);
             cairo_move_to(cr, cx + 18, body_y + 20);
-            cairo_show_text(cr, "No hay libros en la biblioteca.");
+            const char *empty_txt = x->modal_mode == 4 ? "No hay modelos local_cli disponibles."
+                : (x->modal_mode == 3 ? "Sin opciones disponibles." : "No hay libros en la biblioteca.");
+            cairo_show_text(cr, empty_txt);
         } else {
-            const int row_h = 34;
+            const int row_h = (x->modal_mode == 3) ? 30 : 34;
+            const int hdr_h = 22;
+            const int row_ev = (x->modal_mode == 4) ? 11 : ((x->modal_mode == 3) ? 10 : 9);
             const char *p = mlines;
-            while (*p && body_y + row_h <= cy + ch - 8) {
+            int first_row = 1;
+            while (*p && body_y + hdr_h <= cy + ch - 6) {
                 const char *eol = strchr(p, '\n');
                 size_t rlen = eol ? (size_t)(eol - p) : strlen(p);
                 if (rlen > 0) {
                     const char *t1 = (const char *)memchr(p, '\t', rlen);
                     int idx_val = -1;
                     char title_buf[256] = "";
-                    char page_buf[32] = "";
+                    char page_buf[64] = "";
                     if (t1) {
                         size_t l1 = (size_t)(t1 - p);
                         char idx_buf[24];
@@ -944,39 +986,57 @@ static void draw_modal(
 
                     int rx = cx + 14;
                     int rw = cw - 28;
-                    rounded_rect(cr, rx, body_y, rw, row_h - 4, 4.0);
-                    set_rgb(cr, input_bg);
-                    cairo_fill_preserve(cr);
-                    set_rgba(cr, card_bd, 0.45);
-                    cairo_set_line_width(cr, 1.0);
-                    cairo_stroke(cr);
+                    if (idx_val < 0 && (x->modal_mode == 3 || x->modal_mode == 4)) {
+                        /* Compact uppercase muted section header (non-clickable) */
+                        if (!first_row) {
+                            body_y += 4;
+                            set_rgba(cr, bar_line, 0.75);
+                            cairo_rectangle(cr, rx, body_y, rw, 1);
+                            cairo_fill(cr);
+                            body_y += 4;
+                        }
+                        cairo_set_font_size(cr, 9.5);
+                        set_rgb(cr, muted);
+                        draw_text_clipped(cr, title_buf, rx + 2, body_y + 13.0, rw - 4, body_y, hdr_h);
+                        body_y += hdr_h;
+                    } else {
+                        if (body_y + row_h > cy + ch - 6) break;
+                        rounded_rect(cr, rx, body_y, rw, row_h - 4, 4.0);
+                        set_rgb(cr, input_bg);
+                        cairo_fill_preserve(cr);
+                        set_rgba(cr, card_bd, 0.45);
+                        cairo_set_line_width(cr, 1.0);
+                        cairo_stroke(cr);
 
-                    double max_tw = rw - 24;
-                    if (page_buf[0]) {
-                        cairo_set_font_size(cr, 10.5);
-                        cairo_text_extents_t pext;
-                        cairo_text_extents(cr, page_buf, &pext);
-                        int bw = (int)pext.width + 14;
-                        if (bw < 38) bw = 38;
-                        int bx = rx + rw - bw - 8;
-                        int by = body_y + 5;
-                        rounded_rect(cr, bx, by, bw, row_h - 14, 3.0);
-                        set_rgb(cr, badge_bg);
-                        cairo_fill(cr);
-                        set_rgb(cr, accent);
-                        cairo_move_to(cr, bx + (bw - pext.width) * 0.5, by + (row_h - 14) * 0.5 + 3.5);
-                        cairo_show_text(cr, page_buf);
-                        max_tw = bx - (rx + 12) - 8;
+                        double max_tw = rw - 24;
+                        if (page_buf[0]) {
+                            cairo_set_font_size(cr, 10.5);
+                            cairo_text_extents_t pext;
+                            cairo_text_extents(cr, page_buf, &pext);
+                            int bw = (int)pext.width + 14;
+                            if (bw < 38) bw = 38;
+                            int bx = rx + rw - bw - 8;
+                            int by = body_y + 4;
+                            int bh = row_h - 12;
+                            rounded_rect(cr, bx, by, bw, bh, 3.0);
+                            set_rgb(cr, badge_bg);
+                            cairo_fill(cr);
+                            set_rgb(cr, accent);
+                            cairo_move_to(cr, bx + (bw - pext.width) * 0.5, by + bh * 0.5 + 3.5);
+                            cairo_show_text(cr, page_buf);
+                            max_tw = bx - (rx + 12) - 8;
+                        }
+
+                        cairo_set_font_size(cr, (x->modal_mode == 3) ? 11.5 : 12.0);
+                        set_rgb(cr, fg);
+                        draw_text_clipped(cr, title_buf, rx + 12, body_y + (row_h - 4) * 0.5 + 4.0, max_tw, body_y, row_h - 4);
+
+                        if (idx_val >= 0) {
+                            add_btn_ev(x, rx, body_y, rw, row_h - 4, row_ev, idx_val);
+                        }
+                        body_y += row_h;
                     }
-
-                    cairo_set_font_size(cr, 12.0);
-                    set_rgb(cr, fg);
-                    draw_text_clipped(cr, title_buf, rx + 12, body_y + (row_h - 4) * 0.5 + 4.0, max_tw, body_y, row_h - 4);
-
-                    if (idx_val >= 0) {
-                        add_btn_ev(x, rx, body_y, rw, row_h - 4, 9, idx_val);
-                    }
-                    body_y += row_h;
+                    first_row = 0;
                 }
                 if (!eol) break;
                 p = eol + 1;
@@ -1058,7 +1118,8 @@ void lux_x11_set_overlay(
     x->modal_mode = modal_mode;
     free(x->modal_title); x->modal_title = lux_strdup(modal_title);
     free(x->modal_lines); x->modal_lines = lux_strdup(modal_lines);
-    x->is_playing = is_playing ? 1 : 0;
+    x->is_playing = (is_playing & 1) ? 1 : 0;
+    x->is_recording = (is_playing & 2) ? 1 : 0;
     x->spread_mode = spread_mode ? 1 : 0;
 }
 
@@ -1375,17 +1436,32 @@ int32_t lux_x11_present_focus(
         draw_icon_chevron(cr, rx + 15, cy, 1, fg);
         if (add_chrome_hits) add_btn(x, rx, 6, 28, 32, 1);
 
-        /* Page counter */
+        /* Page counter (shows inline "Ir a: <typed>" pill when typing goto command) */
+        int is_goto_inline = (x->text_mode && bottom_text && strncmp(bottom_text, ": ", 2) == 0);
+        char goto_lbl[96];
         const char *plbl = page_tok[0] ? page_tok : "1/1";
+        if (is_goto_inline) {
+            snprintf(goto_lbl, sizeof(goto_lbl), "Ir a: %s", bottom_text + 2);
+            plbl = goto_lbl;
+        }
         cairo_set_font_size(cr, 11.5);
         cairo_text_extents_t pext;
         cairo_text_extents(cr, plbl, &pext);
-        int pw_box = (int)pext.width + 18;
-        if (pw_box < 44) pw_box = 44;
+        int pw_box = (int)pext.width + (is_goto_inline ? 22 : 18);
+        if (pw_box < (is_goto_inline ? 64 : 44)) pw_box = is_goto_inline ? 64 : 44;
         rx -= pw_box;
-        set_rgb(cr, fg);
+        if (is_goto_inline) {
+            rounded_rect(cr, rx + 1, 9, pw_box - 2, 26, 4.0);
+            set_rgb(cr, badge_bg);
+            cairo_fill_preserve(cr);
+            set_rgb(cr, accent);
+            cairo_set_line_width(cr, 1.5);
+            cairo_stroke(cr);
+        }
+        set_rgb(cr, is_goto_inline ? accent : fg);
         cairo_move_to(cr, rx + (pw_box - pext.width) * 0.5, cy + 4.0);
         cairo_show_text(cr, plbl);
+        if (add_chrome_hits) add_btn(x, rx, 6, pw_box, 32, 11); /* Click page counter -> IR A (:) */
 
         rx -= 28;
         draw_icon_chevron(cr, rx + 14, cy, -1, fg);
@@ -1417,27 +1493,30 @@ int32_t lux_x11_present_focus(
         if (max_tw > 620) max_tw = 620;
         if (max_tw < 220) max_tw = 220;
 
-        /* Simple 1–4 line word wrap */
+        /* Simple 1–4 line UTF-8 safe word wrap */
         char lines[4][128];
         int nlines = 0;
         const char *p = toast_text;
         while (*p && nlines < 4) {
             size_t len = 0;
             size_t last_sp = 0;
-            while (p[len] && p[len] != '\n' && len < 120) {
+            while (p[len] && p[len] != '\n' && len + 4 < sizeof(lines[0])) {
+                size_t cl = utf8_char_len(p + len);
+                if (cl == 0 || len + cl >= sizeof(lines[0]) - 1) break;
                 if (p[len] == ' ') last_sp = len;
                 char tmp[128];
-                memcpy(tmp, p, len + 1);
-                tmp[len + 1] = '\0';
+                memcpy(tmp, p, len + cl);
+                tmp[len + cl] = '\0';
                 cairo_text_extents_t ext;
                 cairo_text_extents(cr, tmp, &ext);
-                if (ext.width > max_tw - 28) {
+                if (ext.width > max_tw - 28 && len > 0) {
                     if (last_sp > 0) len = last_sp;
                     break;
                 }
-                len++;
+                len += cl;
             }
-            if (len == 0 && p[0]) len = 1;
+            if (len == 0 && p[0]) len = utf8_char_len(p);
+            if (len >= sizeof(lines[0])) len = sizeof(lines[0]) - 1;
             memcpy(lines[nlines], p, len);
             lines[nlines][len] = '\0';
             nlines++;
@@ -1524,16 +1603,16 @@ int32_t lux_x11_present_focus(
         int right_w = 136;
         int ix = ww - right_w + 8;
         draw_icon_chat(cr, ix + 14, bcy, fg);
-        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 16);
+        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 28); /* Open Agent panel + focus LUX AI */
         ix += 32;
-        draw_icon_mic(cr, ix + 14, bcy, muted);
-        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 16);
+        draw_icon_mic(cr, ix + 14, bcy, x->is_recording ? 0xf7768eu : muted);
+        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 26); /* Voice dictation toggle */
         ix += 32;
         draw_icon_send(cr, ix + 14, bcy, is_input ? accent : fg);
-        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 16);
+        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 25); /* Send LUX AI prompt */
         ix += 32;
         draw_icon_sliders(cr, ix + 14, bcy, fg);
-        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 14);
+        if (add_chrome_hits) add_btn(x, ix, by + 8, 30, 32, 27); /* Open Settings modal */
 
         /* Wide rounded input box */
         int inp_x = 10 + bw + 8;
@@ -1552,23 +1631,52 @@ int32_t lux_x11_present_focus(
             cairo_rectangle(cr, inp_x + 10, by + 8, inp_w - 20, 32);
             cairo_clip(cr);
             cairo_set_font_size(cr, 12.5);
-            const char *disp = (in_txt[0] || is_input) ? in_txt : "Escribí una pregunta o comando…";
+            char clean_txt[1024];
+            size_t clen = 0;
+            size_t caret_byte = (size_t)-1;
+            if (is_input && in_txt[0]) {
+                for (size_t si = 0; in_txt[si] && clen + 1 < sizeof(clean_txt); si++) {
+                    if (in_txt[si] == '\x1f') {
+                        caret_byte = clen;
+                    } else {
+                        clean_txt[clen++] = in_txt[si];
+                    }
+                }
+            }
+            clean_txt[clen] = '\0';
+            if (caret_byte == (size_t)-1) caret_byte = clen;
+
+            double caret_x = 0.0;
+            if (is_input && caret_byte > 0) {
+                char pre[1024];
+                size_t pn = caret_byte < sizeof(pre) - 1 ? caret_byte : sizeof(pre) - 1;
+                memcpy(pre, clean_txt, pn);
+                pre[pn] = '\0';
+                cairo_text_extents_t pext;
+                cairo_text_extents(cr, pre, &pext);
+                caret_x = pext.x_advance;
+            }
+            double vis_w = (double)(inp_w - 28);
+            double scroll_x = 0.0;
+            if (is_input && vis_w > 10.0 && caret_x > vis_w) {
+                scroll_x = caret_x - vis_w;
+            }
+
+            const char *disp = (clean_txt[0] || is_input) ? clean_txt : "Escribí una pregunta o comando…";
             set_rgb(cr, is_input ? fg : muted);
-            cairo_move_to(cr, inp_x + 12, bcy + 4.5);
+            cairo_move_to(cr, inp_x + 12 - scroll_x, bcy + 4.5);
             cairo_show_text(cr, disp);
             if (is_input) {
-                cairo_text_extents_t cext;
-                cairo_text_extents(cr, disp, &cext);
                 set_rgb(cr, accent);
-                cairo_rectangle(cr, inp_x + 13 + cext.x_advance, bcy - 7, 1.5, 15);
+                cairo_rectangle(cr, inp_x + 13 + caret_x - scroll_x, bcy - 7, 1.5, 15);
                 cairo_fill(cr);
             }
             cairo_restore(cr);
         }
     }
 
-    /* 8. Centered Library (1) or Help (2) Modal */
-    if (x->modal_mode == 1 || x->modal_mode == 2) {
+    /* 8. Centered Library (1), Help (2), Settings (3), or Model Picker (4) Modal */
+    if (x->modal_mode == 1 || x->modal_mode == 2 || x->modal_mode == 3 || x->modal_mode == 4) {
         draw_modal(x, cr, ww, wh, theme, bar_line, input_bg, badge_bg, fg, muted, accent);
     }
 
@@ -1627,17 +1735,13 @@ static int32_t handle_left_release(
     x->dragging = 0;
     x->drag_x1 = mx;
     x->drag_y1 = my;
-    int dx0 = x->drag_x0 < x->drag_x1 ? x->drag_x0 : x->drag_x1;
-    int dy0 = x->drag_y0 < x->drag_y1 ? x->drag_y0 : x->drag_y1;
-    int dx1 = x->drag_x0 > x->drag_x1 ? x->drag_x0 : x->drag_x1;
-    int dy1 = x->drag_y0 > x->drag_y1 ? x->drag_y0 : x->drag_y1;
-    if ((dx1 - dx0) < 6 && (dy1 - dy0) < 6) return 1;
+    if (abs(x->drag_x1 - x->drag_x0) < 6 && abs(x->drag_y1 - x->drag_y0) < 6) return 1;
     if (x->last_img_w <= 0 || x->last_img_h <= 0) return 1;
 
-    float nx0 = clampf((float)(dx0 - x->last_dst_x) / (float)x->last_img_w, 0.0f, 1.0f);
-    float ny0 = clampf((float)(dy0 - x->last_dst_y) / (float)x->last_img_h, 0.0f, 1.0f);
-    float nx1 = clampf((float)(dx1 - x->last_dst_x) / (float)x->last_img_w, 0.0f, 1.0f);
-    float ny1 = clampf((float)(dy1 - x->last_dst_y) / (float)x->last_img_h, 0.0f, 1.0f);
+    float nx0 = clampf((float)(x->drag_x0 - x->last_dst_x) / (float)x->last_img_w, 0.0f, 1.0f);
+    float ny0 = clampf((float)(x->drag_y0 - x->last_dst_y) / (float)x->last_img_h, 0.0f, 1.0f);
+    float nx1 = clampf((float)(x->drag_x1 - x->last_dst_x) / (float)x->last_img_w, 0.0f, 1.0f);
+    float ny1 = clampf((float)(x->drag_y1 - x->last_dst_y) / (float)x->last_img_h, 0.0f, 1.0f);
     float cx = x->last_crop4[0], cy = x->last_crop4[1];
     float cw = x->last_crop4[2] > 0.001f ? x->last_crop4[2] : 1.0f;
     float ch = x->last_crop4[3] > 0.001f ? x->last_crop4[3] : 1.0f;
@@ -1779,9 +1883,22 @@ int32_t lux_x11_poll_event(void *raw, int32_t *out_a, int32_t *out_b, int32_t *o
         char buf[16];
         KeySym ks = 0;
         int len = XLookupString(&ev.xkey, buf, (int)sizeof(buf) - 1, &ks, NULL);
+        int ctrl = (ev.xkey.state & ControlMask) != 0;
         if (x->text_mode) {
+            if (ctrl && (ks == XK_BackSpace || ks == XK_w || ks == XK_W)) { *out_a = 23; return 5; }
+            if (ctrl && ks == XK_Delete) { *out_a = 24; return 5; }
+            if (ctrl && ks == XK_Left) { *out_a = 18; return 5; }
+            if (ctrl && ks == XK_Right) { *out_a = 19; return 5; }
+            if (ctrl && (ks == XK_v || ks == XK_V)) { *out_a = 22; return 5; }
+            if (ctrl && (ks == XK_c || ks == XK_C)) { *out_a = 3; return 5; }
+            if (ctrl && (ks == XK_u || ks == XK_U)) { *out_a = 21; return 5; }
+            if (ks == XK_Home || (ctrl && (ks == XK_a || ks == XK_A))) { *out_a = 1; return 5; }
+            if (ks == XK_End || (ctrl && (ks == XK_e || ks == XK_E))) { *out_a = 5; return 5; }
+            if (ks == XK_Left) { *out_a = 2; return 5; }
+            if (ks == XK_Right) { *out_a = 6; return 5; }
+            if (ks == XK_Delete) { *out_a = 127; return 5; }
             if (ks == XK_Return || ks == XK_KP_Enter) { *out_a = 13; return 5; }
-            if (ks == XK_BackSpace || ks == XK_Delete) { *out_a = 8; return 5; }
+            if (ks == XK_BackSpace) { *out_a = 8; return 5; }
             if (ks == XK_Escape) { *out_a = 27; return 5; }
             if (len >= 1 && (unsigned char)buf[0] >= 32 && (unsigned char)buf[0] <= 126) {
                 *out_a = (int32_t)(unsigned char)buf[0];
@@ -1790,7 +1907,6 @@ int32_t lux_x11_poll_event(void *raw, int32_t *out_a, int32_t *out_b, int32_t *o
             return 0;
         }
         int32_t code = 0;
-        int ctrl = (ev.xkey.state & ControlMask) != 0;
         if (ctrl && (ks == XK_l || ks == XK_L)) code = 19;
         else if (ctrl && (ks == XK_b || ks == XK_B)) code = 23;
         else if (ks == XK_Next || ks == XK_Right || ks == XK_Down || ks == XK_space || ks == XK_j) code = 1;
@@ -1801,7 +1917,8 @@ int32_t lux_x11_poll_event(void *raw, int32_t *out_a, int32_t *out_b, int32_t *o
         else if (ks == XK_minus || ks == XK_KP_Subtract) code = 6;
         else if (ks == XK_0) code = 7;
         else if (ks == XK_c) code = 8;
-        else if (ks == XK_Escape || ks == XK_q) code = 9;
+        else if (ks == XK_Escape) code = 29;
+        else if (ks == XK_q) code = 9;
         else if (ks == XK_slash) code = 10;
         else if (ks == XK_colon) code = 11;
         else if (ks == XK_n) code = 12;

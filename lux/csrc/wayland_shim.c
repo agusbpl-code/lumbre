@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -70,6 +72,16 @@ typedef struct LuxWl {
     int32_t configured;
     int32_t closed;
     int32_t text_mode;
+
+    int32_t rep_rate;
+    int32_t rep_delay;
+    int32_t rep_active;
+    uint32_t rep_key;
+    int32_t rep_a;
+    int32_t rep_b;
+    int32_t rep_c;
+    int32_t rep_d;
+    int64_t rep_next_ms;
 
     int32_t hover_top;
     int32_t hover_bot;
@@ -286,13 +298,22 @@ static void kbd_enter(
     (void)data; (void)kbd; (void)serial; (void)surface; (void)keys;
 }
 
+static int64_t wl_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 static void kbd_leave(
     void *data,
     struct wl_keyboard *kbd,
     uint32_t serial,
     struct wl_surface *surface
 ) {
-    (void)data; (void)kbd; (void)serial; (void)surface;
+    (void)kbd; (void)serial; (void)surface;
+    LuxWl *w = (LuxWl *)data;
+    if (!w) return;
+    w->rep_active = 0;
 }
 
 static void kbd_key(
@@ -305,28 +326,84 @@ static void kbd_key(
 ) {
     (void)kbd; (void)serial; (void)time;
     LuxWl *w = (LuxWl *)data;
-    if (!w || !w->xkb_state || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    if (!w || !w->xkb_state) return;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (w->rep_active && key == w->rep_key) {
+            w->rep_active = 0;
+        }
+        return;
+    }
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
 
     xkb_keycode_t keycode = key + 8;
     xkb_keysym_t ks = xkb_state_key_get_one_sym(w->xkb_state, keycode);
 
     if (w->text_mode) {
-        if (ks == XKB_KEY_Return || ks == XKB_KEY_KP_Enter) {
-            push_event(w, 5, 13, 0, 0, 0);
-            return;
+        int ctrl = xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+        int32_t ra = 0, rb = 0, rc = 0, rd = 0;
+        int repeatable = 0;
+        if (ctrl && (ks == XKB_KEY_BackSpace || ks == XKB_KEY_w || ks == XKB_KEY_W)) {
+            ra = 23; repeatable = 1;
+        } else if (ks == XKB_KEY_BackSpace) {
+            ra = 8; repeatable = 1;
+        } else if (ctrl && ks == XKB_KEY_Delete) {
+            ra = 24; repeatable = 1;
+        } else if (ks == XKB_KEY_Delete) {
+            ra = 127; repeatable = 1;
+        } else if (ctrl && ks == XKB_KEY_Left) {
+            ra = 18; repeatable = 1;
+        } else if (ctrl && ks == XKB_KEY_Right) {
+            ra = 19; repeatable = 1;
+        } else if (ks == XKB_KEY_Left) {
+            ra = 2; repeatable = 1;
+        } else if (ks == XKB_KEY_Right) {
+            ra = 6; repeatable = 1;
+        } else if (ks == XKB_KEY_Home || (ctrl && (ks == XKB_KEY_a || ks == XKB_KEY_A))) {
+            ra = 1;
+        } else if (ks == XKB_KEY_End || (ctrl && (ks == XKB_KEY_e || ks == XKB_KEY_E))) {
+            ra = 5;
+        } else if (ctrl && (ks == XKB_KEY_v || ks == XKB_KEY_V)) {
+            ra = 22;
+        } else if (ctrl && (ks == XKB_KEY_c || ks == XKB_KEY_C)) {
+            ra = 3;
+        } else if (ctrl && (ks == XKB_KEY_u || ks == XKB_KEY_U)) {
+            ra = 21;
+        } else if (ks == XKB_KEY_Return || ks == XKB_KEY_KP_Enter) {
+            ra = 13;
+        } else if (ks == XKB_KEY_Escape) {
+            ra = 27;
+        } else {
+            char buf[16];
+            int len = xkb_state_key_get_utf8(w->xkb_state, keycode, buf, sizeof(buf));
+            if (len == 1 && (unsigned char)buf[0] >= 32 && (unsigned char)buf[0] <= 126) {
+                ra = (int32_t)(unsigned char)buf[0];
+                repeatable = 1;
+            } else if (len >= 2 && len <= 4 && (unsigned char)buf[0] >= 0x80) {
+                int32_t packed = 0;
+                for (int i = 0; i < len; i++) {
+                    packed |= ((int32_t)(unsigned char)buf[i]) << (i * 8);
+                }
+                ra = 30;
+                rb = len;
+                rc = packed;
+                repeatable = 1;
+            } else {
+                w->rep_active = 0;
+                return;
+            }
         }
-        if (ks == XKB_KEY_BackSpace || ks == XKB_KEY_Delete) {
-            push_event(w, 5, 8, 0, 0, 0);
-            return;
-        }
-        if (ks == XKB_KEY_Escape) {
-            push_event(w, 5, 27, 0, 0, 0);
-            return;
-        }
-        char buf[16];
-        int len = xkb_state_key_get_utf8(w->xkb_state, keycode, buf, sizeof(buf));
-        if (len >= 1 && (unsigned char)buf[0] >= 32 && (unsigned char)buf[0] <= 126) {
-            push_event(w, 5, (int32_t)(unsigned char)buf[0], 0, 0, 0);
+        push_event(w, 5, ra, rb, rc, rd);
+        if (repeatable && w->rep_rate > 0) {
+            int32_t delay = w->rep_delay > 0 ? w->rep_delay : 400;
+            w->rep_active = 1;
+            w->rep_key = key;
+            w->rep_a = ra;
+            w->rep_b = rb;
+            w->rep_c = rc;
+            w->rep_d = rd;
+            w->rep_next_ms = wl_now_ms() + delay;
+        } else {
+            w->rep_active = 0;
         }
         return;
     }
@@ -343,7 +420,8 @@ static void kbd_key(
     else if (ks == XKB_KEY_minus || ks == XKB_KEY_KP_Subtract) code = 6;
     else if (ks == XKB_KEY_0) code = 7;
     else if (ks == XKB_KEY_c) code = 8;
-    else if (ks == XKB_KEY_Escape || ks == XKB_KEY_q) code = 9;
+    else if (ks == XKB_KEY_Escape) code = 29;
+    else if (ks == XKB_KEY_q) code = 9;
     else if (ks == XKB_KEY_slash) code = 10;
     else if (ks == XKB_KEY_colon) code = 11;
     else if (ks == XKB_KEY_n) code = 12;
@@ -376,7 +454,14 @@ static void kbd_modifiers(
 }
 
 static void kbd_repeat_info(void *data, struct wl_keyboard *kbd, int32_t rate, int32_t delay) {
-    (void)data; (void)kbd; (void)rate; (void)delay;
+    (void)kbd;
+    LuxWl *w = (LuxWl *)data;
+    if (!w) return;
+    w->rep_rate = rate > 0 ? rate : 0;
+    w->rep_delay = delay > 0 ? delay : 400;
+    if (w->rep_rate == 0) {
+        w->rep_active = 0;
+    }
 }
 
 static const struct wl_keyboard_listener g_keyboard_listener = {
@@ -426,6 +511,7 @@ static void ptr_enter(
             }
         }
     }
+    w->btn_down = 0;
     w->ptr_x = wl_fixed_to_int(sx);
     w->ptr_y = wl_fixed_to_int(sy);
     update_hover(w, w->ptr_y);
@@ -440,6 +526,7 @@ static void ptr_leave(
     (void)ptr; (void)serial; (void)surface;
     LuxWl *w = (LuxWl *)data;
     if (!w) return;
+    w->btn_down = 0;
     if (w->hover_top != 0 || w->hover_bot != 0) {
         w->hover_top = 0;
         w->hover_bot = 0;
@@ -670,6 +757,8 @@ void *lux_wl_open(int32_t w, int32_t h, const char *title) {
     if (!ctx) return NULL;
     ctx->default_w = w;
     ctx->default_h = h;
+    ctx->rep_rate = 25;
+    ctx->rep_delay = 400;
     ctx->win_w = w;
     ctx->win_h = h;
 
@@ -742,6 +831,9 @@ void lux_wl_set_text_mode(void *raw, int32_t enabled) {
     LuxWl *w = (LuxWl *)raw;
     if (!w) return;
     w->text_mode = enabled ? 1 : 0;
+    if (!w->text_mode) {
+        w->rep_active = 0;
+    }
 }
 
 void lux_wl_get_size(void *raw, int32_t *out_w, int32_t *out_h) {
@@ -837,8 +929,38 @@ int32_t lux_wl_poll_event(void *raw, int32_t *out_a, int32_t *out_b, int32_t *ou
     LuxWlEvent ev;
     while (!pop_event(w, &ev)) {
         if (w->closed) return 4;
-        if (wl_display_dispatch(w->display) < 0) return 4;
+        if (w->rep_active && w->text_mode && w->rep_rate > 0) {
+            while (wl_display_prepare_read(w->display) != 0) {
+                if (wl_display_dispatch_pending(w->display) < 0) return 4;
+                if (pop_event(w, &ev)) goto got_event;
+                if (w->closed) return 4;
+            }
+            wl_display_flush(w->display);
+            int64_t now = wl_now_ms();
+            int timeout_ms = (int)(w->rep_next_ms - now);
+            if (timeout_ms < 0) timeout_ms = 0;
+            struct pollfd pfd;
+            pfd.fd = wl_display_get_fd(w->display);
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr > 0) {
+                if (wl_display_read_events(w->display) < 0) return 4;
+                if (wl_display_dispatch_pending(w->display) < 0) return 4;
+            } else {
+                wl_display_cancel_read(w->display);
+                if (pr == 0 && w->rep_active && w->text_mode && w->rep_rate > 0) {
+                    int64_t interval = 1000 / w->rep_rate;
+                    if (interval < 15) interval = 15;
+                    w->rep_next_ms = wl_now_ms() + interval;
+                    push_event(w, 5, w->rep_a, w->rep_b, w->rep_c, w->rep_d);
+                }
+            }
+        } else {
+            if (wl_display_dispatch(w->display) < 0) return 4;
+        }
     }
+got_event:
 
     /* Coalesce consecutive resize/expose events for smooth Hyprland animations */
     if (ev.type == 2) {

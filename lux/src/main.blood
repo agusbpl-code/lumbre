@@ -30,6 +30,7 @@ extern service MuPdf {
     fn get_toc(handle: std.ffi.MutPtr<u8>, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_get_toc"
     fn extract_page_text(handle: std.ffi.MutPtr<u8>, page: i32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_extract_page_text"
     fn search_page_rects(handle: std.ffi.MutPtr<u8>, page: i32, needle: std.ffi.CStr, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_mupdf_search_page_rects"
+    fn select_line_rects(handle: std.ffi.MutPtr<u8>, page: i32, nx0: f32, ny0: f32, nx1: f32, ny1: f32, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_mupdf_select_line_rects"
     fn prefetch(handle: std.ffi.MutPtr<u8>, page: i32, target_h: i32, autocrop: i32, theme: i32) = "lux_mupdf_prefetch"
     fn take_prefetched(
         handle: std.ffi.MutPtr<u8>,
@@ -64,9 +65,29 @@ extern service LuxHttp {
     fn default_port() -> i32 = "lux_http_default_port"
     fn ping(host: std.ffi.CStr, port: i32, timeout_ms: i32) -> i32 = "lux_http_ping"
     fn ask(host: std.ffi.CStr, port: i32, book_id: std.ffi.CStr, page: i32, prompt: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_ask"
+    fn ask_with_context(
+        host: std.ffi.CStr,
+        port: i32,
+        book_id: std.ffi.CStr,
+        page: i32,
+        prompt: std.ffi.CStr,
+        page_text: std.ffi.CStr,
+        title: std.ffi.CStr,
+        @ptr mut out_utf8: [u8],
+        out_cap: std.ffi.CSize,
+    ) -> i32 = "lux_http_ask_with_context"
     fn speak_text(host: std.ffi.CStr, port: i32, text: std.ffi.CStr) -> i32 = "lux_http_speak_text"
     fn stop_audio() = "lux_http_stop_audio"
     fn is_playing() -> i32 = "lux_http_is_playing"
+    fn rec_start() -> i32 = "lux_http_rec_start"
+    fn rec_is_active() -> i32 = "lux_http_rec_is_active"
+    fn rec_cancel() = "lux_http_rec_cancel"
+    fn rec_stop_and_transcribe(host: std.ffi.CStr, port: i32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_rec_stop_and_transcribe"
+    fn get_config_summary(host: std.ffi.CStr, port: i32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_get_config_summary"
+    fn set_provider(host: std.ffi.CStr, port: i32, provider: std.ffi.CStr, model: std.ffi.CStr) -> i32 = "lux_http_set_provider"
+    fn get_provider_models(host: std.ffi.CStr, port: i32, provider: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_get_provider_models"
+    fn clipboard_paste(@ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_clipboard_paste"
+    fn clipboard_copy(text: std.ffi.CStr) -> i32 = "lux_http_clipboard_copy"
 }
 
 extern service LuxWl {
@@ -367,21 +388,84 @@ fn build_top_pill(short_name: str, page: i32, total_pages: i32, zoom_pct: i32, a
     "$short_name  |  $page / $total_pages  |  $pct%  |  $zoom_pct%  |  $th$crop_tag$ann_tag"
 }
 
+fn prev_utf8_char(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let idx = if pos > s.len() { s.len() } else { pos }
+    idx -= 1u64
+    while (idx > 0u64 && (s.byte(idx) & 0xC0u8) == 0x80u8) {
+        idx -= 1u64
+    }
+    idx
+}
+
+fn next_utf8_char(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n { return n }
+    let idx = pos + 1u64
+    while (idx < n && (s.byte(idx) & 0xC0u8) == 0x80u8) {
+        idx += 1u64
+    }
+    idx
+}
+
+fn is_word_sep_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 47u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8
+}
+
+fn prev_word_boundary(s: str, pos: u64) -> u64 {
+    let idx = if pos > s.len() { s.len() } else { pos }
+    while (idx > 0u64 && is_word_sep_byte(s.byte(idx - 1u64))) {
+        idx = prev_utf8_char(s, idx)
+    }
+    while (idx > 0u64 && !is_word_sep_byte(s.byte(idx - 1u64))) {
+        idx = prev_utf8_char(s, idx)
+    }
+    idx
+}
+
+fn next_word_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let idx = if pos > n { n } else { pos }
+    while (idx < n && is_word_sep_byte(s.byte(idx))) {
+        idx = next_utf8_char(s, idx)
+    }
+    while (idx < n && !is_word_sep_byte(s.byte(idx))) {
+        idx = next_utf8_char(s, idx)
+    }
+    idx
+}
+
+fn insert_at_cursor(s: str, pos: u64, piece: str) -> str {
+    let safe = if pos > s.len() { s.len() } else { pos }
+    let left = s[0u64..safe].clone()
+    let right = s[safe..s.len()].clone()
+    "$left$piece$right"
+}
+
+fn delete_range(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    if a >= b { return s.clone() }
+    let left = s[0u64..a].clone()
+    let right = s[b..n].clone()
+    "$left$right"
+}
+
 fn build_bottom_pill(
     input_mode: i32,
     input_buf: str,
+    input_cursor: u64,
     search_term: str,
     hit_count: i32,
     hit_idx: i32,
 ) -> str {
-    if input_mode == 1i32 {
-        return "/ $input_buf"
-    }
-    if input_mode == 2i32 {
-        return ": $input_buf"
-    }
-    if input_mode == 3i32 {
-        return "Lux AI: $input_buf"
+    if input_mode == 1i32 || input_mode == 2i32 || input_mode == 3i32 {
+        let safe = if input_cursor > input_buf.len() { input_buf.len() } else { input_cursor }
+        let left = input_buf[0u64..safe].clone()
+        let right = input_buf[safe..input_buf.len()].clone()
+        let prefix = if input_mode == 1i32 { "/ " } else if input_mode == 2i32 { ": " } else { "Lux AI: " }
+        return "$prefix$left\x1f$right"
     }
     if !search_term.is_empty() {
         if hit_count > 0i32 {
@@ -462,6 +546,114 @@ fn present_current(
     )
 }
 
+fn cbuf_to_str(buf: Vec<u8>, max_len: u64, fallback: str) -> str {
+    let limit = if max_len < buf.len() { max_len } else { buf.len() }
+    let len: u64 = 0u64
+    while (len < limit && buf[len] != 0u8) {
+        len += 1u64
+    }
+    if len == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf.view_range(0u64, len)) catch { std.Malformed { .. } => fallback.clone() }
+}
+
+fn provider_badge(active: str, candidate: str) -> str {
+    if active == candidate { return "Activo" }
+    "Usar"
+}
+
+fn build_settings_lines(
+    cfg_provider: str,
+    cfg_model: str,
+    cfg_stt: str,
+    theme: i32,
+    autocrop: i32,
+    spread_mode: i32,
+    srv_online: i32,
+) -> str {
+    let th = theme_name(theme)
+    let ac = if autocrop != 0i32 { "Activado" } else { "Desactivado" }
+    let sp = if spread_mode != 0i32 { "Activada" } else { "Desactivada" }
+    let stt_lbl = if !cfg_stt.is_empty() { cfg_stt } else if srv_online != 0i32 { "auto" } else { "offline" }
+    let prov_local = provider_badge(cfg_provider, "local_cli")
+    let prov_gemini = provider_badge(cfg_provider, "gemini")
+    let prov_openai = provider_badge(cfg_provider, "openai")
+    let prov_chatgpt = provider_badge(cfg_provider, "chatgpt")
+    let prov_ollama = provider_badge(cfg_provider, "ollama")
+    let prov_mock = provider_badge(cfg_provider, "mock")
+    let model_badge = if !cfg_model.is_empty() { cfg_model } else { "Elegir ›" }
+    let srv_lbl = if srv_online != 0i32 { " · online" } else { " · offline" }
+    "-1\tIA Y MODELO\t\n0\tProveedor IA: local_cli (Agente local)\t$prov_local\n1\tProveedor IA: gemini\t$prov_gemini\n2\tProveedor IA: openai\t$prov_openai\n3\tProveedor IA: chatgpt\t$prov_chatgpt\n4\tProveedor IA: ollama\t$prov_ollama\n5\tProveedor IA: mock (offline)\t$prov_mock\n9\tModelo IA ($cfg_provider) ›\t$model_badge\n-1\tLECTURA\t\n6\tTema visual\t$th\n7\tAutocrop\t$ac\n8\tDoble página\t$sp\n-1\tVOZ / STT\t\n10\tMotor de voz STT$srv_lbl\t$stt_lbl"
+}
+
+fn build_models_lines(models: Vec<str>, active_model: str, provider_name: str) -> str {
+    let out = "-1\tMODELOS · $provider_name\t"
+    let i: u64 = 0u64
+    while (i < models.len()) {
+        let m = models[i]
+        let badge = if active_model == m { "Activo" } else { "Usar" }
+        out.push("\n$i\t$m\t$badge")
+        i += 1u64
+    }
+    out
+}
+
+fn load_provider_models(srv_port: i32, provider_name: str) -> Vec<str> needs { LuxHttp, std.mem.Arena } {
+    let list: Vec<str> = []
+    if provider_name.is_empty() || provider_name == "mock" {
+        return move list
+    }
+    let cprov = std.ffi.CStr.from_str(provider_name) catch { std.Malformed { .. } => return move list }
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let n = LuxHttp.get_provider_models(c"127.0.0.1", srv_port, cprov, mut buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+    if n > 0i32 {
+        let raw = cbuf_to_str(buf, n.to_u64(), "")
+        let rows = raw.split("\n")
+        let i: u64 = 0u64
+        while (i < rows.len()) {
+            let item = rows[i]
+            if !item.is_empty() {
+                list.push(item.clone())
+            }
+            i += 1u64
+        }
+    }
+    move list
+}
+
+fn parse_config_summary(raw: str, mut cfg_provider: str, mut cfg_model: str, mut cfg_stt: str) {
+    let parts = raw.split("\t")
+    if parts.len() >= 1u64 && !parts[0u64].is_empty() {
+        cfg_provider = parts[0u64].clone()
+    }
+    if parts.len() >= 2u64 {
+        cfg_model = parts[1u64].clone()
+    }
+    if parts.len() >= 3u64 {
+        cfg_stt = parts[2u64].clone()
+    }
+}
+
+fn refresh_config_from_server(
+    srv_port: i32,
+    mut cfg_provider: str,
+    mut cfg_model: str,
+    mut cfg_stt: str,
+) -> i32 needs { LuxHttp, std.mem.Arena } {
+    let chost = c"127.0.0.1"
+    if LuxHttp.ping(chost, srv_port, 250i32) == 0i32 {
+        return 0i32
+    }
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = LuxHttp.get_config_summary(chost, srv_port, mut buf.view_of_mut(), std.ffi.CSize.from_u64(512u64))
+    if n > 0i32 {
+        let s = cbuf_to_str(buf, n.to_u64(), "")
+        parse_config_summary(s, mut cfg_provider, mut cfg_model, mut cfg_stt)
+    }
+    1i32
+}
+
 fn push_overlay(
     win: std.ffi.MutPtr<u8>,
     sidebar_open: i32,
@@ -471,18 +663,20 @@ fn push_overlay(
     agent_text: str,
     modal_mode: i32,
     lib_text: str,
+    settings_text: str,
+    models_text: str,
     spread_mode: i32,
 ) needs { X11Win, LuxHttp, std.mem.Arena } {
     let sb_title = if sidebar_tab == 0i32 { "Índice" } else if sidebar_tab == 1i32 { "Notas" } else { "Agente Lux" }
     let sb_lines = if sidebar_tab == 0i32 { toc_text } else if sidebar_tab == 1i32 { notes_text } else { agent_text }
-    let m_title = if modal_mode == 1i32 { "Biblioteca" } else if modal_mode == 2i32 { "Atajos de teclado" } else { "" }
-    let m_lines = if modal_mode == 1i32 { lib_text } else { "" }
+    let m_title = if modal_mode == 1i32 { "Biblioteca" } else if modal_mode == 2i32 { "Atajos de teclado" } else if modal_mode == 3i32 { "Configuración" } else if modal_mode == 4i32 { "Elegir modelo IA" } else { "" }
+    let m_lines = if modal_mode == 1i32 { lib_text } else if modal_mode == 3i32 { settings_text } else if modal_mode == 4i32 { models_text } else { "" }
 
     let cst = std.ffi.CStr.from_str(sb_title) catch { std.Malformed { .. } => c"" }
     let csl = std.ffi.CStr.from_str(sb_lines) catch { std.Malformed { .. } => c"" }
     let cmt = std.ffi.CStr.from_str(m_title) catch { std.Malformed { .. } => c"" }
     let cml = std.ffi.CStr.from_str(m_lines) catch { std.Malformed { .. } => c"" }
-    let playing = LuxHttp.is_playing()
+    let playing = (if LuxHttp.is_playing() != 0i32 { 1i32 } else { 0i32 }) + (if LuxHttp.rec_is_active() != 0i32 { 2i32 } else { 0i32 })
     X11Win.set_overlay(win, sidebar_open, sidebar_tab, cst, csl, modal_mode, cmt, cml, playing, spread_mode)
 }
 
@@ -696,6 +890,7 @@ pub fn main() -> u8 {
                         }
                         defer X11Win.close(win)
                         defer LuxHttp.stop_audio()
+                        defer LuxHttp.rec_cancel()
 
                         let win_w: i32 = init_w
                         let win_h: i32 = init_h
@@ -730,16 +925,24 @@ pub fn main() -> u8 {
                         let hover_bottom: i32 = 0i32
                         let sidebar_open: i32 = 0i32
                         let sidebar_tab: i32 = 0i32 // 0=Índice, 1=Notas, 2=Agente
-                        let modal_mode: i32 = 0i32   // 0=none, 1=library, 2=help
+                        let modal_mode: i32 = 0i32   // 0=none, 1=library, 2=help, 3=settings
                         let toc_loaded: i32 = 0i32
                         let toc_text = ""
                         let notes_text = ""
                         let agent_text = "Presioná 'a' o escribí en la barra inferior para consultar a lux-server."
                         let lib_text = ""
                         let lib_paths: Vec<str> = []
+                        let cfg_provider = "mock"
+                        let cfg_model = ""
+                        let cfg_stt = ""
+                        let srv_online: i32 = 0i32
+                        let settings_text = build_settings_lines(cfg_provider, cfg_model, cfg_stt, theme, autocrop, spread_mode, srv_online)
+                        let models_list: Vec<str> = []
+                        let models_text = ""
 
                         let input_mode: i32 = 0i32 // 0=normal, 1=search(/), 2=goto(:), 3=ask(a)
                         let input_buf = ""
+                        let input_cursor: u64 = 0u64
                         let search_term = ""
                         let toast_text = ""
                         let hit_pages: Vec<i32> = Vec.filled(256u64, 0i32)
@@ -751,9 +954,9 @@ pub fn main() -> u8 {
                         let turned_once: i32 = 0i32
 
                         let show_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
-                        let show_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 { 1i32 } else { 0i32 }
+                        let show_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
                         let top_pill = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
-                        let bot_pill = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
+                        let bot_pill = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
                         present_current(win, doc, cache, cur_idx, page, total_pages, theme, show_top, top_pill, show_bot, bot_pill, toast_text, search_term, ann_rects, ann_count, spread_mode)
 
                         let running = true
@@ -855,15 +1058,44 @@ pub fn main() -> u8 {
                                     }
                                 }
                             } else if ev == 6i32 {
-                                let x0 = a.to_f32() / 10000.0
-                                let y0 = b.to_f32() / 10000.0
-                                let x1 = c.to_f32() / 10000.0
-                                let y1 = d.to_f32() / 10000.0
+                                let rx0 = a.to_f32() / 10000.0
+                                let ry0 = b.to_f32() / 10000.0
+                                let rx1 = c.to_f32() / 10000.0
+                                let ry1 = d.to_f32() / 10000.0
                                 if ensure_db(mut db_opt, db_path) is .Some(db) {
                                     book_id = lookup_book_id(db_opt, pdf_path, short_name)
                                     let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
-                                    let ok = LuxDb.save_highlight(db, cbook, page, x0, y0, x1, y1, c"", c"", c"green")
-                                    if ok != 0i32 {
+                                    let sel_rects: Vec<f32> = Vec.filled(256u64, 0.0)
+                                    let sel_n = MuPdf.select_line_rects(doc, page, rx0, ry0, rx1, ry1, mut sel_rects.view_of_mut(), 64i32)
+                                    let saved_any = false
+                                    if sel_n > 0i32 {
+                                        let si: i32 = 0i32
+                                        while (si < sel_n) {
+                                            let base = (si * 4i32).to_u64()
+                                            let ok = LuxDb.save_highlight(
+                                                db, cbook, page,
+                                                sel_rects[base + 0u64],
+                                                sel_rects[base + 1u64],
+                                                sel_rects[base + 2u64],
+                                                sel_rects[base + 3u64],
+                                                c"", c"", c"green",
+                                            )
+                                            if ok != 0i32 {
+                                                saved_any = true
+                                            }
+                                            si += 1i32
+                                        }
+                                    } else {
+                                        let sx0 = if rx0 < rx1 { rx0 } else { rx1 }
+                                        let sy0 = if ry0 < ry1 { ry0 } else { ry1 }
+                                        let sx1 = if rx0 > rx1 { rx0 } else { rx1 }
+                                        let sy1 = if ry0 > ry1 { ry0 } else { ry1 }
+                                        let ok = LuxDb.save_highlight(db, cbook, page, sx0, sy0, sx1, sy1, c"", c"", c"green")
+                                        if ok != 0i32 {
+                                            saved_any = true
+                                        }
+                                    }
+                                    if saved_any {
                                         ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
                                         ann_total = LuxDb.count_book_annotations(db, cbook)
                                         notes_text = read_notes_text(db_opt, book_id)
@@ -875,81 +1107,208 @@ pub fn main() -> u8 {
                                 if a == 27i32 {
                                     input_mode = 0i32
                                     input_buf = ""
+                                    input_cursor = 0u64
                                     X11Win.set_text_mode(win, 0i32)
                                     need_present = true
-                                } else if a == 8i32 {
-                                    if !input_buf.is_empty() {
-                                        let cut = input_buf[0u64..(input_buf.len() - 1u64)].clone()
-                                        input_buf = cut
+                                } else if a == 22i32 {
+                                    // Ctrl+V paste via wl-paste at cursor
+                                    let pbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                    let pn = LuxHttp.clipboard_paste(mut pbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                    if pn > 0i32 {
+                                        let ptxt = cbuf_to_str(pbuf, pn.to_u64(), "")
+                                        if !ptxt.is_empty() {
+                                            input_buf = insert_at_cursor(input_buf, input_cursor, ptxt)
+                                            input_cursor += ptxt.len()
+                                        }
+                                    } else {
+                                        toast_text = "Portapapeles vacío"
                                     }
                                     need_present = true
+                                } else if a == 3i32 {
+                                    // Ctrl+C copy input_buf via wl-copy
+                                    if !input_buf.is_empty() {
+                                        let ctxt = std.ffi.CStr.from_str(input_buf) catch { std.Malformed { .. } => c"" }
+                                        if LuxHttp.clipboard_copy(ctxt) != 0i32 {
+                                            toast_text = "Copiado al portapapeles"
+                                        }
+                                    }
+                                    need_present = true
+                                } else if a == 21i32 {
+                                    // Ctrl+U clear input_buf
+                                    input_buf = ""
+                                    input_cursor = 0u64
+                                    need_present = true
+                                } else if a == 23i32 {
+                                    // Ctrl+Backspace / Ctrl+W delete previous word
+                                    if input_cursor > 0u64 {
+                                        let target = prev_word_boundary(input_buf, input_cursor)
+                                        input_buf = delete_range(input_buf, target, input_cursor)
+                                        input_cursor = target
+                                    }
+                                    need_present = true
+                                } else if a == 24i32 {
+                                    // Ctrl+Delete delete next word
+                                    if input_cursor < input_buf.len() {
+                                        let target = next_word_boundary(input_buf, input_cursor)
+                                        input_buf = delete_range(input_buf, input_cursor, target)
+                                    }
+                                    need_present = true
+                                } else if a == 127i32 {
+                                    // Delete next character
+                                    if input_cursor < input_buf.len() {
+                                        let target = next_utf8_char(input_buf, input_cursor)
+                                        input_buf = delete_range(input_buf, input_cursor, target)
+                                    }
+                                    need_present = true
+                                } else if a == 2i32 {
+                                    input_cursor = prev_utf8_char(input_buf, input_cursor)
+                                    need_present = true
+                                } else if a == 6i32 {
+                                    input_cursor = next_utf8_char(input_buf, input_cursor)
+                                    need_present = true
+                                } else if a == 18i32 {
+                                    input_cursor = prev_word_boundary(input_buf, input_cursor)
+                                    need_present = true
+                                } else if a == 19i32 {
+                                    input_cursor = next_word_boundary(input_buf, input_cursor)
+                                    need_present = true
+                                } else if a == 1i32 {
+                                    input_cursor = 0u64
+                                    need_present = true
+                                } else if a == 5i32 {
+                                    input_cursor = input_buf.len()
+                                    need_present = true
+                                } else if a == 8i32 {
+                                    if input_cursor > 0u64 {
+                                        let target = prev_utf8_char(input_buf, input_cursor)
+                                        input_buf = delete_range(input_buf, target, input_cursor)
+                                        input_cursor = target
+                                    }
+                                    need_present = true
+                                } else if a == 30i32 {
+                                    // Multi-byte UTF-8 character from Wayland keyboard (b=len, c=packed LE bytes)
+                                    let blen = b.to_u64()
+                                    if blen >= 2u64 && blen <= 4u64 {
+                                        let raw_b: Vec<u8> = Vec.filled(blen, 0u8)
+                                        let bi: u64 = 0u64
+                                        while (bi < blen) {
+                                            raw_b[bi] = ((c >> (bi.to_i32() * 8i32)) & 0xFFi32).to_u8()
+                                            bi += 1u64
+                                        }
+                                        let uch = std.text.from_utf8_slice(raw_b.view_range(0u64, blen)) catch { std.Malformed { .. } => continue }
+                                        input_buf = insert_at_cursor(input_buf, input_cursor, uch)
+                                        input_cursor += uch.len()
+                                        need_present = true
+                                    }
                                 } else if a == 13i32 {
                                     let mode_now = input_mode
                                     let entered = input_buf.clone()
-                                    input_mode = 0i32
-                                    input_buf = ""
-                                    X11Win.set_text_mode(win, 0i32)
-                                    if mode_now == 2i32 && !entered.is_empty() {
-                                        let target = parse_page_arg(entered, total_pages)
-                                        if target != page {
-                                            page = target
-                                            cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
-                                            ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
-                                            update_title(win, short_name, page, total_pages)
-                                        }
-                                        toast_text = ""
-                                    } else if mode_now == 1i32 && !entered.is_empty() {
-                                        search_term = entered
-                                        toast_text = "Indexando texto (4 hilos FTS5)..."
-                                        let top_p = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
-                                        let bot_p = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode)
-                                        if ensure_db(mut db_opt, db_path) is .Some(db) {
-                                            book_id = lookup_book_id(db_opt, pdf_path, short_name)
-                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
-                                            let _ = ensure_fts_index(doc, db, cbook)
-                                            let cq = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
-                                            hit_count = LuxDb.search_fts(db, cbook, cq, mut hit_pages.view_of_mut(), 256i32)
-                                            hit_idx = 0i32
-                                            toast_text = ""
-                                            if hit_count > 0i32 {
-                                                page = hit_pages[0u64]
-                                                cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
-                                                ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
-                                                update_title(win, short_name, page, total_pages)
-                                            } else {
-                                                toast_text = "Sin resultados para '$search_term'"
+                                    if mode_now == 3i32 && LuxHttp.rec_is_active() != 0i32 {
+                                        toast_text = "Transcribiendo voz…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                        let trn = LuxHttp.rec_stop_and_transcribe(c"127.0.0.1", srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                        if trn > 0i32 {
+                                            let ttxt = cbuf_to_str(tbuf, trn.to_u64(), "")
+                                            if !ttxt.is_empty() {
+                                                if !entered.is_empty() {
+                                                    entered = "$entered $ttxt"
+                                                } else {
+                                                    entered = ttxt
+                                                }
                                             }
-                                        } else {
-                                            toast_text = "Error abriendo SQLite FTS5"
                                         }
-                                    } else if mode_now == 3i32 && !entered.is_empty() {
+                                    }
+                                    input_buf = ""
+                                    input_cursor = 0u64
+                                    if mode_now == 3i32 && !entered.is_empty() {
+                                        input_mode = 3i32
+                                        X11Win.set_text_mode(win, 1i32)
+                                        sidebar_open = 1i32
+                                        sidebar_tab = 2i32
+                                        agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\nConsultando…"
+                                        toast_text = "Consultando a Lux AI…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        let top_a = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bot_a = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode)
+
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
-                                            toast_text = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
+                                            toast_text = msg
                                         } else {
                                             if ensure_db(mut db_opt, db_path) is .Some(_db) {
                                                 book_id = lookup_book_id(db_opt, pdf_path, short_name)
                                             }
-                                            let rep_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
-                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                            let pg_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let pg_len = MuPdf.extract_page_text(doc, page, mut pg_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                            let pg_txt = if pg_len > 0i32 { cbuf_to_str(pg_buf, pg_len.to_u64(), "") } else { "" }
+                                            let rep_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"local" }
                                             let cprompt = std.ffi.CStr.from_str(entered) catch { std.Malformed { .. } => c"" }
-                                            let rn = LuxHttp.ask(chost, srv_port, cbook, page, cprompt, mut rep_buf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                            let cpg = std.ffi.CStr.from_str(pg_txt) catch { std.Malformed { .. } => c"" }
+                                            let ctitle = std.ffi.CStr.from_str(short_name) catch { std.Malformed { .. } => c"" }
+                                            let rn = LuxHttp.ask_with_context(chost, srv_port, cbook, page, cprompt, cpg, ctitle, mut rep_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
                                             if rn > 0i32 {
-                                                let rep = std.text.from_utf8_slice(rep_buf.view_range(0u64, rn.to_u64())) catch { std.Malformed { .. } => "(respuesta inválida)" }
+                                                let rep = cbuf_to_str(rep_buf, rn.to_u64(), "(respuesta inválida)")
                                                 agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\n$rep"
-                                                sidebar_open = 1i32
-                                                sidebar_tab = 2i32
                                                 toast_text = ""
                                             } else {
-                                                toast_text = "lux-server no respondió a /ask (verificá que el libro esté en el hub)"
+                                                let err_detail = cbuf_to_str(rep_buf, 8192u64, "Error de codificación en respuesta")
+                                                let msg = if !err_detail.is_empty() { err_detail } else { "lux-server no respondió a /ask" }
+                                                agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
+                                                toast_text = msg
+                                            }
+                                        }
+                                    } else {
+                                        input_mode = 0i32
+                                        X11Win.set_text_mode(win, 0i32)
+                                        if mode_now == 2i32 && !entered.is_empty() {
+                                            let target = parse_page_arg(entered, total_pages)
+                                            if target != page {
+                                                page = target
+                                                cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                                ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                                update_title(win, short_name, page, total_pages)
+                                            }
+                                            toast_text = ""
+                                        } else if mode_now == 1i32 && !entered.is_empty() {
+                                            search_term = entered
+                                            toast_text = "Indexando texto (4 hilos FTS5)..."
+                                            let top_p = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                            let bot_p = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                            present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode)
+                                            if ensure_db(mut db_opt, db_path) is .Some(db) {
+                                                book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                                let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                                let _ = ensure_fts_index(doc, db, cbook)
+                                                let cq = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
+                                                hit_count = LuxDb.search_fts(db, cbook, cq, mut hit_pages.view_of_mut(), 256i32)
+                                                hit_idx = 0i32
+                                                toast_text = ""
+                                                if hit_count > 0i32 {
+                                                    page = hit_pages[0u64]
+                                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                                    ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                                    update_title(win, short_name, page, total_pages)
+                                                } else {
+                                                    toast_text = "Sin resultados para '$search_term'"
+                                                }
+                                            } else {
+                                                toast_text = "Error abriendo SQLite FTS5"
                                             }
                                         }
                                     }
                                     need_present = true
                                 } else if a >= 32i32 && a <= 126i32 {
                                     let ch = std.text.from_utf8([a.to_u8()].to_vec()) catch { std.Malformed { .. } => continue }
-                                    input_buf.push(ch)
+                                    input_buf = insert_at_cursor(input_buf, input_cursor, ch)
+                                    input_cursor += ch.len()
                                     need_present = true
                                 }
                             } else if ev == 3i32 {
@@ -987,22 +1346,37 @@ pub fn main() -> u8 {
                                     if modal_mode != 0i32 {
                                         modal_mode = 0i32
                                         need_present = true
+                                    } else {
+                                        running = false
+                                    }
+                                } else if a == 29i32 {
+                                    // Esc NEVER closes the app
+                                    if modal_mode != 0i32 {
+                                        modal_mode = 0i32
+                                        need_present = true
+                                    } else if LuxHttp.rec_is_active() != 0i32 {
+                                        LuxHttp.rec_cancel()
+                                        toast_text = "Grabación cancelada"
+                                        need_present = true
+                                    } else if sidebar_open != 0i32 {
+                                        sidebar_open = 0i32
+                                        need_present = true
                                     } else if !toast_text.is_empty() {
                                         toast_text = ""
                                         need_present = true
-                                    } else {
-                                        running = false
                                     }
                                 } else if a == 10i32 {
                                     modal_mode = 0i32
                                     input_mode = 1i32
                                     input_buf = ""
+                                    input_cursor = 0u64
                                     X11Win.set_text_mode(win, 1i32)
                                     need_present = true
                                 } else if a == 11i32 {
                                     modal_mode = 0i32
                                     input_mode = 2i32
                                     input_buf = ""
+                                    input_cursor = 0u64
                                     X11Win.set_text_mode(win, 1i32)
                                     need_present = true
                                 } else if a == 12i32 && hit_count > 0i32 {
@@ -1019,8 +1393,137 @@ pub fn main() -> u8 {
                                     need_present = true
                                 } else if a == 16i32 {
                                     modal_mode = 0i32
+                                    if input_mode != 3i32 {
+                                        input_mode = 3i32
+                                        input_buf = ""
+                                        input_cursor = 0u64
+                                    }
+                                    X11Win.set_text_mode(win, 1i32)
+                                    need_present = true
+                                } else if a == 25i32 {
+                                    // Send button (paper plane) in LUX AI bottom bar
+                                    modal_mode = 0i32
+                                    let entered = input_buf.clone()
+                                    if LuxHttp.rec_is_active() != 0i32 {
+                                        toast_text = "Transcribiendo voz…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                        let trn = LuxHttp.rec_stop_and_transcribe(c"127.0.0.1", srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                        if trn > 0i32 {
+                                            let ttxt = cbuf_to_str(tbuf, trn.to_u64(), "")
+                                            if !ttxt.is_empty() {
+                                                entered = if !entered.is_empty() { "$entered $ttxt" } else { ttxt }
+                                            }
+                                        }
+                                    }
+                                    if entered.is_empty() {
+                                        input_mode = 3i32
+                                        X11Win.set_text_mode(win, 1i32)
+                                        need_present = true
+                                    } else {
+                                        input_mode = 3i32
+                                        input_buf = ""
+                                        input_cursor = 0u64
+                                        X11Win.set_text_mode(win, 1i32)
+                                        sidebar_open = 1i32
+                                        sidebar_tab = 2i32
+                                        agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\nConsultando…"
+                                        toast_text = "Consultando a Lux AI…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        let top_a = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bot_a = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        let chost = c"127.0.0.1"
+                                        if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
+                                            toast_text = msg
+                                        } else {
+                                            if ensure_db(mut db_opt, db_path) is .Some(_db) {
+                                                book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                            }
+                                            let pg_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let pg_len = MuPdf.extract_page_text(doc, page, mut pg_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                            let pg_txt = if pg_len > 0i32 { cbuf_to_str(pg_buf, pg_len.to_u64(), "") } else { "" }
+                                            let rep_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"local" }
+                                            let cprompt = std.ffi.CStr.from_str(entered) catch { std.Malformed { .. } => c"" }
+                                            let cpg = std.ffi.CStr.from_str(pg_txt) catch { std.Malformed { .. } => c"" }
+                                            let ctitle = std.ffi.CStr.from_str(short_name) catch { std.Malformed { .. } => c"" }
+                                            let rn = LuxHttp.ask_with_context(chost, srv_port, cbook, page, cprompt, cpg, ctitle, mut rep_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                            if rn > 0i32 {
+                                                let rep = cbuf_to_str(rep_buf, rn.to_u64(), "(respuesta inválida)")
+                                                agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\n$rep"
+                                                toast_text = ""
+                                            } else {
+                                                let err_detail = cbuf_to_str(rep_buf, 8192u64, "Error de codificación en respuesta")
+                                                let msg = if !err_detail.is_empty() { err_detail } else { "lux-server no respondió a /ask" }
+                                                agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
+                                                toast_text = msg
+                                            }
+                                        }
+                                        need_present = true
+                                    }
+                                } else if a == 26i32 {
+                                    // Microphone dictation toggle -> POST /transcribe/pcm
+                                    modal_mode = 0i32
                                     input_mode = 3i32
-                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 1i32)
+                                    let chost = c"127.0.0.1"
+                                    if LuxHttp.rec_is_active() != 0i32 {
+                                        toast_text = "Transcribiendo voz…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                        let trn = LuxHttp.rec_stop_and_transcribe(chost, srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                        if trn > 0i32 {
+                                            let ttxt = cbuf_to_str(tbuf, trn.to_u64(), "")
+                                            if !ttxt.is_empty() {
+                                                input_buf = if !input_buf.is_empty() { "$input_buf $ttxt" } else { ttxt }
+                                                input_cursor = input_buf.len()
+                                                toast_text = "Texto transcripto (Enter para enviar)"
+                                            } else {
+                                                toast_text = "No se detectó voz en la grabación"
+                                            }
+                                        } else if trn == 0i32 {
+                                            toast_text = "No se detectó voz en la grabación"
+                                        } else {
+                                            let err_detail = cbuf_to_str(tbuf, 4096u64, "Error de codificación al transcribir")
+                                            toast_text = if !err_detail.is_empty() { err_detail } else { "No se pudo transcribir el audio." }
+                                        }
+                                    } else if LuxHttp.ping(chost, srv_port, 300i32) == 0i32 {
+                                        toast_text = "Dictado requiere lux-server activo (127.0.0.1:$srv_port)"
+                                    } else if LuxHttp.rec_start() != 0i32 {
+                                        toast_text = "Grabando voz… hacé clic en el micrófono para transcribir"
+                                    } else {
+                                        toast_text = "No se pudo iniciar grabación (verificá pw-record/arecord/parecord)."
+                                    }
+                                    need_present = true
+                                } else if a == 27i32 {
+                                    // Sliders icon -> Settings modal
+                                    if modal_mode == 3i32 {
+                                        modal_mode = 0i32
+                                    } else {
+                                        srv_online = refresh_config_from_server(srv_port, mut cfg_provider, mut cfg_model, mut cfg_stt)
+                                        settings_text = build_settings_lines(cfg_provider, cfg_model, cfg_stt, theme, autocrop, spread_mode, srv_online)
+                                        modal_mode = 3i32
+                                    }
+                                    need_present = true
+                                } else if a == 28i32 {
+                                    // Chat icon -> open Agent panel + focus LUX AI
+                                    modal_mode = 0i32
+                                    sidebar_open = 1i32
+                                    sidebar_tab = 2i32
+                                    if input_mode != 3i32 {
+                                        input_mode = 3i32
+                                        input_buf = ""
+                                        input_cursor = 0u64
+                                    }
                                     X11Win.set_text_mode(win, 1i32)
                                     need_present = true
                                 } else if a == 17i32 {
@@ -1106,14 +1609,86 @@ pub fn main() -> u8 {
                                     update_title(win, short_name, page, total_pages)
                                     need_present = true
                                 }
+                            } else if ev == 10i32 {
+                                // Click row in Settings modal
+                                if a >= 0i32 && a <= 5i32 {
+                                    let chosen = if a == 0i32 { "local_cli" }
+                                        else if a == 1i32 { "gemini" }
+                                        else if a == 2i32 { "openai" }
+                                        else if a == 3i32 { "chatgpt" }
+                                        else if a == 4i32 { "ollama" }
+                                        else { "mock" }
+                                    let chost = c"127.0.0.1"
+                                    let cprov = std.ffi.CStr.from_str(chosen) catch { std.Malformed { .. } => c"mock" }
+                                    if LuxHttp.set_provider(chost, srv_port, cprov, c"") != 0i32 {
+                                        cfg_provider = chosen.clone()
+                                        cfg_model = ""
+                                        srv_online = refresh_config_from_server(srv_port, mut cfg_provider, mut cfg_model, mut cfg_stt)
+                                        if chosen != "mock" {
+                                            let fetched = load_provider_models(srv_port, cfg_provider)
+                                            if !fetched.is_empty() {
+                                                models_list = move fetched
+                                                models_text = build_models_lines(models_list, cfg_model, cfg_provider)
+                                                modal_mode = 4i32
+                                                toast_text = "Elegí un modelo para $cfg_provider"
+                                            } else {
+                                                toast_text = "Proveedor IA: $chosen"
+                                            }
+                                        } else {
+                                            toast_text = "Proveedor IA: mock (offline)"
+                                        }
+                                    } else {
+                                        toast_text = "lux-server offline: no se pudo guardar proveedor '$chosen'"
+                                    }
+                                } else if a == 6i32 {
+                                    theme = (theme + 1i32) % 3i32
+                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                } else if a == 7i32 {
+                                    autocrop = if autocrop == 0i32 { 1i32 } else { 0i32 }
+                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                } else if a == 8i32 {
+                                    spread_mode = if spread_mode == 0i32 { 1i32 } else { 0i32 }
+                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                } else if a == 9i32 {
+                                    // Open model picker (modal_mode == 4) for the active provider
+                                    let fetched = load_provider_models(srv_port, cfg_provider)
+                                    if !fetched.is_empty() {
+                                        models_list = move fetched
+                                        models_text = build_models_lines(models_list, cfg_model, cfg_provider)
+                                        modal_mode = 4i32
+                                    } else {
+                                        toast_text = "No se pudieron obtener modelos de $cfg_provider (verificá lux-server)"
+                                    }
+                                }
+                                settings_text = build_settings_lines(cfg_provider, cfg_model, cfg_stt, theme, autocrop, spread_mode, srv_online)
+                                need_present = true
+                            } else if ev == 11i32 {
+                                // Click row in Model Picker modal (modal_mode == 4)
+                                let midx = a.to_u64()
+                                if midx < models_list.len() {
+                                    let chosen_model = models_list[midx].clone()
+                                    let chost = c"127.0.0.1"
+                                    let cprov = std.ffi.CStr.from_str(cfg_provider) catch { std.Malformed { .. } => c"local_cli" }
+                                    let cmodel = std.ffi.CStr.from_str(chosen_model) catch { std.Malformed { .. } => c"" }
+                                    if LuxHttp.set_provider(chost, srv_port, cprov, cmodel) != 0i32 {
+                                        cfg_model = chosen_model.clone()
+                                        srv_online = refresh_config_from_server(srv_port, mut cfg_provider, mut cfg_model, mut cfg_stt)
+                                        toast_text = "Modelo IA ($cfg_provider): $chosen_model"
+                                    } else {
+                                        toast_text = "lux-server offline: no se pudo guardar modelo '$chosen_model'"
+                                    }
+                                }
+                                settings_text = build_settings_lines(cfg_provider, cfg_model, cfg_stt, theme, autocrop, spread_mode, srv_online)
+                                modal_mode = 3i32
+                                need_present = true
                             }
 
                             if running && need_present {
-                                push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, spread_mode)
+                                push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
                                 let s_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
-                                let s_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 { 1i32 } else { 0i32 }
+                                let s_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
                                 let tp = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
-                                let bp = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
+                                let bp = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
                                 present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top, tp, s_bot, bp, toast_text, search_term, ann_rects, ann_count, spread_mode)
                                 if turned_once != 0i32 && spread_mode == 0i32 && page < total_pages {
                                     MuPdf.prefetch(doc, page + 1i32, render_h, autocrop, theme)

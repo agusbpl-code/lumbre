@@ -21,13 +21,16 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define LUX_HTTP_ASK_TIMEOUT_MS   15000
+#define LUX_HTTP_ASK_TIMEOUT_MS   45000
 #define LUX_HTTP_SPEAK_TIMEOUT_MS 30000
 #define LUX_HTTP_PING_MAX_BYTES   4096
 #define LUX_HTTP_ASK_MAX_BYTES    (1024 * 1024)
 #define LUX_HTTP_SPEAK_MAX_BYTES  (16 * 1024 * 1024)
+#define LUX_HTTP_REC_MAX_BYTES    (2 * 1024 * 1024)
 static pid_t g_audio_pid = -1;
 static char g_audio_path[256] = {0};
+static pid_t g_rec_pid = -1;
+static char g_rec_path[256] = {0};
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -664,30 +667,33 @@ int32_t lux_http_ping(const char *host, int32_t port, int32_t timeout_ms) {
     return ok;
 }
 
-int32_t lux_http_ask(
+int32_t lux_http_ask_with_context(
     const char *host,
     int32_t port,
     const char *book_id,
     int32_t page_1based,
     const char *prompt,
+    const char *page_text,
+    const char *title,
     uint8_t *out_utf8,
     size_t out_cap
 ) {
     if (!host || host[0] == '\0' || port <= 0 || port > 65535 ||
-        !book_id || book_id[0] == '\0' || !prompt || prompt[0] == '\0' ||
-        !out_utf8 || out_cap == 0) {
+        !prompt || prompt[0] == '\0' || !out_utf8 || out_cap == 0) {
         return -1;
     }
     out_utf8[0] = '\0';
+    const char *bid = (book_id && book_id[0] != '\0') ? book_id : "local";
 
     int32_t position = (page_1based > 0) ? (page_1based - 1) : 0;
     char pos_str[24];
     snprintf(pos_str, sizeof(pos_str), "%d", (int)position);
 
-    size_t id_esc_len = json_escaped_len(book_id);
+    size_t id_esc_len = json_escaped_len(bid);
     size_t q_esc_len = json_escaped_len(prompt);
-    /* {"id":"","position":0,"question":""} */
-    size_t body_cap = id_esc_len + q_esc_len + strlen(pos_str) + 40;
+    size_t pt_esc_len = (page_text && page_text[0] != '\0') ? json_escaped_len(page_text) : 0;
+    size_t tl_esc_len = (title && title[0] != '\0') ? json_escaped_len(title) : 0;
+    size_t body_cap = id_esc_len + q_esc_len + pt_esc_len + tl_esc_len + strlen(pos_str) + 96;
     char *body = (char *)malloc(body_cap);
     if (!body) {
         return -1;
@@ -696,7 +702,7 @@ int32_t lux_http_ask(
     size_t bpos = 0;
     memcpy(body + bpos, "{\"id\":\"", 7);
     bpos += 7;
-    bpos += write_json_escaped(body + bpos, book_id);
+    bpos += write_json_escaped(body + bpos, bid);
     memcpy(body + bpos, "\",\"position\":", 13);
     bpos += 13;
     size_t pos_len = strlen(pos_str);
@@ -705,8 +711,20 @@ int32_t lux_http_ask(
     memcpy(body + bpos, ",\"question\":\"", 13);
     bpos += 13;
     bpos += write_json_escaped(body + bpos, prompt);
-    memcpy(body + bpos, "\"}", 2);
-    bpos += 2;
+    body[bpos++] = '"';
+    if (page_text && page_text[0] != '\0') {
+        memcpy(body + bpos, ",\"page_text\":\"", 14);
+        bpos += 14;
+        bpos += write_json_escaped(body + bpos, page_text);
+        body[bpos++] = '"';
+    }
+    if (title && title[0] != '\0') {
+        memcpy(body + bpos, ",\"title\":\"", 10);
+        bpos += 10;
+        bpos += write_json_escaped(body + bpos, title);
+        body[bpos++] = '"';
+    }
+    body[bpos++] = '}';
     body[bpos] = '\0';
 
     size_t hdr_cap = strlen(host) + 256;
@@ -765,11 +783,6 @@ int32_t lux_http_ask(
     }
 
     int status = parse_http_status((const char *)resp, resp_len);
-    if (status != 200) {
-        free(resp);
-        return -4;
-    }
-
     const char *resp_str = (const char *)resp;
     const char *sep = strstr(resp_str, "\r\n\r\n");
     if (!sep) {
@@ -792,6 +805,13 @@ int32_t lux_http_ask(
         json_ptr = decoded;
     }
 
+    if (status != 200) {
+        extract_json_string_field(json_ptr, json_len, "error", out_utf8, out_cap);
+        free(decoded);
+        free(resp);
+        return -4;
+    }
+
     int32_t answer_len = extract_json_string_field(json_ptr, json_len, "answer", out_utf8, out_cap);
     free(decoded);
     free(resp);
@@ -799,6 +819,18 @@ int32_t lux_http_ask(
         return -5;
     }
     return answer_len;
+}
+
+int32_t lux_http_ask(
+    const char *host,
+    int32_t port,
+    const char *book_id,
+    int32_t page_1based,
+    const char *prompt,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    return lux_http_ask_with_context(host, port, book_id, page_1based, prompt, NULL, NULL, out_utf8, out_cap);
 }
 
 int32_t lux_http_default_port(void) {
@@ -1061,4 +1093,688 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
 
     g_audio_pid = pid;
     return 1;
+}
+
+/* --- Dictation (microphone capture -> POST /transcribe/pcm) --- */
+
+static void unlink_rec_file(void) {
+    if (g_rec_path[0] != '\0') {
+        unlink(g_rec_path);
+        g_rec_path[0] = '\0';
+    }
+}
+
+static void stop_rec_pid(int sig_first) {
+    if (g_rec_pid <= 0) {
+        g_rec_pid = -1;
+        return;
+    }
+    pid_t pid = g_rec_pid;
+    g_rec_pid = -1;
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) {
+        return;
+    }
+    kill(pid, sig_first);
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 10 * 1000 * 1000;
+    for (int i = 0; i < 40; i++) {
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) {
+            return;
+        }
+        nanosleep(&ts, NULL);
+    }
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 15; i++) {
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) {
+            return;
+        }
+        nanosleep(&ts, NULL);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+}
+
+void lux_http_rec_cancel(void) {
+    stop_rec_pid(SIGTERM);
+    unlink_rec_file();
+}
+
+int32_t lux_http_rec_is_active(void) {
+    if (g_rec_pid <= 0) {
+        return 0;
+    }
+    int st = 0;
+    pid_t r = waitpid(g_rec_pid, &st, WNOHANG);
+    if (r == 0) {
+        return 1;
+    }
+    g_rec_pid = -1;
+    return 0;
+}
+
+static void close_extra_fds(int keep_fd) {
+    for (int fd = 3; fd <= 64; fd++) {
+        if (fd != keep_fd) {
+            close(fd);
+        }
+    }
+}
+
+int32_t lux_http_rec_start(void) {
+    lux_http_rec_cancel();
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    const char *dir = "/tmp";
+    if (rt && rt[0] == '/' && strlen(rt) < sizeof(g_rec_path) - 24) {
+        dir = rt;
+    }
+    int pn = snprintf(g_rec_path, sizeof(g_rec_path), "%s/lux-rec-XXXXXX", dir);
+    if (pn < 0 || (size_t)pn >= sizeof(g_rec_path)) {
+        g_rec_path[0] = '\0';
+        return 0;
+    }
+    int fd = mkstemp(g_rec_path);
+    if (fd < 0) {
+        g_rec_path[0] = '\0';
+        return 0;
+    }
+    close(fd);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        unlink_rec_file();
+        return 0;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        close_extra_fds(-1);
+        execlp("pw-record", "pw-record", "--format=s16", "--rate=16000", "--channels=1", "--raw",
+               g_rec_path, (char *)NULL);
+        execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw",
+               g_rec_path, (char *)NULL);
+        execlp("parecord", "parecord", "--format=s16le", "--rate=16000", "--channels=1", "--raw",
+               g_rec_path, (char *)NULL);
+        _exit(127);
+    }
+
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 30 * 1000 * 1000;
+    nanosleep(&ts, NULL);
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) {
+        unlink_rec_file();
+        return 0;
+    }
+
+    g_rec_pid = pid;
+    return 1;
+}
+
+int32_t lux_http_rec_stop_and_transcribe(
+    const char *host,
+    int32_t port,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!out_utf8 || out_cap == 0) {
+        lux_http_rec_cancel();
+        return -1;
+    }
+    out_utf8[0] = '\0';
+    char path[256];
+    strncpy(path, g_rec_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+
+    stop_rec_pid(SIGINT);
+    g_rec_path[0] = '\0';
+
+    if (path[0] == '\0' || !host || host[0] == '\0' || port <= 0 || port > 65535) {
+        if (path[0] != '\0') unlink(path);
+        return -1;
+    }
+
+    int fd_in = open(path, O_RDONLY);
+    if (fd_in < 0) {
+        unlink(path);
+        return -1;
+    }
+    uint8_t *pcm = (uint8_t *)malloc(LUX_HTTP_REC_MAX_BYTES);
+    if (!pcm) {
+        close(fd_in);
+        unlink(path);
+        return -1;
+    }
+    size_t pcm_len = 0;
+    while (pcm_len < LUX_HTTP_REC_MAX_BYTES) {
+        ssize_t n = read(fd_in, pcm + pcm_len, LUX_HTTP_REC_MAX_BYTES - pcm_len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        pcm_len += (size_t)n;
+    }
+    close(fd_in);
+    unlink(path);
+
+    if (pcm_len % 2 != 0) pcm_len--;
+    if (pcm_len < 1600) {
+        free(pcm);
+        return 0;
+    }
+
+    char hdr[384];
+    int hdr_len = snprintf(
+        hdr,
+        sizeof(hdr),
+        "POST /transcribe/pcm HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Origin: http://127.0.0.1:%d\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        host,
+        (int)port,
+        (int)port,
+        pcm_len
+    );
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(hdr)) {
+        free(pcm);
+        return -1;
+    }
+
+    int64_t deadline_ms = now_ms() + 30000;
+    int sfd = connect_with_timeout(host, port, deadline_ms);
+    if (sfd < 0) {
+        free(pcm);
+        snprintf((char *)out_utf8, out_cap, "lux-server offline (no se pudo conectar para transcribir)");
+        return -2;
+    }
+
+    int send_rc = send_all(sfd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms);
+    if (send_rc == 0) {
+        send_rc = send_all(sfd, pcm, pcm_len, deadline_ms);
+    }
+    free(pcm);
+    if (send_rc < 0) {
+        close(sfd);
+        snprintf((char *)out_utf8, out_cap, "Error de red al enviar el audio al servidor");
+        return -3;
+    }
+
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    int recv_rc = recv_all(sfd, &resp, &resp_len, 256 * 1024, deadline_ms);
+    close(sfd);
+    if (recv_rc < 0) {
+        snprintf((char *)out_utf8, out_cap, "Error de red al recibir la transcripción");
+        return -3;
+    }
+
+    int status = parse_http_status((const char *)resp, resp_len);
+    const char *resp_str = (const char *)resp;
+    const char *sep = strstr(resp_str, "\r\n\r\n");
+    if (!sep) {
+        free(resp);
+        snprintf((char *)out_utf8, out_cap, "Respuesta HTTP inválida del servidor");
+        return -4;
+    }
+    size_t resp_hdr_len = (size_t)(sep - resp_str);
+    const char *resp_body = sep + 4;
+    size_t resp_body_len = resp_len - resp_hdr_len - 4;
+    char *decoded = NULL;
+    const char *json_ptr = resp_body;
+    size_t json_len = resp_body_len;
+    if (header_is_chunked(resp_str, resp_hdr_len)) {
+        if (decode_chunked_body(resp_body, resp_body_len, &decoded, &json_len) < 0) {
+            free(resp);
+            snprintf((char *)out_utf8, out_cap, "Error al decodificar la respuesta HTTP");
+            return -4;
+        }
+        json_ptr = decoded;
+    }
+
+    if (status != 200) {
+        int32_t err_len = extract_json_string_field(json_ptr, json_len, "error", out_utf8, out_cap);
+        if (err_len <= 0 || out_utf8[0] == '\0') {
+            snprintf((char *)out_utf8, out_cap, "Error HTTP %d del servidor al transcribir", status);
+        }
+        free(decoded);
+        free(resp);
+        return -4;
+    }
+    int32_t text_len = extract_json_string_field(json_ptr, json_len, "text", out_utf8, out_cap);
+    free(decoded);
+    free(resp);
+    return text_len;
+}
+
+/* --- Config summary / provider setter --- */
+
+int32_t lux_http_get_config_summary(
+    const char *host,
+    int32_t port,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535 || !out_utf8 || out_cap < 16) {
+        return -1;
+    }
+    out_utf8[0] = '\0';
+
+    char hdr[320];
+    int hdr_len = snprintf(
+        hdr,
+        sizeof(hdr),
+        "GET /config HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Origin: http://127.0.0.1:%d\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        host,
+        (int)port,
+        (int)port
+    );
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(hdr)) {
+        return -1;
+    }
+
+    int64_t deadline_ms = now_ms() + 3000;
+    int fd = connect_with_timeout(host, port, deadline_ms);
+    if (fd < 0) {
+        return -2;
+    }
+    int send_rc = send_all(fd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms);
+    if (send_rc < 0) {
+        close(fd);
+        return -3;
+    }
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    int recv_rc = recv_all(fd, &resp, &resp_len, 256 * 1024, deadline_ms);
+    close(fd);
+    if (recv_rc < 0) {
+        return -3;
+    }
+    if (parse_http_status((const char *)resp, resp_len) != 200) {
+        free(resp);
+        return -4;
+    }
+    const char *resp_str = (const char *)resp;
+    const char *sep = strstr(resp_str, "\r\n\r\n");
+    if (!sep) {
+        free(resp);
+        return -4;
+    }
+    size_t resp_hdr_len = (size_t)(sep - resp_str);
+    const char *resp_body = sep + 4;
+    size_t resp_body_len = resp_len - resp_hdr_len - 4;
+    char *decoded = NULL;
+    const char *json_ptr = resp_body;
+    size_t json_len = resp_body_len;
+    if (header_is_chunked(resp_str, resp_hdr_len)) {
+        if (decode_chunked_body(resp_body, resp_body_len, &decoded, &json_len) < 0) {
+            free(resp);
+            return -4;
+        }
+        json_ptr = decoded;
+    }
+
+    uint8_t prov[64] = {0};
+    uint8_t model[128] = {0};
+    uint8_t stt[64] = {0};
+    extract_json_string_field(json_ptr, json_len, "provider", prov, sizeof(prov));
+    extract_json_string_field(json_ptr, json_len, "model", model, sizeof(model));
+    extract_json_string_field(json_ptr, json_len, "stt_backend", stt, sizeof(stt));
+    free(decoded);
+    free(resp);
+
+    int n = snprintf((char *)out_utf8, out_cap, "%s\t%s\t%s", (char *)prov, (char *)model, (char *)stt);
+    if (n < 0 || (size_t)n >= out_cap) {
+        out_utf8[0] = '\0';
+        return -1;
+    }
+    return (int32_t)n;
+}
+
+int32_t lux_http_set_provider(
+    const char *host,
+    int32_t port,
+    const char *provider,
+    const char *model
+) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535 || !provider || provider[0] == '\0') {
+        return 0;
+    }
+    char body[512];
+    size_t bpos = 0;
+    size_t p_esc = json_escaped_len(provider);
+    size_t m_esc = (model && model[0] != '\0') ? json_escaped_len(model) : 0;
+    if (p_esc + m_esc + 48 >= sizeof(body)) {
+        return 0;
+    }
+    memcpy(body + bpos, "{\"provider\":\"", 13);
+    bpos += 13;
+    bpos += write_json_escaped(body + bpos, provider);
+    body[bpos++] = '"';
+    if (model && model[0] != '\0') {
+        memcpy(body + bpos, ",\"model\":\"", 10);
+        bpos += 10;
+        bpos += write_json_escaped(body + bpos, model);
+        body[bpos++] = '"';
+    }
+    body[bpos++] = '}';
+    body[bpos] = '\0';
+
+    char hdr[384];
+    int hdr_len = snprintf(
+        hdr,
+        sizeof(hdr),
+        "POST /config HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Origin: http://127.0.0.1:%d\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        host,
+        (int)port,
+        (int)port,
+        bpos
+    );
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(hdr)) {
+        return 0;
+    }
+
+    int64_t deadline_ms = now_ms() + 3000;
+    int fd = connect_with_timeout(host, port, deadline_ms);
+    if (fd < 0) {
+        return 0;
+    }
+    int send_rc = send_all(fd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms);
+    if (send_rc == 0) {
+        send_rc = send_all(fd, (const uint8_t *)body, bpos, deadline_ms);
+    }
+    if (send_rc < 0) {
+        close(fd);
+        return 0;
+    }
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    int recv_rc = recv_all(fd, &resp, &resp_len, 65536, deadline_ms);
+    close(fd);
+    if (recv_rc < 0) {
+        return 0;
+    }
+    int ok = (parse_http_status((const char *)resp, resp_len) == 200) ? 1 : 0;
+    free(resp);
+    return ok;
+}
+
+int32_t lux_http_get_provider_models(
+    const char *host,
+    int32_t port,
+    const char *provider,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535 ||
+        !provider || provider[0] == '\0' || !out_utf8 || out_cap < 4) {
+        return -1;
+    }
+    for (size_t k = 0; provider[k] != '\0'; k++) {
+        unsigned char c = (unsigned char)provider[k];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_')) {
+            return -1;
+        }
+    }
+    out_utf8[0] = '\0';
+
+    char hdr[384];
+    int hdr_len = snprintf(
+        hdr,
+        sizeof(hdr),
+        "GET /models/%s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Origin: http://127.0.0.1:%d\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        provider,
+        host,
+        (int)port,
+        (int)port
+    );
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(hdr)) {
+        return -1;
+    }
+
+    int64_t deadline_ms = now_ms() + 8000;
+    int fd = connect_with_timeout(host, port, deadline_ms);
+    if (fd < 0) {
+        return -2;
+    }
+    if (send_all(fd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms) < 0) {
+        close(fd);
+        return -3;
+    }
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    int recv_rc = recv_all(fd, &resp, &resp_len, 256 * 1024, deadline_ms);
+    close(fd);
+    if (recv_rc < 0) {
+        return -3;
+    }
+    if (parse_http_status((const char *)resp, resp_len) != 200) {
+        free(resp);
+        return -4;
+    }
+
+    const char *resp_str = (const char *)resp;
+    const char *sep = strstr(resp_str, "\r\n\r\n");
+    if (!sep) {
+        free(resp);
+        return -4;
+    }
+    size_t resp_hdr_len = (size_t)(sep - resp_str);
+    const char *resp_body = sep + 4;
+    size_t resp_body_len = resp_len - resp_hdr_len - 4;
+    char *decoded = NULL;
+    const char *json_ptr = resp_body;
+    size_t json_len = resp_body_len;
+    if (header_is_chunked(resp_str, resp_hdr_len)) {
+        if (decode_chunked_body(resp_body, resp_body_len, &decoded, &json_len) < 0) {
+            free(resp);
+            return -4;
+        }
+        json_ptr = decoded;
+    }
+
+    /* Find first '[' starting the JSON array of model strings */
+    size_t i = 0;
+    while (i < json_len && json_ptr[i] != '[') {
+        i++;
+    }
+    if (i >= json_len) {
+        free(decoded);
+        free(resp);
+        return 0;
+    }
+    i++; /* skip '[' */
+
+    size_t out_pos = 0;
+    size_t max_write = out_cap - 1;
+    while (i < json_len) {
+        while (i < json_len && isspace((unsigned char)json_ptr[i])) i++;
+        if (i >= json_len || json_ptr[i] == ']') break;
+        if (json_ptr[i] == ',') {
+            i++;
+            continue;
+        }
+        if (json_ptr[i] != '"') {
+            i++;
+            continue;
+        }
+        i++; /* skip opening '"' */
+        size_t item_start = out_pos;
+        while (i < json_len) {
+            char ch = json_ptr[i++];
+            if (ch == '"') break;
+            if (ch == '\\' && i < json_len) {
+                char esc = json_ptr[i++];
+                if (esc == 'n' || esc == 'r' || esc == 't') ch = ' ';
+                else ch = esc;
+            }
+            if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+            if (out_pos < max_write) {
+                out_utf8[out_pos++] = (uint8_t)ch;
+            }
+        }
+        if (out_pos > item_start && out_pos < max_write) {
+            out_utf8[out_pos++] = '\n';
+        }
+    }
+    if (out_pos > 0 && out_utf8[out_pos - 1] == '\n') {
+        out_pos--;
+    }
+    out_utf8[out_pos] = '\0';
+
+    free(decoded);
+    free(resp);
+    return (int32_t)out_pos;
+}
+
+int32_t lux_http_get_local_cli_models(
+    const char *host,
+    int32_t port,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    return lux_http_get_provider_models(host, port, "local_cli", out_utf8, out_cap);
+}
+
+/* --- Wayland clipboard helpers (wl-paste / wl-copy) --- */
+
+int32_t lux_http_clipboard_paste(uint8_t *out_utf8, size_t out_cap) {
+    if (!out_utf8 || out_cap < 2) {
+        return -1;
+    }
+    out_utf8[0] = '\0';
+
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        close_extra_fds(-1);
+        execlp("wl-paste", "wl-paste", "--no-newline", (char *)NULL);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    size_t out_pos = 0;
+    size_t max_write = out_cap - 1;
+    while (out_pos < max_write) {
+        ssize_t n = read(pfd[0], out_utf8 + out_pos, max_write - out_pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        out_pos += (size_t)n;
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        out_utf8[0] = '\0';
+        return 0;
+    }
+    for (size_t i = 0; i < out_pos; i++) {
+        if (out_utf8[i] == '\n' || out_utf8[i] == '\r' || out_utf8[i] == '\t') {
+            out_utf8[i] = ' ';
+        }
+    }
+    out_utf8[out_pos] = '\0';
+    return (int32_t)out_pos;
+}
+
+int32_t lux_http_clipboard_copy(const char *text) {
+    if (!text) {
+        return 0;
+    }
+    size_t len = strlen(text);
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(pfd[1]);
+        dup2(pfd[0], STDIN_FILENO);
+        if (pfd[0] > STDERR_FILENO) close(pfd[0]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        close_extra_fds(-1);
+        execlp("wl-copy", "wl-copy", (char *)NULL);
+        _exit(127);
+    }
+
+    close(pfd[0]);
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = write(pfd[1], text + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        written += (size_t)n;
+    }
+    close(pfd[1]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
 }
