@@ -2540,6 +2540,7 @@ class Handler(BaseHTTPRequestHandler):
             word = data.get('text')
             if not isinstance(word, str) or not 1 <= len(word) <= 4000:
                 raise ValueError('Texto de audio inválido.')
+            word = books_mod.repair_shifted_cid_text(word)
             return self.output(cloud_speech(word) if voice_mode == 'cloud' else speak(word), 'audio/wav')
         if path in ('/progress', '/ask'):
             identifier = data.get('id')

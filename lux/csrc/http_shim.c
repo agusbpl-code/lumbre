@@ -847,6 +847,8 @@ int32_t lux_http_default_port(void) {
     return (int32_t)val;
 }
 
+static void close_extra_fds(int keep_fd);
+
 static void unlink_audio_file(void) {
     if (g_audio_path[0] != '\0') {
         unlink(g_audio_path);
@@ -1084,14 +1086,30 @@ int32_t lux_http_speak_text(const char *host, int32_t port, const char *text) {
                 close(devnull);
             }
         }
+        close_extra_fds(-1);
+        execlp("pw-play", "pw-play", g_audio_path, (char *)NULL);
+        execlp("paplay", "paplay", g_audio_path, (char *)NULL);
         execlp("ffplay", "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
                g_audio_path, (char *)NULL);
-        execlp("paplay", "paplay", g_audio_path, (char *)NULL);
         execlp("aplay", "aplay", g_audio_path, (char *)NULL);
         _exit(127);
     }
 
-    g_audio_pid = pid;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 20 * 1000 * 1000;
+    nanosleep(&ts, NULL);
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+        unlink_audio_file();
+        return 0;
+    }
+
+    g_audio_pid = (r == 0) ? pid : -1;
+    if (r != 0) {
+        unlink_audio_file();
+    }
     return 1;
 }
 
