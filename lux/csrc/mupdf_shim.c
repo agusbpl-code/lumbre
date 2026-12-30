@@ -817,8 +817,43 @@ int32_t lux_mupdf_search_page_rects(
 
 typedef struct {
     fz_stext_line *line;
+    int32_t c;
     float x0, y0, x1, y1;
 } LuxCharBox;
+
+static size_t encode_utf8_cp(uint32_t cp, uint8_t *out, size_t avail) {
+    if (cp <= 0x7fu) {
+        if (avail < 1) return 0;
+        out[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp <= 0x7ffu) {
+        if (avail < 2) return 0;
+        out[0] = (uint8_t)(0xc0u | (cp >> 6));
+        out[1] = (uint8_t)(0x80u | (cp & 0x3fu));
+        return 2;
+    }
+    if (cp <= 0xffffu) {
+        if (avail < 3) return 0;
+        out[0] = (uint8_t)(0xe0u | (cp >> 12));
+        out[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3fu));
+        out[2] = (uint8_t)(0x80u | (cp & 0x3fu));
+        return 3;
+    }
+    if (cp <= 0x10ffffu) {
+        if (avail < 4) return 0;
+        out[0] = (uint8_t)(0xf0u | (cp >> 18));
+        out[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3fu));
+        out[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3fu));
+        out[3] = (uint8_t)(0x80u | (cp & 0x3fu));
+        return 4;
+    }
+    return 0;
+}
+
+static int is_unicode_ws(int32_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x00A0;
+}
 
 static float char_dist_sq(const LuxCharBox *cb, float px, float py) {
     float cx = (cb->x0 + cb->x1) * 0.5f;
@@ -887,6 +922,7 @@ int32_t lux_mupdf_select_line_rects(
                             cap = ncap;
                         }
                         chars[nchars].line = ln;
+                        chars[nchars].c = ch->c;
                         chars[nchars].x0 = r.x0;
                         chars[nchars].y0 = r.y0;
                         chars[nchars].x1 = r.x1;
@@ -978,6 +1014,160 @@ int32_t lux_mupdf_select_line_rects(
 
     free(chars);
     return count;
+}
+
+int32_t lux_mupdf_select_text(
+    void *raw,
+    int32_t page_1based,
+    float nx0,
+    float ny0,
+    float nx1,
+    float ny1,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!out_utf8 || out_cap == 0) {
+        return 0;
+    }
+    out_utf8[0] = '\0';
+
+    LuxMuPdf *handle = (LuxMuPdf *)raw;
+    if (!handle || !handle->ctx || !handle->doc) {
+        return 0;
+    }
+    if (page_1based < 1 || page_1based > handle->page_count) {
+        return 0;
+    }
+
+    fz_context *ctx = handle->ctx;
+    int32_t page_idx = page_1based - 1;
+    fz_page *page = NULL;
+    fz_stext_page *stext = NULL;
+    LuxCharBox *chars = NULL;
+    int32_t out_len = 0;
+
+    fz_var(page);
+    fz_var(stext);
+    fz_var(chars);
+    fz_var(out_len);
+
+    fz_try(ctx) {
+        page = fz_load_page(ctx, handle->doc, page_idx);
+        fz_rect bounds = fz_bound_page(ctx, page);
+        float bw = bounds.x1 - bounds.x0;
+        float bh = bounds.y1 - bounds.y0;
+        if (bw < 1.0f) bw = 1.0f;
+        if (bh < 1.0f) bh = 1.0f;
+
+        stext = fz_new_stext_page_from_page(ctx, page, NULL);
+
+        size_t cap = 1024;
+        size_t nchars = 0;
+        chars = (LuxCharBox *)malloc(cap * sizeof(LuxCharBox));
+        if (chars) {
+            for (fz_stext_block *blk = stext->first_block; blk; blk = blk->next) {
+                if (blk->type != FZ_STEXT_BLOCK_TEXT) continue;
+                for (fz_stext_line *ln = blk->u.t.first_line; ln; ln = ln->next) {
+                    for (fz_stext_char *ch = ln->first_char; ch; ch = ch->next) {
+                        fz_rect r = fz_rect_from_quad(ch->quad);
+                        if (r.x1 <= r.x0 || r.y1 <= r.y0) continue;
+                        if (nchars >= cap) {
+                            size_t ncap = cap * 2;
+                            LuxCharBox *tmp = (LuxCharBox *)realloc(chars, ncap * sizeof(LuxCharBox));
+                            if (!tmp) break;
+                            chars = tmp;
+                            cap = ncap;
+                        }
+                        chars[nchars].line = ln;
+                        chars[nchars].c = ch->c;
+                        chars[nchars].x0 = r.x0;
+                        chars[nchars].y0 = r.y0;
+                        chars[nchars].x1 = r.x1;
+                        chars[nchars].y1 = r.y1;
+                        nchars++;
+                    }
+                }
+            }
+        }
+
+        if (nchars > 0) {
+            float sx0 = bounds.x0 + clamp01(nx0) * bw;
+            float sy0 = bounds.y0 + clamp01(ny0) * bh;
+            float sx1 = bounds.x0 + clamp01(nx1) * bw;
+            float sy1 = bounds.y0 + clamp01(ny1) * bh;
+
+            size_t i0 = 0;
+            size_t i1 = 0;
+            float best0 = char_dist_sq(&chars[0], sx0, sy0);
+            float best1 = char_dist_sq(&chars[0], sx1, sy1);
+            for (size_t i = 1; i < nchars; i++) {
+                float d0 = char_dist_sq(&chars[i], sx0, sy0);
+                if (d0 < best0) {
+                    best0 = d0;
+                    i0 = i;
+                }
+                float d1 = char_dist_sq(&chars[i], sx1, sy1);
+                if (d1 < best1) {
+                    best1 = d1;
+                    i1 = i;
+                }
+            }
+
+            size_t lo = i0 <= i1 ? i0 : i1;
+            size_t hi = i0 <= i1 ? i1 : i0;
+
+            size_t pos = 0;
+            size_t max_write = out_cap - 1;
+            int last_ws = 1;
+            fz_stext_line *cur_line = NULL;
+            for (size_t i = lo; i <= hi; i++) {
+                const LuxCharBox *cb = &chars[i];
+                if (cur_line && cb->line != cur_line) {
+                    if (!last_ws && pos < max_write) {
+                        out_utf8[pos++] = ' ';
+                        last_ws = 1;
+                    }
+                }
+                cur_line = cb->line;
+                int32_t cp = cb->c;
+                if (cp <= 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    continue;
+                }
+                if (is_unicode_ws(cp)) {
+                    if (!last_ws && pos < max_write) {
+                        out_utf8[pos++] = ' ';
+                        last_ws = 1;
+                    }
+                    continue;
+                }
+                size_t wrote = encode_utf8_cp((uint32_t)cp, out_utf8 + pos, max_write - pos);
+                if (wrote == 0) {
+                    break;
+                }
+                pos += wrote;
+                last_ws = 0;
+            }
+            while (pos > 0 && out_utf8[pos - 1] == ' ') {
+                pos--;
+            }
+            out_utf8[pos] = '\0';
+            if (pos > (size_t)INT32_MAX) {
+                pos = (size_t)INT32_MAX;
+            }
+            out_len = (int32_t)pos;
+        }
+    }
+    fz_always(ctx) {
+        if (stext) fz_drop_stext_page(ctx, stext);
+        if (page) fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx) {
+        out_utf8[0] = '\0';
+        out_len = 0;
+    }
+
+    free(chars);
+    return out_len;
 }
 
 extern int32_t lux_db_begin(void *raw);

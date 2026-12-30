@@ -83,6 +83,7 @@ typedef struct {
     char *modal_lines;
     int32_t is_playing;
     int32_t is_recording;
+    int32_t sel_open;
     int32_t spread_mode;
     int32_t last_stage_w;
 } LuxX11;
@@ -442,6 +443,27 @@ static void draw_icon_sliders(cairo_t *cr, double cx, double cy, uint32_t col) {
     cairo_arc(cr, cx - 2.5, cy - 4, 1.8, 0, 6.2831853); cairo_fill(cr);
     cairo_arc(cr, cx + 2.5, cy, 1.8, 0, 6.2831853);     cairo_fill(cr);
     cairo_arc(cr, cx - 1.0, cy + 4, 1.8, 0, 6.2831853); cairo_fill(cr);
+}
+
+static void draw_icon_robot(cairo_t *cr, double cx, double cy, uint32_t col) {
+    set_rgb(cr, col);
+    cairo_set_line_width(cr, 1.25);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    /* Antenna stem + dot */
+    cairo_move_to(cr, cx, cy - 3.6);
+    cairo_line_to(cr, cx, cy - 5.4);
+    cairo_stroke(cr);
+    cairo_arc(cr, cx, cy - 6.0, 1.0, 0.0, 6.2831853);
+    cairo_fill(cr);
+    /* Rounded head */
+    rounded_rect(cr, cx - 5.0, cy - 3.5, 10.0, 8.0, 2.2);
+    cairo_stroke(cr);
+    /* Two eyes */
+    cairo_arc(cr, cx - 2.0, cy + 0.5, 1.0, 0.0, 6.2831853);
+    cairo_fill(cr);
+    cairo_arc(cr, cx + 2.0, cy + 0.5, 1.0, 0.0, 6.2831853);
+    cairo_fill(cr);
 }
 
 /* Split "LEFT|RIGHT" or "A  |  B" helper without mutating caller string */
@@ -1120,6 +1142,7 @@ void lux_x11_set_overlay(
     free(x->modal_lines); x->modal_lines = lux_strdup(modal_lines);
     x->is_playing = (is_playing & 1) ? 1 : 0;
     x->is_recording = (is_playing & 2) ? 1 : 0;
+    x->sel_open = (is_playing & 4) ? 1 : 0;
     x->spread_mode = spread_mode ? 1 : 0;
 }
 
@@ -1352,7 +1375,11 @@ int32_t lux_x11_present_focus(
 
         /* 3. Translucent anti-aliased highlights (crop4-projected!) */
         draw_highlights_cairo(cr, ann_rects, ann_count, dst_x, dst_y, img_w, img_h, c4, 0x9ece6au, 0.26, 0x9ece6au);
-        draw_highlights_cairo(cr, hl_rects, hl_count, dst_x, dst_y, img_w, img_h, c4, 0xffd60au, 0.28, 0xffd60au);
+        if (x->sel_open && hl_rects && hl_count > 0) {
+            draw_highlights_cairo(cr, hl_rects, hl_count, dst_x, dst_y, img_w, img_h, c4, 0x7aa2f7u, 0.26, 0x7aa2f7u);
+        } else {
+            draw_highlights_cairo(cr, hl_rects, hl_count, dst_x, dst_y, img_w, img_h, c4, 0xffd60au, 0.28, 0xffd60au);
+        }
         if (x->dragging) {
             int dx0 = x->drag_x0 < x->drag_x1 ? x->drag_x0 : x->drag_x1;
             int dy0 = x->drag_y0 < x->drag_y1 ? x->drag_y0 : x->drag_y1;
@@ -1371,7 +1398,7 @@ int32_t lux_x11_present_focus(
     }
 
     /* Lazy Fontconfig: skip cold-init entirely in pure Focus Mode */
-    if (show_top || show_bottom || (toast_text && toast_text[0]) || x->sidebar_open || x->modal_mode != 0) {
+    if (show_top || show_bottom || (toast_text && toast_text[0]) || x->sidebar_open || x->modal_mode != 0 || x->sel_open) {
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     }
 
@@ -1672,6 +1699,133 @@ int32_t lux_x11_present_focus(
                 cairo_fill(cr);
             }
             cairo_restore(cr);
+        }
+    }
+
+    /* 7b. Floating selection toolbar (local actions + robot agent presets) */
+    if (x->sel_open && hl_rects && hl_count > 0 && img_w > 0 && img_h > 0) {
+        double min_x = 1e9, min_y = 1e9, max_x = -1e9, max_y = -1e9;
+        float cx_c = c4[0], cy_c = c4[1], cw_c = c4[2], ch_c = c4[3];
+        if (cw_c <= 0.001f || ch_c <= 0.001f) { cx_c = 0.0f; cy_c = 0.0f; cw_c = 1.0f; ch_c = 1.0f; }
+        int any_rect = 0;
+        for (int32_t i = 0; i < hl_count; i++) {
+            float x0 = clampf((hl_rects[i * 4 + 0] - cx_c) / cw_c, 0.0f, 1.0f);
+            float y0 = clampf((hl_rects[i * 4 + 1] - cy_c) / ch_c, 0.0f, 1.0f);
+            float x1 = clampf((hl_rects[i * 4 + 2] - cx_c) / cw_c, 0.0f, 1.0f);
+            float y1 = clampf((hl_rects[i * 4 + 3] - cy_c) / ch_c, 0.0f, 1.0f);
+            double rx0 = dst_x + x0 * img_w;
+            double ry0 = dst_y + y0 * img_h;
+            double rx1 = dst_x + x1 * img_w;
+            double ry1 = dst_y + y1 * img_h;
+            if (rx0 < min_x) min_x = rx0;
+            if (ry0 < min_y) min_y = ry0;
+            if (rx1 > max_x) max_x = rx1;
+            if (ry1 > max_y) max_y = ry1;
+            any_rect = 1;
+        }
+        if (any_rect) {
+            static const char *const sel_labels[8] = {
+                "Subrayar", "Copiar", "Definir", "Wiki",
+                "Traducir", "En simple", "Deep", "Wiki"
+            };
+            double font_sz = 11.5;
+            double pad_x = 10.0;
+            double icon_w = 15.0;
+            double sep_w = 9.0;
+            double gap = 2.0;
+            double outer_pad = 6.0;
+            double btn_w[8];
+            double total_w = 0.0;
+            double max_tb_w = (double)(stage_w - 16);
+            if (max_tb_w < 120.0) max_tb_w = 120.0;
+
+            for (int attempt = 0; attempt < 3; attempt++) {
+                cairo_set_font_size(cr, font_sz);
+                total_w = outer_pad * 2.0 + sep_w + gap * 7.0;
+                for (int i = 0; i < 8; i++) {
+                    cairo_text_extents_t ext;
+                    cairo_text_extents(cr, sel_labels[i], &ext);
+                    double iw = (i >= 4) ? icon_w : 0.0;
+                    btn_w[i] = pad_x * 2.0 + iw + ext.width;
+                    total_w += btn_w[i];
+                }
+                if (total_w <= max_tb_w) break;
+                font_sz -= 1.25;
+                pad_x -= 2.5;
+                if (pad_x < 4.0) pad_x = 4.0;
+                icon_w = 12.0;
+                sep_w = 5.0;
+                gap = 1.0;
+                outer_pad = 4.0;
+            }
+
+            double tb_h = 34.0;
+            double tb_w = total_w;
+            if (tb_w > max_tb_w) tb_w = max_tb_w;
+            double mid_x = (min_x + max_x) * 0.5;
+            double tx = mid_x - tb_w * 0.5;
+            if (tx < 8.0) tx = 8.0;
+            if (tx + tb_w > (double)(stage_w - 8)) tx = (double)(stage_w - 8) - tb_w;
+            if (tx < 8.0) tx = 8.0;
+
+            double ty = min_y - 42.0;
+            if (ty < (double)(top_off + 6)) {
+                ty = max_y + 10.0;
+            }
+            if (ty + tb_h > (double)(wh - bot_off - 6)) {
+                ty = (double)(wh - bot_off - 6) - tb_h;
+            }
+            if (ty < (double)(top_off + 6)) {
+                ty = (double)(top_off + 6);
+            }
+
+            /* Soft shadow */
+            for (int s = 8; s >= 1; s--) {
+                set_rgba(cr, 0x000000u, 0.045);
+                rounded_rect(cr, tx - s * 0.5, ty - s * 0.5 + 2.0, tb_w + s, tb_h + s, 6.0);
+                cairo_fill(cr);
+            }
+            rounded_rect(cr, tx, ty, tb_w, tb_h, 6.0);
+            set_rgb(cr, bar_bg);
+            cairo_fill_preserve(cr);
+            set_rgb(cr, input_bd);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+
+            cairo_set_font_size(cr, font_sz);
+            double bx = tx + outer_pad;
+            double b_top = ty + 4.0;
+            double b_h = tb_h - 8.0;
+            for (int i = 0; i < 8; i++) {
+                if (i == 4) {
+                    double sx_sep = bx + sep_w * 0.5;
+                    set_rgb(cr, bar_line);
+                    cairo_rectangle(cr, sx_sep, ty + 7.0, 1.0, tb_h - 14.0);
+                    cairo_fill(cr);
+                    bx += sep_w;
+                }
+                double bw_i = btn_w[i];
+                rounded_rect(cr, bx, b_top, bw_i, b_h, 4.0);
+                set_rgba(cr, (i >= 4) ? accent : fg, (i >= 4) ? (theme == 1 ? 0.10 : 0.12) : 0.05);
+                cairo_fill(cr);
+
+                cairo_text_extents_t ext;
+                cairo_text_extents(cr, sel_labels[i], &ext);
+                double content_w = ext.width + ((i >= 4) ? icon_w : 0.0);
+                double cx_start = bx + (bw_i - content_w) * 0.5;
+                if (i >= 4) {
+                    draw_icon_robot(cr, cx_start + 5.5, ty + tb_h * 0.5, accent);
+                    cx_start += icon_w;
+                }
+                set_rgb(cr, (i >= 4) ? accent : fg);
+                cairo_move_to(cr, cx_start, ty + tb_h * 0.5 + 4.0);
+                cairo_show_text(cr, sel_labels[i]);
+
+                if (add_chrome_hits) {
+                    add_btn_ev(x, (int)bx, (int)ty, (int)bw_i, (int)tb_h, 12, i);
+                }
+                bx += bw_i + gap;
+            }
         }
     }
 

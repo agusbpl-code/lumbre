@@ -35,6 +35,7 @@ import annotations as annotation_store
 import backup as backup_mod
 import books as books_mod
 import db as db_mod
+import lookup as lookup_mod
 import memory as memory_mod
 import notebooks as notebooks_mod
 import opds as opds_mod
@@ -1790,6 +1791,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(raw, mime, headers=cache_headers)
             if path == '/config':
                 return self.output(self._config_payload())
+            if path == '/lookup/define':
+                q = (query.get('q', [''])[0] or '').strip()
+                return self.output(lookup_mod.define_local(q))
+            if path == '/lookup/wiki':
+                q = (query.get('q', [''])[0] or '').strip()
+                return self.output(lookup_mod.lookup_wikipedia(q))
             if path == '/api/backup':
                 inc_raw = (query.get('include_books', ['0'])[0] or '0').strip().lower()
                 include_books = inc_raw in ('1', 'true', 'yes', 'si')
@@ -2601,7 +2608,12 @@ class Handler(BaseHTTPRequestHandler):
                 _update_catalog_progress(identifier, index)
                 return self.output({'ok': True})
             question = data.get('question')
-            if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:
+            preset_used = False
+            if (not isinstance(question, str) or not question.strip()) and data.get('preset'):
+                question = lookup_mod.build_selection_prompt(data.get('preset'), data.get('selection'))
+                preset_used = True
+            max_q_len = 6000 if preset_used else 600
+            if not isinstance(question, str) or not 1 <= len(question.strip()) <= max_q_len:
                 raise ValueError('Escribí una pregunta de hasta 600 caracteres.')
             catalog = [] if is_ephemeral else _list_catalog()
             toc = [] if is_ephemeral else _get_book_toc(identifier, book)

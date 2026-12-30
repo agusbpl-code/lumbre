@@ -1778,3 +1778,197 @@ int32_t lux_http_clipboard_copy(const char *text) {
     }
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
 }
+
+/* --- Local deterministic lookup: GET /lookup/<define|wiki>?q=<encoded> --- */
+
+static size_t url_encode_utf8(const char *src, char *dst, size_t dst_cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    if (!src || !dst || dst_cap == 0) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; p++) {
+        unsigned char c = *p;
+        int unreserved = (c >= 'A' && c <= 'Z') ||
+                         (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') ||
+                         c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) {
+            if (pos + 1 >= dst_cap) break;
+            dst[pos++] = (char)c;
+        } else {
+            if (pos + 3 >= dst_cap) break;
+            dst[pos++] = '%';
+            dst[pos++] = hex[(c >> 4) & 0x0fu];
+            dst[pos++] = hex[c & 0x0fu];
+        }
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+int32_t lux_http_lookup(
+    const char *host,
+    int32_t port,
+    const char *kind,
+    const char *query,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!out_utf8 || out_cap == 0) {
+        return -1;
+    }
+    out_utf8[0] = '\0';
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535 ||
+        !kind || !query || query[0] == '\0') {
+        snprintf((char *)out_utf8, out_cap, "Consulta vacía o parámetros inválidos");
+        return -1;
+    }
+    int is_define = (strcmp(kind, "define") == 0);
+    int is_wiki = (strcmp(kind, "wiki") == 0);
+    if (!is_define && !is_wiki) {
+        snprintf((char *)out_utf8, out_cap, "Tipo de búsqueda no soportado: %s", kind);
+        return -1;
+    }
+
+    size_t q_enc_cap = strlen(query) * 3 + 4;
+    char *q_enc = (char *)malloc(q_enc_cap);
+    if (!q_enc) {
+        return -1;
+    }
+    url_encode_utf8(query, q_enc, q_enc_cap);
+
+    size_t hdr_cap = strlen(host) + strlen(kind) + strlen(q_enc) + 256;
+    char *hdr = (char *)malloc(hdr_cap);
+    if (!hdr) {
+        free(q_enc);
+        return -1;
+    }
+    int hdr_len = snprintf(
+        hdr,
+        hdr_cap,
+        "GET /lookup/%s?q=%s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Origin: http://127.0.0.1:%d\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        kind,
+        q_enc,
+        host,
+        (int)port,
+        (int)port
+    );
+    free(q_enc);
+    if (hdr_len <= 0 || (size_t)hdr_len >= hdr_cap) {
+        free(hdr);
+        return -1;
+    }
+
+    int64_t deadline_ms = now_ms() + 12000;
+    int fd = connect_with_timeout(host, port, deadline_ms);
+    if (fd < 0) {
+        free(hdr);
+        snprintf((char *)out_utf8, out_cap, "lux-server offline (no se pudo conectar en %s:%d)", host, (int)port);
+        return -2;
+    }
+
+    int send_rc = send_all(fd, (const uint8_t *)hdr, (size_t)hdr_len, deadline_ms);
+    free(hdr);
+    if (send_rc < 0) {
+        close(fd);
+        snprintf((char *)out_utf8, out_cap, "Error de red al consultar /lookup/%s", kind);
+        return -3;
+    }
+
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    int recv_rc = recv_all(fd, &resp, &resp_len, 256 * 1024, deadline_ms);
+    close(fd);
+    if (recv_rc < 0) {
+        snprintf((char *)out_utf8, out_cap, "Error de red al recibir respuesta de /lookup/%s", kind);
+        return -3;
+    }
+
+    int status = parse_http_status((const char *)resp, resp_len);
+    const char *resp_str = (const char *)resp;
+    const char *sep = strstr(resp_str, "\r\n\r\n");
+    if (!sep) {
+        free(resp);
+        snprintf((char *)out_utf8, out_cap, "Respuesta HTTP inválida del servidor");
+        return -4;
+    }
+
+    size_t resp_hdr_len = (size_t)(sep - resp_str);
+    const char *resp_body = sep + 4;
+    size_t resp_body_len = resp_len - resp_hdr_len - 4;
+    char *decoded = NULL;
+    const char *json_ptr = resp_body;
+    size_t json_len = resp_body_len;
+    if (header_is_chunked(resp_str, resp_hdr_len)) {
+        if (decode_chunked_body(resp_body, resp_body_len, &decoded, &json_len) < 0) {
+            free(resp);
+            snprintf((char *)out_utf8, out_cap, "Error al decodificar respuesta HTTP");
+            return -4;
+        }
+        json_ptr = decoded;
+    }
+
+    if (status != 200) {
+        int32_t err_len = extract_json_string_field(json_ptr, json_len, "error", out_utf8, out_cap);
+        if (err_len <= 0 || out_utf8[0] == '\0') {
+            snprintf((char *)out_utf8, out_cap, "Error HTTP %d al consultar /lookup/%s", status, kind);
+        }
+        free(decoded);
+        free(resp);
+        return -4;
+    }
+
+    int32_t out_len = -1;
+    if (is_wiki) {
+        uint8_t title_buf[512] = {0};
+        uint8_t *extract_buf = (uint8_t *)malloc(out_cap);
+        if (extract_buf) {
+            extract_buf[0] = '\0';
+            int32_t tlen = extract_json_string_field(json_ptr, json_len, "title", title_buf, sizeof(title_buf));
+            int32_t elen = extract_json_string_field(json_ptr, json_len, "extract", extract_buf, out_cap);
+            if (tlen > 0 && title_buf[0] != '\0' && elen > 0 && extract_buf[0] != '\0') {
+                size_t max_w = out_cap - 1;
+                size_t pos = 0;
+                size_t copy_t = (size_t)tlen < max_w ? (size_t)tlen : max_w;
+                memcpy(out_utf8, title_buf, copy_t);
+                pos += copy_t;
+                if (pos + 2 < max_w) {
+                    out_utf8[pos++] = '\n';
+                    out_utf8[pos++] = '\n';
+                    size_t avail = max_w - pos;
+                    size_t copy_e = (size_t)elen < avail ? (size_t)elen : avail;
+                    memcpy(out_utf8 + pos, extract_buf, copy_e);
+                    pos += copy_e;
+                }
+                out_utf8[pos] = '\0';
+                out_len = (int32_t)pos;
+            }
+            free(extract_buf);
+        }
+    }
+
+    if (out_len < 0) {
+        static const char *const fields[4] = { "definition", "extract", "hint", "error" };
+        for (int f = 0; f < 4; f++) {
+            int32_t flen = extract_json_string_field(json_ptr, json_len, fields[f], out_utf8, out_cap);
+            if (flen > 0 && out_utf8[0] != '\0') {
+                out_len = flen;
+                break;
+            }
+        }
+    }
+
+    free(decoded);
+    free(resp);
+
+    if (out_len < 0) {
+        int n = snprintf((char *)out_utf8, out_cap, "Sin resultados para '%s'", query);
+        return (n > 0 && (size_t)n < out_cap) ? (int32_t)n : 0;
+    }
+    return out_len;
+}

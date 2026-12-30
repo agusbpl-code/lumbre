@@ -31,6 +31,7 @@ extern service MuPdf {
     fn extract_page_text(handle: std.ffi.MutPtr<u8>, page: i32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_extract_page_text"
     fn search_page_rects(handle: std.ffi.MutPtr<u8>, page: i32, needle: std.ffi.CStr, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_mupdf_search_page_rects"
     fn select_line_rects(handle: std.ffi.MutPtr<u8>, page: i32, nx0: f32, ny0: f32, nx1: f32, ny1: f32, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_mupdf_select_line_rects"
+    fn select_text(handle: std.ffi.MutPtr<u8>, page: i32, nx0: f32, ny0: f32, nx1: f32, ny1: f32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_select_text"
     fn prefetch(handle: std.ffi.MutPtr<u8>, page: i32, target_h: i32, autocrop: i32, theme: i32) = "lux_mupdf_prefetch"
     fn take_prefetched(
         handle: std.ffi.MutPtr<u8>,
@@ -88,6 +89,7 @@ extern service LuxHttp {
     fn get_provider_models(host: std.ffi.CStr, port: i32, provider: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_get_provider_models"
     fn clipboard_paste(@ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_clipboard_paste"
     fn clipboard_copy(text: std.ffi.CStr) -> i32 = "lux_http_clipboard_copy"
+    fn lookup(host: std.ffi.CStr, port: i32, kind: std.ffi.CStr, query: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_lookup"
 }
 
 extern service LuxWl {
@@ -506,6 +508,9 @@ fn present_current(
     ann_rects: Vec<f32>,
     ann_count: i32,
     spread_mode: i32,
+    sel_active: i32,
+    sel_rects: Vec<f32>,
+    sel_count: i32,
 ) needs { X11Win, MuPdf, std.mem.Arena } {
     if cur_idx < 0i64 {
         return
@@ -518,12 +523,14 @@ fn present_current(
 
     let hl_count: i32 = 0i32
     let hl_rects: Vec<f32> = Vec.filled(256u64, 0.0)
-    if spread_mode == 0i32 && !search_term.is_empty() {
+    let use_sel = (spread_mode == 0i32 && sel_active != 0i32 && sel_count > 0i32)
+    if !use_sel && spread_mode == 0i32 && !search_term.is_empty() {
         let needle = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
         hl_count = MuPdf.search_page_rects(doc, page, needle, mut hl_rects.view_of_mut(), 64i32)
     }
 
-    let hl_opt: Option<[f32]> = if hl_count > 0i32 { .Some(hl_rects.view_of()) } else { .None }
+    let hl_opt: Option<[f32]> = if use_sel { .Some(sel_rects.view_of()) } else if hl_count > 0i32 { .Some(hl_rects.view_of()) } else { .None }
+    let final_hl_count = if use_sel { sel_count } else { hl_count }
     let ann_opt: Option<[f32]> = if spread_mode == 0i32 && ann_count > 0i32 { .Some(ann_rects.view_of()) } else { .None }
 
     let _ = X11Win.present_focus(
@@ -540,7 +547,7 @@ fn present_current(
         cbot,
         ctoast,
         hl_opt,
-        hl_count,
+        final_hl_count,
         ann_opt,
         if spread_mode == 0i32 { ann_count } else { 0i32 },
     )
@@ -666,6 +673,7 @@ fn push_overlay(
     settings_text: str,
     models_text: str,
     spread_mode: i32,
+    sel_active: i32,
 ) needs { X11Win, LuxHttp, std.mem.Arena } {
     let sb_title = if sidebar_tab == 0i32 { "Índice" } else if sidebar_tab == 1i32 { "Notas" } else { "Agente Lux" }
     let sb_lines = if sidebar_tab == 0i32 { toc_text } else if sidebar_tab == 1i32 { notes_text } else { agent_text }
@@ -676,7 +684,9 @@ fn push_overlay(
     let csl = std.ffi.CStr.from_str(sb_lines) catch { std.Malformed { .. } => c"" }
     let cmt = std.ffi.CStr.from_str(m_title) catch { std.Malformed { .. } => c"" }
     let cml = std.ffi.CStr.from_str(m_lines) catch { std.Malformed { .. } => c"" }
-    let playing = (if LuxHttp.is_playing() != 0i32 { 1i32 } else { 0i32 }) + (if LuxHttp.rec_is_active() != 0i32 { 2i32 } else { 0i32 })
+    let playing = (if LuxHttp.is_playing() != 0i32 { 1i32 } else { 0i32 })
+        + (if LuxHttp.rec_is_active() != 0i32 { 2i32 } else { 0i32 })
+        + (if sel_active != 0i32 { 4i32 } else { 0i32 })
     X11Win.set_overlay(win, sidebar_open, sidebar_tab, cst, csl, modal_mode, cmt, cml, playing, spread_mode)
 }
 
@@ -951,13 +961,17 @@ pub fn main() -> u8 {
                         let ann_rects: Vec<f32> = Vec.filled(256u64, 0.0)
                         let ann_count: i32 = 0i32
                         let ann_total: i32 = 0i32
+                        let sel_active: i32 = 0i32
+                        let sel_rects: Vec<f32> = Vec.filled(256u64, 0.0)
+                        let sel_count: i32 = 0i32
+                        let sel_text = ""
                         let turned_once: i32 = 0i32
 
                         let show_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
                         let show_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
                         let top_pill = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                         let bot_pill = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, show_top, top_pill, show_bot, bot_pill, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, show_top, top_pill, show_bot, bot_pill, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
 
                         let running = true
                         while (running) {
@@ -1014,6 +1028,7 @@ pub fn main() -> u8 {
                                 // Clicked a TOC or Note row in the right Study Sidebar
                                 if a >= 1i32 && a <= total_pages {
                                     page = a
+                                    sel_active = 0i32
                                     cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
                                     ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
                                     update_title(win, short_name, page, total_pages)
@@ -1035,6 +1050,7 @@ pub fn main() -> u8 {
                                             book_id = lookup_book_id(db_opt, pdf_path, short_name)
                                             total_pages = new_pages
                                             page = 1i32
+                                            sel_active = 0i32
                                             toc_loaded = 0i32
                                             toc_text = ""
                                             search_term = ""
@@ -1062,15 +1078,37 @@ pub fn main() -> u8 {
                                 let ry0 = b.to_f32() / 10000.0
                                 let rx1 = c.to_f32() / 10000.0
                                 let ry1 = d.to_f32() / 10000.0
-                                if ensure_db(mut db_opt, db_path) is .Some(db) {
-                                    book_id = lookup_book_id(db_opt, pdf_path, short_name)
-                                    let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
-                                    let sel_rects: Vec<f32> = Vec.filled(256u64, 0.0)
-                                    let sel_n = MuPdf.select_line_rects(doc, page, rx0, ry0, rx1, ry1, mut sel_rects.view_of_mut(), 64i32)
-                                    let saved_any = false
-                                    if sel_n > 0i32 {
+                                if spread_mode == 0i32 {
+                                    sel_count = MuPdf.select_line_rects(doc, page, rx0, ry0, rx1, ry1, mut sel_rects.view_of_mut(), 64i32)
+                                    let txt_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                    let tlen = MuPdf.select_text(doc, page, rx0, ry0, rx1, ry1, mut txt_buf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                    sel_text = if tlen > 0i32 { cbuf_to_str(txt_buf, tlen.to_u64(), "") } else { "" }
+                                    if sel_count <= 0i32 {
+                                        let sx0 = if rx0 < rx1 { rx0 } else { rx1 }
+                                        let sy0 = if ry0 < ry1 { ry0 } else { ry1 }
+                                        let sx1 = if rx0 > rx1 { rx0 } else { rx1 }
+                                        let sy1 = if ry0 > ry1 { ry0 } else { ry1 }
+                                        sel_rects[0u64] = sx0
+                                        sel_rects[1u64] = sy0
+                                        sel_rects[2u64] = sx1
+                                        sel_rects[3u64] = sy1
+                                        sel_count = 1i32
+                                    }
+                                    sel_active = 1i32
+                                    toast_text = ""
+                                }
+                                need_present = true
+                            } else if ev == 12i32 {
+                                // Floating selection toolbar actions (0..3 local, 4..7 agent)
+                                if a == 0i32 {
+                                    // Subrayar: save linear strips to SQLite with sel_text as quote
+                                    if ensure_db(mut db_opt, db_path) is .Some(db) {
+                                        book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                        let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                        let cquote = std.ffi.CStr.from_str(sel_text) catch { std.Malformed { .. } => c"" }
+                                        let saved_any = false
                                         let si: i32 = 0i32
-                                        while (si < sel_n) {
+                                        while (si < sel_count) {
                                             let base = (si * 4i32).to_u64()
                                             let ok = LuxDb.save_highlight(
                                                 db, cbook, page,
@@ -1078,31 +1116,140 @@ pub fn main() -> u8 {
                                                 sel_rects[base + 1u64],
                                                 sel_rects[base + 2u64],
                                                 sel_rects[base + 3u64],
-                                                c"", c"", c"green",
+                                                cquote, c"", c"green",
                                             )
                                             if ok != 0i32 {
                                                 saved_any = true
                                             }
                                             si += 1i32
                                         }
-                                    } else {
-                                        let sx0 = if rx0 < rx1 { rx0 } else { rx1 }
-                                        let sy0 = if ry0 < ry1 { ry0 } else { ry1 }
-                                        let sx1 = if rx0 > rx1 { rx0 } else { rx1 }
-                                        let sy1 = if ry0 > ry1 { ry0 } else { ry1 }
-                                        let ok = LuxDb.save_highlight(db, cbook, page, sx0, sy0, sx1, sy1, c"", c"", c"green")
-                                        if ok != 0i32 {
-                                            saved_any = true
+                                        if saved_any {
+                                            ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                            ann_total = LuxDb.count_book_annotations(db, cbook)
+                                            notes_text = read_notes_text(db_opt, book_id)
+                                            toast_text = "Resaltado guardado (pág. $page)"
                                         }
                                     }
-                                    if saved_any {
-                                        ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
-                                        ann_total = LuxDb.count_book_annotations(db, cbook)
-                                        notes_text = read_notes_text(db_opt, book_id)
-                                        toast_text = "Resaltado guardado en SQLite (pág. $page)"
+                                    sel_active = 0i32
+                                    need_present = true
+                                } else if a == 1i32 {
+                                    // Copiar
+                                    if !sel_text.is_empty() {
+                                        let ctxt = std.ffi.CStr.from_str(sel_text) catch { std.Malformed { .. } => c"" }
+                                        if LuxHttp.clipboard_copy(ctxt) != 0i32 {
+                                            toast_text = "Selección copiada"
+                                        } else {
+                                            toast_text = "No se pudo copiar al portapapeles"
+                                        }
+                                    } else {
+                                        toast_text = "Selección sin texto extraíble"
                                     }
+                                    sel_active = 0i32
+                                    need_present = true
+                                } else if a == 2i32 || a == 3i32 {
+                                    // Local deterministic lookup: Definir (2) / Wiki (3)
+                                    let is_wiki = (a == 3i32)
+                                    let label = if is_wiki { "Wikipedia" } else { "Definición" }
+                                    let q_sel = sel_text.clone()
+                                    sel_active = 0i32
+                                    sidebar_open = 1i32
+                                    sidebar_tab = 2i32
+                                    if q_sel.is_empty() {
+                                        agent_text = "$label:\nNo hay texto seleccionado para consultar."
+                                        toast_text = "Selección sin texto"
+                                    } else {
+                                        agent_text = "$label · \"$q_sel\"\n\nConsultando…"
+                                        toast_text = "Buscando en $label…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
+                                        let tp_l = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bp_l = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        let s_top_l = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
+                                        let s_bot_l = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top_l, tp_l, s_bot_l, bp_l, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
+
+                                        let chost = c"127.0.0.1"
+                                        let ckind = if is_wiki { c"wiki" } else { c"define" }
+                                        let csel = std.ffi.CStr.from_str(q_sel) catch { std.Malformed { .. } => c"" }
+                                        let lbuf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                        let ln = LuxHttp.lookup(chost, srv_port, ckind, csel, mut lbuf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                        if ln > 0i32 {
+                                            let res = cbuf_to_str(lbuf, ln.to_u64(), "(respuesta inválida)")
+                                            let extra = if is_wiki { "\n\nTip: usá el botón robot Wiki para una explicación con IA." } else { "" }
+                                            agent_text = "$label · \"$q_sel\"\n\n$res$extra"
+                                            toast_text = ""
+                                        } else {
+                                            let err_detail = cbuf_to_str(lbuf, 8192u64, "Error al consultar /lookup")
+                                            let msg = if !err_detail.is_empty() { err_detail } else { "No se encontró resultado en $label" }
+                                            let hint = if is_wiki { "\n\nPodés usar el botón robot Wiki para consultar al agente." } else { "" }
+                                            agent_text = "$label · \"$q_sel\"\n\n$msg$hint"
+                                            toast_text = msg
+                                        }
+                                    }
+                                    need_present = true
+                                } else if a >= 4i32 && a <= 7i32 {
+                                    // Agent presets: Traducir (4), En simple (5), Deep (6), Wiki (7)
+                                    let q_sel = sel_text.clone()
+                                    let preset_name = if a == 4i32 { "Traducir" }
+                                        else if a == 5i32 { "En simple" }
+                                        else if a == 6i32 { "Deep" }
+                                        else { "Wiki (Agente)" }
+                                    let prompt = if a == 4i32 {
+                                        "Traducí al español de forma natural y fiel el siguiente fragmento:\n\n\"$q_sel\""
+                                    } else if a == 5i32 {
+                                        "Explicá en lenguaje simple, claro y directo el siguiente fragmento:\n\n\"$q_sel\""
+                                    } else if a == 6i32 {
+                                        "Hacé una explicación profunda y detallada (contexto, conceptos clave, implicancias y un ejemplo) del siguiente fragmento:\n\n\"$q_sel\""
+                                    } else {
+                                        "Explicá como una entrada de enciclopedia (definición, contexto y puntos clave) el concepto o fragmento:\n\n\"$q_sel\""
+                                    }
+                                    sel_active = 0i32
+                                    sidebar_open = 1i32
+                                    sidebar_tab = 2i32
+                                    if q_sel.is_empty() {
+                                        agent_text = "$preset_name:\nNo hay texto seleccionado para consultar."
+                                        toast_text = "Selección sin texto"
+                                    } else {
+                                        agent_text = "$preset_name (pág. $page):\n\"$q_sel\"\n\nLux AI:\nConsultando…"
+                                        toast_text = "Consultando a Lux AI ($preset_name)…"
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
+                                        let tp_ag = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bp_ag = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
+                                        let s_top_ag = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
+                                        let s_bot_ag = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top_ag, tp_ag, s_bot_ag, bp_ag, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
+
+                                        let chost = c"127.0.0.1"
+                                        if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            agent_text = "$preset_name (pág. $page):\n\"$q_sel\"\n\nError:\n$msg"
+                                            toast_text = msg
+                                        } else {
+                                            if ensure_db(mut db_opt, db_path) is .Some(_db) {
+                                                book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                            }
+                                            let pg_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let pg_len = MuPdf.extract_page_text(doc, page, mut pg_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                            let pg_txt = if pg_len > 0i32 { cbuf_to_str(pg_buf, pg_len.to_u64(), "") } else { "" }
+                                            let rep_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"local" }
+                                            let cprompt = std.ffi.CStr.from_str(prompt) catch { std.Malformed { .. } => c"" }
+                                            let cpg = std.ffi.CStr.from_str(pg_txt) catch { std.Malformed { .. } => c"" }
+                                            let ctitle = std.ffi.CStr.from_str(short_name) catch { std.Malformed { .. } => c"" }
+                                            let rn = LuxHttp.ask_with_context(chost, srv_port, cbook, page, cprompt, cpg, ctitle, mut rep_buf.view_of_mut(), std.ffi.CSize.from_u64(8192u64))
+                                            if rn > 0i32 {
+                                                let rep = cbuf_to_str(rep_buf, rn.to_u64(), "(respuesta inválida)")
+                                                agent_text = "$preset_name (pág. $page):\n\"$q_sel\"\n\nLux AI:\n$rep"
+                                                toast_text = ""
+                                            } else {
+                                                let err_detail = cbuf_to_str(rep_buf, 8192u64, "Error de codificación en respuesta")
+                                                let msg = if !err_detail.is_empty() { err_detail } else { "lux-server no respondió a /ask" }
+                                                agent_text = "$preset_name (pág. $page):\n\"$q_sel\"\n\nError:\n$msg"
+                                                toast_text = msg
+                                            }
+                                        }
+                                    }
+                                    need_present = true
                                 }
-                                need_present = true
                             } else if ev == 5i32 {
                                 if a == 27i32 {
                                     input_mode = 0i32
@@ -1205,10 +1352,10 @@ pub fn main() -> u8 {
                                     let entered = input_buf.clone()
                                     if mode_now == 3i32 && LuxHttp.rec_is_active() != 0i32 {
                                         toast_text = "Transcribiendo voz…"
-                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                         let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                         let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                         let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
                                         let trn = LuxHttp.rec_stop_and_transcribe(c"127.0.0.1", srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
                                         if trn > 0i32 {
@@ -1231,10 +1378,10 @@ pub fn main() -> u8 {
                                         sidebar_tab = 2i32
                                         agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\nConsultando…"
                                         toast_text = "Consultando a Lux AI…"
-                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                         let top_a = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                         let bot_a = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
 
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
@@ -1272,6 +1419,7 @@ pub fn main() -> u8 {
                                             let target = parse_page_arg(entered, total_pages)
                                             if target != page {
                                                 page = target
+                                                sel_active = 0i32
                                                 cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
                                                 ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
                                                 update_title(win, short_name, page, total_pages)
@@ -1282,7 +1430,7 @@ pub fn main() -> u8 {
                                             toast_text = "Indexando texto (4 hilos FTS5)..."
                                             let top_p = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                             let bot_p = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                            present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode)
+                                            present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode, 0i32, sel_rects, 0i32)
                                             if ensure_db(mut db_opt, db_path) is .Some(db) {
                                                 book_id = lookup_book_id(db_opt, pdf_path, short_name)
                                                 let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
@@ -1293,6 +1441,7 @@ pub fn main() -> u8 {
                                                 toast_text = ""
                                                 if hit_count > 0i32 {
                                                     page = hit_pages[0u64]
+                                                    sel_active = 0i32
                                                     cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
                                                     ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
                                                     update_title(win, short_name, page, total_pages)
@@ -1358,6 +1507,9 @@ pub fn main() -> u8 {
                                         LuxHttp.rec_cancel()
                                         toast_text = "Grabación cancelada"
                                         need_present = true
+                                    } else if sel_active != 0i32 {
+                                        sel_active = 0i32
+                                        need_present = true
                                     } else if sidebar_open != 0i32 {
                                         sidebar_open = 0i32
                                         need_present = true
@@ -1406,10 +1558,10 @@ pub fn main() -> u8 {
                                     let entered = input_buf.clone()
                                     if LuxHttp.rec_is_active() != 0i32 {
                                         toast_text = "Transcribiendo voz…"
-                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                         let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                         let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                         let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
                                         let trn = LuxHttp.rec_stop_and_transcribe(c"127.0.0.1", srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
                                         if trn > 0i32 {
@@ -1432,10 +1584,10 @@ pub fn main() -> u8 {
                                         sidebar_tab = 2i32
                                         agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\nConsultando…"
                                         toast_text = "Consultando a Lux AI…"
-                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                         let top_a = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                         let bot_a = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
                                             let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
@@ -1475,10 +1627,10 @@ pub fn main() -> u8 {
                                     let chost = c"127.0.0.1"
                                     if LuxHttp.rec_is_active() != 0i32 {
                                         toast_text = "Transcribiendo voz…"
-                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                        push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                         let tp_r = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                         let bp_r = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, tp_r, 1i32, bp_r, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                         let tbuf: Vec<u8> = Vec.filled(4096u64, 0u8)
                                         let trn = LuxHttp.rec_stop_and_transcribe(chost, srv_port, mut tbuf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
                                         if trn > 0i32 {
@@ -1597,6 +1749,7 @@ pub fn main() -> u8 {
                                 if running && (next_page != page || redraw) {
                                     if next_page != page {
                                         toast_text = ""
+                                        sel_active = 0i32
                                         turned_once = 1i32
                                     }
                                     page = next_page
@@ -1684,12 +1837,12 @@ pub fn main() -> u8 {
                             }
 
                             if running && need_present {
-                                push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode)
+                                push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, settings_text, models_text, spread_mode, sel_active)
                                 let s_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
                                 let s_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 || LuxHttp.rec_is_active() != 0i32 { 1i32 } else { 0i32 }
                                 let tp = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
                                 let bp = build_bottom_pill(input_mode, input_buf, input_cursor, search_term, hit_count, hit_idx)
-                                present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top, tp, s_bot, bp, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top, tp, s_bot, bp, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                 if turned_once != 0i32 && spread_mode == 0i32 && page < total_pages {
                                     MuPdf.prefetch(doc, page + 1i32, render_h, autocrop, theme)
                                 }

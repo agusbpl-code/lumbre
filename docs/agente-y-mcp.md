@@ -104,7 +104,40 @@ Desde el modal **Configuración** (ícono de *sliders* en la barra inferior de `
 
 ---
 
-## 6. Roadmap abierto
+## 6. Barra flotante de selección y diccionarios locales
 
-- **Diccionarios y traducción híbridos:** soporte determinístico offline (StarDict / JSON cargados por el usuario) para definiciones instantáneas a 0 ms al hacer clic/hover en una palabra, más una acción contextual *"Explicar en contexto"* que consulte al agente con la palabra y la oración actual.
+Al seleccionar texto en la página, Lux distingue entre acciones locales determinísticas (respuesta instantánea, sin LLM) y *presets* enviados al agente IA (identificados con el ícono de robot):
+
+| Tipo | Acciones | Comportamiento |
+| --- | --- | --- |
+| **Local (sin LLM)** | `Subrayar`, `Copiar`, `Definir`, `Wiki` | `Definir` consulta diccionarios locales vía `GET /lookup/define?q=...`; `Wiki` consulta resúmenes REST de Wikipedia vía `GET /lookup/wiki?q=...` (intenta `es` y luego `en`). |
+| **Agente IA (`🤖`)** | `Traducir`, `En simple`, `Deep`, `Wiki` | Envían `preset` (`translate`, `simple`, `deep`, `wiki`) + `selection` a `POST /ask`, reutilizando la página visible y las herramientas MCP si hace falta. |
+
+### Formato de diccionarios locales
+
+`lookup.py` escanea los archivos `*.json` y `*.tsv` en `~/.local/share/lector-omarchy/dictionaries/` (o la ruta configurada en `LECTOR_DICTIONARIES`). La búsqueda ignora mayúsculas/tildes y prueba un fallback simple de plurales (`-es` / `-s` para términos de más de 4 letras).
+
+- **JSON (mapa término → definición):**
+  ```json
+  {
+    "Entropía": "Medida del desorden en un sistema.",
+    "Heurística": "Atajo mental para resolver problemas."
+  }
+  ```
+- **JSON (lista de objetos):**
+  ```json
+  [
+    { "term": "Árbol", "definition": "Planta perenne de tallo leñoso." }
+  ]
+  ```
+- **TSV (`término<TAB>definición`, ignorando líneas vacías o `#`):**
+  ```tsv
+  # Glosario personal
+  Algoritmo	Secuencia finita de pasos.
+  ```
+
+---
+
+## 7. Roadmap abierto
+
 - **Tool-calling loop nativo para APIs directas:** reutilizar `mcp_server.call_tool()` desde un loop acotado en `app.py` para proveedores HTTP (`gemini`, `openai`, `ollama`) con las mismas herramientas y memoria persistente.
