@@ -212,7 +212,7 @@ void *lux_db_open(const char *db_path) {
     static const char *const kSearchFtsSql =
         "SELECT DISTINCT page FROM fragments_fts "
         "WHERE book_id = ? AND fragments_fts MATCH ? "
-        "ORDER BY page LIMIT ?;";
+        "ORDER BY CAST(page AS INTEGER) LIMIT ?;";
     static const char *const kLoadPageAnnotationsSql =
         "SELECT rect_json FROM annotations "
         "WHERE book_id = ? AND page = ? AND rect_json IS NOT NULL;";

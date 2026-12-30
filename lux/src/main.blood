@@ -336,6 +336,20 @@ fn load_library_entries(db_opt: Option<std.ffi.MutPtr<u8>>) -> (str, Vec<str>) n
     ("", move paths)
 }
 
+fn is_epub_path(path: str) -> bool {
+    let n = path.len()
+    if n < 5u64 { return false }
+    let tail = path[(n - 5u64)..n].clone()
+    tail == ".epub" || tail == ".EPUB"
+}
+
+fn fts_book_key(pdf_path: str, book_id: str) -> str {
+    if is_epub_path(pdf_path) {
+        return "mupdf:$book_id"
+    }
+    book_id.clone()
+}
+
 fn ensure_fts_index(
     doc: std.ffi.MutPtr<u8>,
     db: std.ffi.MutPtr<u8>,
@@ -1433,14 +1447,23 @@ pub fn main() -> u8 {
                                             present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode, 0i32, sel_rects, 0i32)
                                             if ensure_db(mut db_opt, db_path) is .Some(db) {
                                                 book_id = lookup_book_id(db_opt, pdf_path, short_name)
-                                                let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
-                                                let _ = ensure_fts_index(doc, db, cbook)
+                                                let fts_key = fts_book_key(pdf_path, book_id)
+                                                let cfts = std.ffi.CStr.from_str(fts_key) catch { std.Malformed { .. } => c"" }
+                                                let _ = ensure_fts_index(doc, db, cfts)
                                                 let cq = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
-                                                hit_count = LuxDb.search_fts(db, cbook, cq, mut hit_pages.view_of_mut(), 256i32)
+                                                hit_count = LuxDb.search_fts(db, cfts, cq, mut hit_pages.view_of_mut(), 256i32)
                                                 hit_idx = 0i32
                                                 toast_text = ""
                                                 if hit_count > 0i32 {
-                                                    page = hit_pages[0u64]
+                                                    let hi: i32 = 0i32
+                                                    while (hi < hit_count) {
+                                                        if hit_pages[hi.to_u64()] >= page {
+                                                            hit_idx = hi
+                                                            break
+                                                        }
+                                                        hi += 1i32
+                                                    }
+                                                    page = hit_pages[hit_idx.to_u64()]
                                                     sel_active = 0i32
                                                     cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
                                                     ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
