@@ -1,0 +1,2008 @@
+{
+  "config": {
+    "cold_runs": 5,
+    "warm_runs": 20,
+    "nav_pages": 20,
+    "scale_px": 1500,
+    "sampled_pages": [
+      1,
+      50,
+      150,
+      300,
+      450
+    ],
+    "far_page": 300,
+    "warm_page": 2
+  },
+  "environment": {
+    "timestamp_utc": "2026-12-30T13:00:52.844862+00:00",
+    "os": "Omarchy",
+    "kernel": "7.3.10-6-omarchy",
+    "cpu": "11th Gen Intel(R) Core(TM) i5-1155G7 @ 2.50GHz",
+    "cores": 4,
+    "threads": 8,
+    "ram_gib": 15.26,
+    "python": "3.14.10",
+    "sqlite": "3.54.1",
+    "git_commit": "c013edc",
+    "git_branch": "feat/agent-first-perf",
+    "display_harness": "Xvfb :99 1280x900x24 (LIBGL_ALWAYS_SOFTWARE=1)",
+    "readers": {
+      "lux": {
+        "installed": true,
+        "path": "./native/build/lector_native",
+        "version": "lumbre @c013edc (cpp-worker poppler-cpp)"
+      },
+      "zathura": {
+        "installed": true,
+        "path": "/usr/bin/zathura",
+        "version": "zathura 2026.10.23 | girara 2026.07.18 (runtime: 2026.07.18) | (plugin) pdf-mupdf (2026.07.18) (/usr/lib/zathura/libpdf-mupdf.so)"
+      },
+      "evince": {
+        "installed": true,
+        "path": "/usr/bin/evince",
+        "version": "GNOME Document Viewer 48.5"
+      },
+      "papers": {
+        "installed": true,
+        "path": "/usr/bin/papers",
+        "version": "Papers Document Viewer 51.1"
+      },
+      "ebook-viewer": {
+        "installed": true,
+        "path": "/usr/bin/ebook-viewer",
+        "version": "ebook-viewer (calibre 9.19)"
+      },
+      "koreader": {
+        "installed": true,
+        "path": "/usr/bin/koreader",
+        "version": "koreader-bin 2026.07.1-2"
+      },
+      "mupdf": {
+        "installed": true,
+        "path": "/usr/bin/mupdf",
+        "version": "mupdf 1.28.7-1"
+      },
+      "mutool": {
+        "installed": true,
+        "path": "/usr/bin/mutool",
+        "version": "mutool version 1.28.7"
+      },
+      "pdftoppm": {
+        "installed": true,
+        "path": "/usr/bin/pdftoppm",
+        "version": "pdftoppm version 26.11.0"
+      },
+      "pdftotext": {
+        "installed": true,
+        "path": "/usr/bin/pdftotext",
+        "version": "pdftotext version 26.11.0"
+      },
+      "lux-blood": {
+        "installed": true,
+        "path": "./lux/build/lux",
+        "version": "blood-v7-full @c013edc (Full Lux parity + lux-server HTTP, 447 KB)"
+      }
+    }
+  },
+  "gui_benchmarks": [
+    {
+      "name": "Lux (lumbre)",
+      "engine": "Qt6 + Python app.py + C++ worker (poppler-cpp)",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 484.75,
+        "p95": 490.18,
+        "mean": 485.07,
+        "min": 480.0,
+        "max": 490.91,
+        "samples": [
+          490.91,
+          482.43,
+          487.23,
+          484.75,
+          480.0
+        ]
+      },
+      "app_ready_ms": {
+        "n": 5,
+        "p50": 930.08,
+        "p95": 947.99,
+        "mean": 935.62,
+        "min": 926.27,
+        "max": 949.14,
+        "samples": [
+          949.14,
+          926.27,
+          943.41,
+          929.2,
+          930.08
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 1692.31,
+        "p95": 1698.51,
+        "mean": 1692.14,
+        "min": 1683.12,
+        "max": 1698.84,
+        "samples": [
+          1689.27,
+          1683.12,
+          1698.84,
+          1692.31,
+          1697.16
+        ]
+      },
+      "end_to_end_ms": {
+        "n": 5,
+        "p50": 4596.97,
+        "p95": 4610.78,
+        "mean": 4597.55,
+        "min": 4579.98,
+        "max": 4611.47,
+        "samples": [
+          4608.03,
+          4579.98,
+          4611.47,
+          4591.32,
+          4596.97
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 667.41,
+        "p95": 670.8,
+        "mean": 668.11,
+        "min": 665.61,
+        "max": 670.93,
+        "samples": [
+          665.61,
+          667.41,
+          670.3,
+          666.28,
+          670.93
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 585.65,
+        "p95": 589.08,
+        "mean": 586.38,
+        "min": 583.87,
+        "max": 589.19,
+        "samples": [
+          583.87,
+          585.65,
+          588.63,
+          584.58,
+          589.19
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 702.85,
+        "p95": 711.08,
+        "mean": 704.88,
+        "min": 699.85,
+        "max": 711.98,
+        "samples": [
+          707.49,
+          702.22,
+          711.98,
+          699.85,
+          702.85
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 620.63,
+        "p95": 626.8,
+        "mean": 620.97,
+        "min": 615.51,
+        "max": 627.72,
+        "samples": [
+          623.13,
+          617.86,
+          627.72,
+          615.51,
+          620.63
+        ]
+      },
+      "ram_delta_rss_mb": 35.44,
+      "process_breakdown_page2": {
+        "process_count": 2,
+        "rss_mb": 665.61,
+        "pss_mb": 583.87,
+        "processes": [
+          {
+            "pid": 7326,
+            "comm": "python",
+            "rss_mb": 426.1,
+            "pss_mb": 410.17
+          },
+          {
+            "pid": 7292,
+            "comm": "lector_native",
+            "rss_mb": 239.51,
+            "pss_mb": 173.7
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 2,
+        "rss_mb": 707.49,
+        "pss_mb": 623.13,
+        "processes": [
+          {
+            "pid": 7326,
+            "comm": "python",
+            "rss_mb": 465.06,
+            "pss_mb": 446.58
+          },
+          {
+            "pid": 7292,
+            "comm": "lector_native",
+            "rss_mb": 242.43,
+            "pss_mb": 176.56
+          }
+        ]
+      },
+      "errors": [],
+      "notes": "lector_native abre el libro 'demo' al iniciar y carga PDFs desde su biblioteca (no acepta ruta PDF por CLI). cold_open_ms mide el tiempo desde Ctrl+L/ISLP/Return hasta que ISLP está pintado; app_ready_ms mide el arranque de Qt6 + app.py + demo; end_to_end_ms incluye ambos."
+    },
+    {
+      "name": "Lux Blood (v7 Full)",
+      "engine": "Blood 0.0.26 + MIT-SHM + Cairo + Wayland + 4t-FTS5 + libmupdf + HTTP",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 31.34,
+        "p95": 39.81,
+        "mean": 33.72,
+        "min": 30.19,
+        "max": 40.84,
+        "samples": [
+          31.34,
+          30.19,
+          30.53,
+          40.84,
+          35.71
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 234.53,
+        "p95": 373.75,
+        "mean": 268.14,
+        "min": 230.39,
+        "max": 407.85,
+        "samples": [
+          234.53,
+          407.85,
+          230.6,
+          237.36,
+          230.39
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 28.55,
+        "p95": 28.57,
+        "mean": 28.48,
+        "min": 28.36,
+        "max": 28.58,
+        "samples": [
+          28.36,
+          28.55,
+          28.55,
+          28.58,
+          28.37
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 12.94,
+        "p95": 12.98,
+        "mean": 12.95,
+        "min": 12.92,
+        "max": 12.98,
+        "samples": [
+          12.92,
+          12.94,
+          12.96,
+          12.98,
+          12.93
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 49.61,
+        "p95": 49.64,
+        "mean": 49.58,
+        "min": 49.45,
+        "max": 49.64,
+        "samples": [
+          49.45,
+          49.58,
+          49.64,
+          49.61,
+          49.62
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 33.45,
+        "p95": 33.53,
+        "mean": 33.46,
+        "min": 33.41,
+        "max": 33.55,
+        "samples": [
+          33.42,
+          33.41,
+          33.46,
+          33.45,
+          33.55
+        ]
+      },
+      "ram_delta_rss_mb": 21.06,
+      "process_breakdown_page2": {
+        "process_count": 1,
+        "rss_mb": 28.36,
+        "pss_mb": 12.92,
+        "processes": [
+          {
+            "pid": 42537,
+            "comm": "lux-blood",
+            "rss_mb": 28.36,
+            "pss_mb": 12.92
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 1,
+        "rss_mb": 49.45,
+        "pss_mb": 33.42,
+        "processes": [
+          {
+            "pid": 42537,
+            "comm": "lux-blood",
+            "rss_mb": 49.45,
+            "pss_mb": 33.42
+          }
+        ]
+      },
+      "errors": [],
+      "notes": "Binario de 447 KB con paridad completa de Lux: Modo Focus, chrome Tokyo Night Cairo, panel lateral (Índice/Notas/Agente), Biblioteca (Ctrl+L), Spread (S), Ayuda (?), voz vía lux-server (p), FTS5 4 hilos (571 ms), anotaciones SQLite, autocrop crop4 y Wayland nativo."
+    },
+    {
+      "name": "Zathura",
+      "engine": "GTK3 + MuPDF (pdf-mupdf)",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 165.41,
+        "p95": 169.29,
+        "mean": 166.16,
+        "min": 163.85,
+        "max": 170.03,
+        "samples": [
+          165.2,
+          166.32,
+          165.41,
+          163.85,
+          170.03
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 681.92,
+        "p95": 686.31,
+        "mean": 681.97,
+        "min": 674.57,
+        "max": 686.44,
+        "samples": [
+          674.57,
+          681.1,
+          681.92,
+          685.8,
+          686.44
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 197.77,
+        "p95": 197.99,
+        "mean": 197.66,
+        "min": 197.25,
+        "max": 198.02,
+        "samples": [
+          197.38,
+          198.02,
+          197.77,
+          197.25,
+          197.87
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 138.29,
+        "p95": 138.4,
+        "mean": 138.15,
+        "min": 137.7,
+        "max": 138.41,
+        "samples": [
+          137.97,
+          138.41,
+          138.29,
+          137.7,
+          138.36
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 220.57,
+        "p95": 221.01,
+        "mean": 220.56,
+        "min": 220.18,
+        "max": 221.1,
+        "samples": [
+          220.57,
+          220.32,
+          221.1,
+          220.65,
+          220.18
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 160.63,
+        "p95": 161.08,
+        "mean": 160.64,
+        "min": 160.3,
+        "max": 161.15,
+        "samples": [
+          160.8,
+          160.33,
+          161.15,
+          160.63,
+          160.3
+        ]
+      },
+      "ram_delta_rss_mb": 22.8,
+      "process_breakdown_page2": {
+        "process_count": 1,
+        "rss_mb": 197.38,
+        "pss_mb": 137.97,
+        "processes": [
+          {
+            "pid": 7821,
+            "comm": "zathura",
+            "rss_mb": 197.38,
+            "pss_mb": 137.97
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 1,
+        "rss_mb": 220.57,
+        "pss_mb": 160.8,
+        "processes": [
+          {
+            "pid": 7821,
+            "comm": "zathura",
+            "rss_mb": 220.57,
+            "pss_mb": 160.8
+          }
+        ]
+      },
+      "errors": [],
+      "notes": ""
+    },
+    {
+      "name": "Evince",
+      "engine": "GTK3 + Poppler",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 221.64,
+        "p95": 223.92,
+        "mean": 221.57,
+        "min": 218.31,
+        "max": 224.26,
+        "samples": [
+          222.54,
+          218.31,
+          221.11,
+          221.64,
+          224.26
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 579.07,
+        "p95": 735.89,
+        "mean": 635.64,
+        "min": 565.33,
+        "max": 737.52,
+        "samples": [
+          729.37,
+          565.33,
+          579.07,
+          566.9,
+          737.52
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 158.12,
+        "p95": 158.77,
+        "mean": 158.08,
+        "min": 157.18,
+        "max": 158.8,
+        "samples": [
+          157.65,
+          158.66,
+          158.12,
+          158.8,
+          157.18
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 87.96,
+        "p95": 88.42,
+        "mean": 87.72,
+        "min": 86.89,
+        "max": 88.5,
+        "samples": [
+          87.15,
+          88.12,
+          87.96,
+          88.5,
+          86.89
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 173.32,
+        "p95": 173.88,
+        "mean": 173.28,
+        "min": 172.63,
+        "max": 173.98,
+        "samples": [
+          173.46,
+          173.32,
+          172.63,
+          173.98,
+          172.99
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 102.39,
+        "p95": 103.2,
+        "mean": 102.56,
+        "min": 102.14,
+        "max": 103.35,
+        "samples": [
+          102.62,
+          102.39,
+          102.14,
+          103.35,
+          102.31
+        ]
+      },
+      "ram_delta_rss_mb": 15.2,
+      "process_breakdown_page2": {
+        "process_count": 7,
+        "rss_mb": 157.65,
+        "pss_mb": 87.15,
+        "processes": [
+          {
+            "pid": 8196,
+            "comm": "evince",
+            "rss_mb": 124.99,
+            "pss_mb": 74.45
+          },
+          {
+            "pid": 8220,
+            "comm": "glycin-svg",
+            "rss_mb": 17.81,
+            "pss_mb": 6.73
+          },
+          {
+            "pid": 8403,
+            "comm": "glycin-image-rs",
+            "rss_mb": 7.89,
+            "pss_mb": 5.47
+          },
+          {
+            "pid": 8400,
+            "comm": "bwrap",
+            "rss_mb": 2.17,
+            "pss_mb": 0.13
+          },
+          {
+            "pid": 8218,
+            "comm": "bwrap",
+            "rss_mb": 2.17,
+            "pss_mb": 0.13
+          },
+          {
+            "pid": 8402,
+            "comm": "bwrap",
+            "rss_mb": 1.31,
+            "pss_mb": 0.12
+          },
+          {
+            "pid": 8219,
+            "comm": "bwrap",
+            "rss_mb": 1.31,
+            "pss_mb": 0.12
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 7,
+        "rss_mb": 173.46,
+        "pss_mb": 102.62,
+        "processes": [
+          {
+            "pid": 8196,
+            "comm": "evince",
+            "rss_mb": 140.79,
+            "pss_mb": 89.92
+          },
+          {
+            "pid": 8220,
+            "comm": "glycin-svg",
+            "rss_mb": 17.81,
+            "pss_mb": 6.73
+          },
+          {
+            "pid": 8403,
+            "comm": "glycin-image-rs",
+            "rss_mb": 7.89,
+            "pss_mb": 5.47
+          },
+          {
+            "pid": 8400,
+            "comm": "bwrap",
+            "rss_mb": 2.17,
+            "pss_mb": 0.13
+          },
+          {
+            "pid": 8218,
+            "comm": "bwrap",
+            "rss_mb": 2.17,
+            "pss_mb": 0.13
+          },
+          {
+            "pid": 8402,
+            "comm": "bwrap",
+            "rss_mb": 1.31,
+            "pss_mb": 0.12
+          },
+          {
+            "pid": 8219,
+            "comm": "bwrap",
+            "rss_mb": 1.31,
+            "pss_mb": 0.12
+          }
+        ]
+      },
+      "errors": [],
+      "notes": ""
+    },
+    {
+      "name": "GNOME Papers",
+      "engine": "GTK4 + Poppler (sucesor de Evince)",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 218.36,
+        "p95": 219.01,
+        "mean": 218.0,
+        "min": 216.06,
+        "max": 219.02,
+        "samples": [
+          217.6,
+          216.06,
+          218.95,
+          219.02,
+          218.36
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 597.65,
+        "p95": 606.89,
+        "mean": 600.33,
+        "min": 595.85,
+        "max": 607.87,
+        "samples": [
+          607.87,
+          597.65,
+          595.85,
+          602.98,
+          597.31
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 221.45,
+        "p95": 221.49,
+        "mean": 221.41,
+        "min": 221.3,
+        "max": 221.49,
+        "samples": [
+          221.45,
+          221.49,
+          221.32,
+          221.3,
+          221.48
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 165.84,
+        "p95": 165.91,
+        "mean": 165.84,
+        "min": 165.7,
+        "max": 165.92,
+        "samples": [
+          165.88,
+          165.84,
+          165.7,
+          165.84,
+          165.92
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 257.53,
+        "p95": 257.87,
+        "mean": 253.19,
+        "min": 243.73,
+        "max": 257.87,
+        "samples": [
+          248.96,
+          257.53,
+          257.85,
+          257.87,
+          243.73
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 201.72,
+        "p95": 202.22,
+        "mean": 197.46,
+        "min": 188.01,
+        "max": 202.25,
+        "samples": [
+          193.23,
+          201.72,
+          202.08,
+          202.25,
+          188.01
+        ]
+      },
+      "ram_delta_rss_mb": 36.08,
+      "process_breakdown_page2": {
+        "process_count": 1,
+        "rss_mb": 221.45,
+        "pss_mb": 165.88,
+        "processes": [
+          {
+            "pid": 10081,
+            "comm": "papers",
+            "rss_mb": 221.45,
+            "pss_mb": 165.88
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 1,
+        "rss_mb": 248.96,
+        "pss_mb": 193.23,
+        "processes": [
+          {
+            "pid": 10081,
+            "comm": "papers",
+            "rss_mb": 248.96,
+            "pss_mb": 193.23
+          }
+        ]
+      },
+      "errors": [],
+      "notes": "Ejecutado con GSK_RENDERER=cairo para renderizado determinista por software en Xvfb."
+    },
+    {
+      "name": "MuPDF GUI",
+      "engine": "X11 + MuPDF (C nativo)",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 87.95,
+        "p95": 90.38,
+        "mean": 87.8,
+        "min": 84.53,
+        "max": 90.87,
+        "samples": [
+          84.53,
+          87.95,
+          87.22,
+          88.43,
+          90.87
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 278.91,
+        "p95": 283.86,
+        "mean": 278.45,
+        "min": 272.93,
+        "max": 284.81,
+        "samples": [
+          272.93,
+          275.55,
+          278.91,
+          280.06,
+          284.81
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 26.38,
+        "p95": 26.51,
+        "mean": 26.38,
+        "min": 26.27,
+        "max": 26.54,
+        "samples": [
+          26.54,
+          26.38,
+          26.27,
+          26.34,
+          26.38
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 16.1,
+        "p95": 16.1,
+        "mean": 16.08,
+        "min": 16.04,
+        "max": 16.1,
+        "samples": [
+          16.1,
+          16.1,
+          16.04,
+          16.1,
+          16.08
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 32.41,
+        "p95": 32.54,
+        "mean": 32.42,
+        "min": 32.34,
+        "max": 32.56,
+        "samples": [
+          32.56,
+          32.44,
+          32.34,
+          32.37,
+          32.41
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 21.94,
+        "p95": 21.96,
+        "mean": 21.93,
+        "min": 21.9,
+        "max": 21.96,
+        "samples": [
+          21.95,
+          21.96,
+          21.9,
+          21.94,
+          21.91
+        ]
+      },
+      "ram_delta_rss_mb": 6.03,
+      "process_breakdown_page2": {
+        "process_count": 1,
+        "rss_mb": 26.54,
+        "pss_mb": 16.1,
+        "processes": [
+          {
+            "pid": 16739,
+            "comm": "mupdf",
+            "rss_mb": 26.54,
+            "pss_mb": 16.1
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 1,
+        "rss_mb": 32.56,
+        "pss_mb": 21.95,
+        "processes": [
+          {
+            "pid": 16739,
+            "comm": "mupdf",
+            "rss_mb": 32.56,
+            "pss_mb": 21.95
+          }
+        ]
+      },
+      "errors": [],
+      "notes": ""
+    },
+    {
+      "name": "KOReader",
+      "engine": "LuaJIT + SDL2 + MuPDF",
+      "installed": true,
+      "runs": 5,
+      "window_mapped_ms": {
+        "n": 5,
+        "p50": 142.05,
+        "p95": 148.78,
+        "mean": 143.25,
+        "min": 137.98,
+        "max": 148.81,
+        "samples": [
+          148.81,
+          148.65,
+          142.05,
+          138.77,
+          137.98
+        ]
+      },
+      "cold_open_ms": {
+        "n": 5,
+        "p50": 650.26,
+        "p95": 658.33,
+        "mean": 651.44,
+        "min": 645.43,
+        "max": 659.32,
+        "samples": [
+          659.32,
+          654.34,
+          650.26,
+          647.86,
+          645.43
+        ]
+      },
+      "ram_page2_rss_mb": {
+        "n": 5,
+        "p50": 166.77,
+        "p95": 176.04,
+        "mean": 169.87,
+        "min": 165.4,
+        "max": 176.54,
+        "samples": [
+          176.54,
+          174.05,
+          166.57,
+          166.77,
+          165.4
+        ]
+      },
+      "ram_page2_pss_mb": {
+        "n": 5,
+        "p50": 132.77,
+        "p95": 142.21,
+        "mean": 135.97,
+        "min": 131.52,
+        "max": 142.75,
+        "samples": [
+          142.75,
+          140.05,
+          132.75,
+          132.77,
+          131.52
+        ]
+      },
+      "ram_after20_rss_mb": {
+        "n": 5,
+        "p50": 223.49,
+        "p95": 244.11,
+        "mean": 228.33,
+        "min": 215.59,
+        "max": 246.85,
+        "samples": [
+          246.85,
+          233.13,
+          223.49,
+          222.57,
+          215.59
+        ]
+      },
+      "ram_after20_pss_mb": {
+        "n": 5,
+        "p50": 189.67,
+        "p95": 210.22,
+        "mean": 194.41,
+        "min": 181.71,
+        "max": 213.0,
+        "samples": [
+          213.0,
+          199.12,
+          189.67,
+          188.57,
+          181.71
+        ]
+      },
+      "ram_delta_rss_mb": 56.72,
+      "process_breakdown_page2": {
+        "process_count": 2,
+        "rss_mb": 176.54,
+        "pss_mb": 142.75,
+        "processes": [
+          {
+            "pid": 16938,
+            "comm": "reader.lua",
+            "rss_mb": 172.41,
+            "pss_mb": 142.16
+          },
+          {
+            "pid": 16933,
+            "comm": "koreader",
+            "rss_mb": 4.14,
+            "pss_mb": 0.59
+          }
+        ]
+      },
+      "process_breakdown_after20": {
+        "process_count": 2,
+        "rss_mb": 246.85,
+        "pss_mb": 213.0,
+        "processes": [
+          {
+            "pid": 16938,
+            "comm": "reader.lua",
+            "rss_mb": 242.71,
+            "pss_mb": 212.41
+          },
+          {
+            "pid": 16933,
+            "comm": "koreader",
+            "rss_mb": 4.14,
+            "pss_mb": 0.59
+          }
+        ]
+      },
+      "errors": [],
+      "notes": "Versión de escritorio (koreader-bin AUR) corriendo bajo SDL_VIDEODRIVER=x11."
+    },
+    {
+      "name": "Calibre (ebook-viewer)",
+      "engine": "Python + QtWebEngine (Chromium)",
+      "installed": true,
+      "runs": 0,
+      "window_mapped_ms": {
+        "n": 2,
+        "p50": 910.21,
+        "p95": 911.33,
+        "mean": 910.21,
+        "min": 908.96,
+        "max": 911.46,
+        "samples": [
+          908.96,
+          911.46
+        ]
+      },
+      "cold_open_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null,
+        "min": null,
+        "max": null,
+        "samples": []
+      },
+      "ram_page2_rss_mb": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null,
+        "min": null,
+        "max": null,
+        "samples": []
+      },
+      "ram_page2_pss_mb": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null,
+        "min": null,
+        "max": null,
+        "samples": []
+      },
+      "ram_after20_rss_mb": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null,
+        "min": null,
+        "max": null,
+        "samples": []
+      },
+      "ram_after20_pss_mb": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "mean": null,
+        "min": null,
+        "max": null,
+        "samples": []
+      },
+      "ram_delta_rss_mb": null,
+      "process_breakdown_page2": {
+        "process_count": 9,
+        "rss_mb": 1339.13,
+        "pss_mb": 971.23,
+        "processes": [
+          {
+            "pid": 15909,
+            "comm": "python3",
+            "rss_mb": 445.62,
+            "pss_mb": 426.91
+          },
+          {
+            "pid": 15818,
+            "comm": "python3",
+            "rss_mb": 413.54,
+            "pss_mb": 305.9
+          },
+          {
+            "pid": 15922,
+            "comm": "QtWebEngineProc",
+            "rss_mb": 149.73,
+            "pss_mb": 91.33
+          },
+          {
+            "pid": 15913,
+            "comm": "QtWebEngineProc",
+            "rss_mb": 95.01,
+            "pss_mb": 39.69
+          },
+          {
+            "pid": 15932,
+            "comm": "python3",
+            "rss_mb": 64.36,
+            "pss_mb": 47.24
+          },
+          {
+            "pid": 15888,
+            "comm": "QtWebEngineProc",
+            "rss_mb": 60.82,
+            "pss_mb": 21.42
+          },
+          {
+            "pid": 15889,
+            "comm": "QtWebEngineProc",
+            "rss_mb": 60.73,
+            "pss_mb": 12.72
+          },
+          {
+            "pid": 15865,
+            "comm": "python3",
+            "rss_mb": 24.71,
+            "pss_mb": 13.02
+          },
+          {
+            "pid": 15942,
+            "comm": "python3",
+            "rss_mb": 24.61,
+            "pss_mb": 13.01
+          }
+        ]
+      },
+      "process_breakdown_after20": {},
+      "errors": [
+        "run 1: timeout waiting for page paint (title='Loading book… — E-book viewer')",
+        "run 2: timeout waiting for page paint (title='Loading book… — E-book viewer')"
+      ],
+      "notes": "Calibre convierte el PDF a HTML internamente en cada apertura fría con directorio de caché limpio."
+    }
+  ],
+  "engine_benchmarks": [
+    {
+      "label": "ISLP.pdf",
+      "pdf": {
+        "name": "ISLP.pdf",
+        "path": "ISLP.pdf",
+        "size_bytes": 20053984,
+        "size_mib": 19.12,
+        "pages": 613
+      },
+      "sampled_pages": [
+        1,
+        50,
+        150,
+        300,
+        450
+      ],
+      "far_page": 300,
+      "warm_page": 2,
+      "scale_px": 1500,
+      "render": {
+        "lux_worker_p300_cold_ms": {
+          "n": 5,
+          "p50": 21.31,
+          "p95": 77.64,
+          "mean": 41.67,
+          "min": 18.82,
+          "max": 79.82,
+          "samples": [
+            79.82,
+            68.93,
+            21.31,
+            19.45,
+            18.82
+          ]
+        },
+        "pdftoppm_p300_cold_ms": {
+          "n": 5,
+          "p50": 276.23,
+          "p95": 285.4,
+          "mean": 277.49,
+          "min": 271.74,
+          "max": 286.52,
+          "samples": [
+            286.52,
+            276.23,
+            271.74,
+            280.95,
+            272.04
+          ]
+        },
+        "mutool_p300_cold_ms": {
+          "n": 5,
+          "p50": 90.32,
+          "p95": 91.84,
+          "mean": 89.89,
+          "min": 87.57,
+          "max": 92.04,
+          "samples": [
+            91.05,
+            92.04,
+            90.32,
+            88.47,
+            87.57
+          ]
+        },
+        "lux_worker_sampled_cold_ms": {
+          "n": 5,
+          "p50": 19.92,
+          "p95": 22.31,
+          "mean": 20.19,
+          "min": 17.73,
+          "max": 22.65,
+          "samples": [
+            17.73,
+            20.94,
+            22.65,
+            19.92,
+            19.7
+          ]
+        },
+        "pdftoppm_sampled_cold_ms": {
+          "n": 5,
+          "p50": 251.1,
+          "p95": 309.68,
+          "mean": 231.75,
+          "min": 106.48,
+          "max": 316.89,
+          "samples": [
+            106.48,
+            251.1,
+            316.89,
+            280.82,
+            203.44
+          ]
+        },
+        "mutool_sampled_cold_ms": {
+          "n": 5,
+          "p50": 83.07,
+          "p95": 97.02,
+          "mean": 80.82,
+          "min": 48.3,
+          "max": 98.01,
+          "samples": [
+            48.3,
+            81.66,
+            93.07,
+            98.01,
+            83.07
+          ]
+        },
+        "lux_warm_lru_p2_ms": {
+          "n": 20,
+          "p50": 0.0019,
+          "p95": 0.005,
+          "mean": 0.0025,
+          "min": 0.0013,
+          "max": 0.0103,
+          "samples": [
+            0.0103,
+            0.0047,
+            0.0019,
+            0.0021,
+            0.003,
+            0.0019,
+            0.0019,
+            0.0019,
+            0.002,
+            0.0018,
+            0.0019,
+            0.0022,
+            0.0015,
+            0.0018,
+            0.0021,
+            0.0018,
+            0.0018,
+            0.0019,
+            0.002,
+            0.0013
+          ]
+        },
+        "lux_warm_prefetch_ms": {
+          "n": 20,
+          "p50": 0.0015,
+          "p95": 0.0025,
+          "mean": 0.0018,
+          "min": 0.0011,
+          "max": 0.0073,
+          "samples": [
+            0.0073,
+            0.0022,
+            0.0021,
+            0.0013,
+            0.0012,
+            0.0014,
+            0.0019,
+            0.0017,
+            0.0018,
+            0.0019,
+            0.0012,
+            0.0018,
+            0.0016,
+            0.0014,
+            0.0014,
+            0.0016,
+            0.0011,
+            0.0011,
+            0.0012,
+            0.0011
+          ]
+        }
+      },
+      "search": {
+        "fts5_fragments": 24275,
+        "fts5_extract_ms": {
+          "n": 5,
+          "p50": 3356.97,
+          "p95": 3399.84,
+          "mean": 3337.08,
+          "min": 3266.26,
+          "max": 3410.15,
+          "samples": [
+            3293.41,
+            3266.26,
+            3356.97,
+            3358.59,
+            3410.15
+          ]
+        },
+        "fts5_index_only_ms": {
+          "n": 5,
+          "p50": 68.49,
+          "p95": 74.77,
+          "mean": 69.89,
+          "min": 67.12,
+          "max": 76.09,
+          "samples": [
+            68.3,
+            67.12,
+            68.49,
+            76.09,
+            69.46
+          ]
+        },
+        "fts5_total_init_ms": {
+          "n": 5,
+          "p50": 3425.46,
+          "p95": 3470.63,
+          "mean": 3406.97,
+          "min": 3333.38,
+          "max": 3479.62,
+          "samples": [
+            3361.71,
+            3333.38,
+            3425.46,
+            3434.68,
+            3479.62
+          ]
+        },
+        "fts5_queries": {
+          "frequent": {
+            "term": "regression",
+            "hits_returned_cap25": 25,
+            "latency_ms": {
+              "n": 20,
+              "p50": 1.3534,
+              "p95": 2.1391,
+              "mean": 1.5456,
+              "min": 1.2773,
+              "max": 3.806,
+              "samples": [
+                3.806,
+                1.6725,
+                1.3001,
+                1.3133,
+                1.2802,
+                1.2854,
+                1.2773,
+                1.2871,
+                1.3249,
+                2.0514,
+                1.9098,
+                1.4403,
+                1.3741,
+                1.3573,
+                1.3415,
+                1.3458,
+                1.3494,
+                1.3771,
+                1.3814,
+                1.4373
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Bonferroni",
+            "hits_returned_cap25": 25,
+            "latency_ms": {
+              "n": 20,
+              "p50": 0.2261,
+              "p95": 0.3627,
+              "mean": 0.2466,
+              "min": 0.2107,
+              "max": 0.4457,
+              "samples": [
+                0.4457,
+                0.2642,
+                0.2487,
+                0.2262,
+                0.22,
+                0.2176,
+                0.2236,
+                0.22,
+                0.2111,
+                0.2107,
+                0.2187,
+                0.2259,
+                0.2262,
+                0.224,
+                0.2434,
+                0.3583,
+                0.2528,
+                0.2421,
+                0.2217,
+                0.2311
+              ]
+            }
+          }
+        },
+        "pdftotext_full_scan": {
+          "frequent": {
+            "term": "regression",
+            "occurrences": 1281,
+            "latency_ms": {
+              "n": 5,
+              "p50": 3428.94,
+              "p95": 3437.88,
+              "mean": 3414.33,
+              "min": 3361.38,
+              "max": 3438.02,
+              "samples": [
+                3405.97,
+                3428.94,
+                3437.31,
+                3438.02,
+                3361.38
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Bonferroni",
+            "occurrences": 54,
+            "latency_ms": {
+              "n": 5,
+              "p50": 3416.53,
+              "p95": 3465.66,
+              "mean": 3429.32,
+              "min": 3410.98,
+              "max": 3474.54,
+              "samples": [
+                3430.18,
+                3414.39,
+                3416.53,
+                3474.54,
+                3410.98
+              ]
+            }
+          }
+        },
+        "mutool_txt_full_scan": {
+          "frequent": {
+            "term": "regression",
+            "occurrences": 1243,
+            "latency_ms": {
+              "n": 5,
+              "p50": 1684.69,
+              "p95": 1714.17,
+              "mean": 1688.26,
+              "min": 1661.44,
+              "max": 1718.75,
+              "samples": [
+                1695.83,
+                1680.58,
+                1684.69,
+                1661.44,
+                1718.75
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Bonferroni",
+            "occurrences": 54,
+            "latency_ms": {
+              "n": 5,
+              "p50": 1695.31,
+              "p95": 1697.42,
+              "mean": 1678.38,
+              "min": 1625.81,
+              "max": 1697.85,
+              "samples": [
+                1695.31,
+                1695.66,
+                1697.85,
+                1677.28,
+                1625.81
+              ]
+            }
+          }
+        }
+      },
+      "eink_transfer": {
+        "avg_rgb_kb": 240.6,
+        "avg_eink4_autocrop_kb": 72.3,
+        "saved_pct": 70.0,
+        "sampled_pages": [
+          1,
+          50,
+          150,
+          300,
+          450
+        ]
+      }
+    },
+    {
+      "label": "Introduction to Probability (2nd ed.)",
+      "pdf": {
+        "name": "Introduction_to_Probability_2e.pdf",
+        "path": "Introduction_to_Probability_2e.pdf",
+        "size_bytes": 11051895,
+        "size_mib": 10.54,
+        "pages": 630
+      },
+      "sampled_pages": [
+        1,
+        50,
+        150,
+        300,
+        450
+      ],
+      "far_page": 300,
+      "warm_page": 2,
+      "scale_px": 1500,
+      "render": {
+        "lux_worker_p300_cold_ms": {
+          "n": 5,
+          "p50": 23.34,
+          "p95": 28.29,
+          "mean": 23.61,
+          "min": 18.67,
+          "max": 28.48,
+          "samples": [
+            28.48,
+            27.52,
+            18.67,
+            23.34,
+            20.03
+          ]
+        },
+        "pdftoppm_p300_cold_ms": {
+          "n": 5,
+          "p50": 243.45,
+          "p95": 246.63,
+          "mean": 243.56,
+          "min": 239.09,
+          "max": 246.73,
+          "samples": [
+            246.73,
+            239.09,
+            242.33,
+            246.22,
+            243.45
+          ]
+        },
+        "mutool_p300_cold_ms": {
+          "n": 5,
+          "p50": 58.18,
+          "p95": 59.29,
+          "mean": 57.23,
+          "min": 53.38,
+          "max": 59.45,
+          "samples": [
+            53.38,
+            58.18,
+            59.45,
+            58.65,
+            56.49
+          ]
+        },
+        "lux_worker_sampled_cold_ms": {
+          "n": 5,
+          "p50": 23.04,
+          "p95": 34.22,
+          "mean": 25.02,
+          "min": 19.61,
+          "max": 36.13,
+          "samples": [
+            36.13,
+            26.57,
+            23.04,
+            19.61,
+            19.76
+          ]
+        },
+        "pdftoppm_sampled_cold_ms": {
+          "n": 5,
+          "p50": 256.21,
+          "p95": 299.79,
+          "mean": 263.21,
+          "min": 227.48,
+          "max": 305.6,
+          "samples": [
+            305.6,
+            256.21,
+            276.58,
+            250.16,
+            227.48
+          ]
+        },
+        "mutool_sampled_cold_ms": {
+          "n": 5,
+          "p50": 62.5,
+          "p95": 66.57,
+          "mean": 60.55,
+          "min": 52.69,
+          "max": 67.42,
+          "samples": [
+            67.42,
+            63.18,
+            62.5,
+            52.69,
+            56.96
+          ]
+        },
+        "lux_warm_lru_p2_ms": {
+          "n": 20,
+          "p50": 0.0013,
+          "p95": 0.0058,
+          "mean": 0.0019,
+          "min": 0.0012,
+          "max": 0.0074,
+          "samples": [
+            0.0074,
+            0.0018,
+            0.0013,
+            0.0014,
+            0.0017,
+            0.0015,
+            0.0012,
+            0.0012,
+            0.0012,
+            0.0012,
+            0.0057,
+            0.0014,
+            0.0013,
+            0.0012,
+            0.0012,
+            0.0012,
+            0.0015,
+            0.0012,
+            0.0012,
+            0.0012
+          ]
+        },
+        "lux_warm_prefetch_ms": {
+          "n": 20,
+          "p50": 0.0012,
+          "p95": 0.0026,
+          "mean": 0.0016,
+          "min": 0.0011,
+          "max": 0.0074,
+          "samples": [
+            0.0074,
+            0.0018,
+            0.0023,
+            0.0013,
+            0.0016,
+            0.0013,
+            0.0013,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0012,
+            0.0012,
+            0.0013,
+            0.0012
+          ]
+        }
+      },
+      "search": {
+        "fts5_fragments": 25647,
+        "fts5_extract_ms": {
+          "n": 5,
+          "p50": 3288.29,
+          "p95": 3311.44,
+          "mean": 3282.69,
+          "min": 3237.94,
+          "max": 3312.94,
+          "samples": [
+            3268.86,
+            3305.43,
+            3288.29,
+            3237.94,
+            3312.94
+          ]
+        },
+        "fts5_index_only_ms": {
+          "n": 5,
+          "p50": 82.28,
+          "p95": 89.72,
+          "mean": 83.79,
+          "min": 76.41,
+          "max": 89.95,
+          "samples": [
+            88.81,
+            82.28,
+            76.41,
+            81.51,
+            89.95
+          ]
+        },
+        "fts5_total_init_ms": {
+          "n": 5,
+          "p50": 3364.7,
+          "p95": 3399.86,
+          "mean": 3366.48,
+          "min": 3319.45,
+          "max": 3402.89,
+          "samples": [
+            3357.66,
+            3387.71,
+            3364.7,
+            3319.45,
+            3402.89
+          ]
+        },
+        "fts5_queries": {
+          "frequent": {
+            "term": "probability",
+            "hits_returned_cap25": 25,
+            "latency_ms": {
+              "n": 20,
+              "p50": 1.6394,
+              "p95": 3.1604,
+              "mean": 1.8645,
+              "min": 1.4813,
+              "max": 3.7728,
+              "samples": [
+                2.0372,
+                1.6738,
+                1.54,
+                1.5658,
+                1.5178,
+                1.678,
+                2.181,
+                1.7148,
+                1.6049,
+                1.5276,
+                1.5396,
+                1.5251,
+                1.5191,
+                1.4813,
+                1.6856,
+                2.3484,
+                3.7728,
+                3.1281,
+                1.687,
+                1.5612
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Gibbs",
+            "hits_returned_cap25": 25,
+            "latency_ms": {
+              "n": 20,
+              "p50": 0.1778,
+              "p95": 0.221,
+              "mean": 0.1888,
+              "min": 0.1714,
+              "max": 0.3539,
+              "samples": [
+                0.3539,
+                0.214,
+                0.1935,
+                0.192,
+                0.1844,
+                0.1817,
+                0.1816,
+                0.1781,
+                0.1757,
+                0.1739,
+                0.1729,
+                0.174,
+                0.1794,
+                0.175,
+                0.1714,
+                0.1725,
+                0.1714,
+                0.1776,
+                0.1794,
+                0.1733
+              ]
+            }
+          }
+        },
+        "pdftotext_full_scan": {
+          "frequent": {
+            "term": "probability",
+            "occurrences": 1336,
+            "latency_ms": {
+              "n": 5,
+              "p50": 3245.33,
+              "p95": 3259.22,
+              "mean": 3237.57,
+              "min": 3210.46,
+              "max": 3261.05,
+              "samples": [
+                3261.05,
+                3245.33,
+                3219.1,
+                3210.46,
+                3251.93
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Gibbs",
+            "occurrences": 39,
+            "latency_ms": {
+              "n": 5,
+              "p50": 3253.58,
+              "p95": 3272.77,
+              "mean": 3249.84,
+              "min": 3223.25,
+              "max": 3277.14,
+              "samples": [
+                3223.25,
+                3239.91,
+                3253.58,
+                3255.3,
+                3277.14
+              ]
+            }
+          }
+        },
+        "mutool_txt_full_scan": {
+          "frequent": {
+            "term": "probability",
+            "occurrences": 1312,
+            "latency_ms": {
+              "n": 5,
+              "p50": 1522.82,
+              "p95": 1527.08,
+              "mean": 1505.74,
+              "min": 1447.22,
+              "max": 1527.68,
+              "samples": [
+                1527.68,
+                1447.22,
+                1522.82,
+                1506.31,
+                1524.69
+              ]
+            }
+          },
+          "end_of_book": {
+            "term": "Gibbs",
+            "occurrences": 39,
+            "latency_ms": {
+              "n": 5,
+              "p50": 1503.11,
+              "p95": 1520.85,
+              "mean": 1496.68,
+              "min": 1470.23,
+              "max": 1523.37,
+              "samples": [
+                1475.96,
+                1510.75,
+                1470.23,
+                1523.37,
+                1503.11
+              ]
+            }
+          }
+        }
+      },
+      "eink_transfer": {
+        "avg_rgb_kb": 238.1,
+        "avg_eink4_autocrop_kb": 75.1,
+        "saved_pct": 68.4,
+        "sampled_pages": [
+          1,
+          50,
+          150,
+          300,
+          450
+        ]
+      }
+    }
+  ],
+  "lux_blood_engine_benchmarks": {
+    "ISLP.pdf": {
+      "pages": 613,
+      "fts5_init_4t_ms": 571.71,
+      "freq_term": "regression",
+      "freq_p50_ms": 0.212,
+      "end_term": "Bonferroni",
+      "end_p50_ms": 0.023,
+      "wl_available": 1
+    },
+    "Introduction to Probability (2nd ed.)": {
+      "pages": 630,
+      "fts5_init_4t_ms": 521.11,
+      "freq_term": "probability",
+      "freq_p50_ms": 0.285,
+      "end_term": "Gibbs",
+      "end_p50_ms": 0.028,
+      "wl_available": 1
+    }
+  }
+}
