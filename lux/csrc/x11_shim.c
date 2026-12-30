@@ -40,6 +40,7 @@ typedef struct {
     int32_t win_h;
     int depth;
     int32_t text_mode;
+    int32_t mapped;
 
     /* Reusable Cairo ARGB32 (BGRA LE) software framebuffer (MIT-SHM or heap) */
     uint8_t *fb;
@@ -609,7 +610,6 @@ void *lux_x11_open(int32_t w, int32_t h, const char *title) {
     uint32_t pid = (uint32_t)getpid();
     XChangeProperty(dpy, x->win, pid_atom, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1);
 
-    XMapWindow(dpy, x->win);
     XFlush(dpy);
     return x;
 }
@@ -1841,6 +1841,10 @@ int32_t lux_x11_present_focus(
     /* Present via native Wayland wl_shm, or MIT-SHM / XPutImage on X11 */
     if (x->wl) {
         return lux_wl_commit_argb(x->wl, x->fb, ww, wh);
+    }
+    if (!x->mapped) {
+        XMapWindow(x->dpy, x->win);
+        x->mapped = 1;
     }
     if (x->shm_ok && x->shm_img) {
         XShmPutImage(
