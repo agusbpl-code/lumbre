@@ -6,13 +6,11 @@ Lumbre es un lector de PDF y EPUB para Omarchy. Corre en tu computadora y ofrece
 
 Lumbre es un lector de PDF **agent-first**. La lectura en voz alta y la integración con agentes forman parte del flujo de lectura desde el inicio. El estudio es el uso principal previsto. El mismo flujo sirve para leer una novela, un ensayo o cualquier otro documento.
 
-El agente debe poder responder sobre el contenido y también actuar dentro del lector cuando se lo pidas. Por ejemplo, «Andá a la página 12» debería abrir esa página en Lumbre. El objetivo es poder manejar la lectura y las anotaciones con la voz. Por ejemplo, «Subrayá el segundo párrafo» o «Resaltá la definición de esta página» deberían hacer que el agente aplique la anotación en el documento. La conversación con el documento ya forma parte del lector. La ejecución de acciones y las anotaciones son capacidades a incorporar.
+El agente responde sobre el contenido y ejecuta acciones dentro del lector cuando se lo pedís: por ejemplo, «Andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave», «Abrí el PDF de la clase pasada», «Mandale este libro a la tablet» o «Deshacé la última acción». La conversación con el documento, las acciones compuestas y las anotaciones forman parte integrada del lector.
 
-Otro ejemplo es «Abrí el PDF de la clase pasada». La biblioteca prevista es una carpeta dedicada que podés abrir desde tu gestor de archivos. Tanto **Importar** en Lumbre como copiar un PDF o EPUB a esa carpeta incorporarían el documento a la misma biblioteca. Lumbre detectaría los archivos nuevos y actualizaría el catálogo.
+La biblioteca es una carpeta dedicada que podés abrir desde tu gestor de archivos. Tanto **Importar** (o arrastrar y soltar PDF/EPUB en la ventana) como copiar archivos a esa carpeta incorporan el documento al mismo catálogo, detectan los archivos nuevos y reutilizan la narración guardada para la misma configuración de voz.
 
-El agente buscaría dentro de esa carpeta, abriría el documento elegido y reutilizaría la narración guardada cuando exista para esa voz. Si el documento todavía está en otro directorio, Lumbre podría abrir el selector de archivos para que lo elijas e importes. La biblioteca actual ya conserva los documentos importados y su progreso. La carpeta navegable, la detección de archivos nuevos y la apertura por voz son capacidades previstas.
-
-A medida que evolucione, Lumbre irá sumando las capacidades habituales de un lector de PDF para que el mismo programa sirva tanto para estudiar con un agente como para leer y consultar documentos por cuenta propia.
+Lumbre combina lectura cómoda (`dark`/`sepia`/`paper`, tipografía ajustable, paleta de comandos, búsqueda, marcadores, modo foco y *Smart Jump*) con integración agent-first y sincronización multi-dispositivo.
 
 ## Instalar y abrir en Omarchy / Arch Linux
 
@@ -28,7 +26,7 @@ sudo pacman -S --needed python poppler espeak-ng chromium ffmpeg curl unzip
 
 `./lector` abre Chromium en modo aplicación. Prefiere `http://127.0.0.1:8765`; si ese puerto está ocupado, abre automáticamente un puerto local libre. Si el puerto cambia, Chromium lo considera otro origen: puede solicitar nuevamente permiso para el micrófono y no comparte los datos de `localStorage` con el puerto anterior. La biblioteca y el progreso guardados en SQLite se conservan mientras se use el mismo directorio de datos.
 
-Para fijar el puerto de la ventana, ejecute `LECTOR_PORT=8766 ./lector`. Para iniciar solo el servidor, ejecute `./lector --servidor` (puerto 8765 por defecto) o `./lector --servidor --port 8766` y abra la dirección indicada en la terminal. Si el puerto está ocupado, estos modos no cambian de puerto automáticamente. Pulse Ctrl+C en la terminal para cerrar el servidor.
+Para ver todas las opciones del lanzador, ejecutá `./lector --help`. Para fijar el puerto de la ventana, ejecutá `LECTOR_PORT=8766 ./lector` (el lanzador valida que `LECTOR_PORT` sea un puerto numérico válido en `1–65535`). Para iniciar solo el servidor, ejecutá `./lector --servidor` (puerto 8765 por defecto), `./lector --servidor --port 8766` o `./lector --hub --host 0.0.0.0 --port 8788`, y abrí la dirección indicada en la terminal. Si el puerto está ocupado, estos modos no cambian de puerto automáticamente. Pulsá `Ctrl+C` en la terminal para cerrar el servidor.
 
 ## Escuchar desde la barra de Omarchy
 
@@ -109,11 +107,37 @@ Cuando seleccionás un proveedor remoto y enviás una pregunta, se envían el te
 
 La integración de suscripción usa el flujo oficial para código abierto. Registra al cliente OAuth, usa callback loopback con PKCE, valida el ID token y usa el catálogo autorizado y Responses API. Los tokens se guardan con permisos de propietario y se eliminan al desvincular la cuenta. La ventana de Chromium nunca recibe tokens. Referencias oficiales [Omarchy](https://omarchy.org/manual/), [OpenAI Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart), [OpenAI Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) y [Vosk](https://alphacephei.com/vosk/models).
 
+## Lectura y atajos
+
+Tanto la ventana nativa Qt6 como la versión web incluyen herramientas de lectura diseñadas para sesiones largas:
+
+- **Temas y tipografía**: temas `dark`, `sepia` y `paper`; tamaño de fuente ajustable (`18–36 px`) e interlineado (`1.15–1.85`).
+- **Importación directa**: arrastrar y soltar archivos PDF/EPUB sobre la ventana o usar **Importar** / copiar a la carpeta de la biblioteca.
+- **Atajos clave**:
+  - `Ctrl+K`: Paleta de comandos (*Command Palette*)
+  - `Ctrl+L`: Biblioteca visual (*cover grid*)
+  - `Ctrl+G`: Ir a página / fragmento (más barra interactiva de capítulos / *scrubber*)
+  - `Ctrl+PgUp` / `Ctrl+PgDn`: Cambiar de página o capítulo
+  - `Ctrl+F`: Buscar en el libro (FTS5)
+  - `Ctrl+Shift+F`: Búsqueda global en toda la biblioteca (multi-libro)
+  - `Ctrl+B`: Alternar barra lateral
+  - `Ctrl+,`: Configuración y respaldo/restauración ZIP (`/api/backup`)
+  - `S`: Modo doble página (*spread mode*) en PDF
+  - `M`: Agregar / quitar marcador
+  - `Shift+H`: Resaltar fragmento actual (colores incl. `orange`, edición `PATCH`)
+  - `V` / `J` / `K` / `Y`: Modo selección visual para resaltar rangos de fragmentos
+  - `Ctrl+J` / `Alt+←` / `Alt+→`: *Smart Jump v2* a referencias (`pág. N`, `Figura N`, `Tabla N`, `Ec. N`, `[N]`) con historial atrás/adelante
+  - `Z` / `Esc`: Modo foco (ocultar controles) y salir
+
 ## Pruebas
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -v
-node --test tests/flow.test.mjs
+python3 -W error::ResourceWarning -m unittest discover -s tests -v  # 176 passed, 4 skipped, 0 ResourceWarnings
+node --test tests/flow.test.mjs                                     # 20/20 passed
+./native/bin/build && ./native/bin/test                             # Qt6: 70 passed, 1 skipped, 0 warnings
+cc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lumbre_kindle && /tmp/lumbre_kindle --selftest
+cc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle_offline.c -o /tmp/lumbre_kindle_offline && /tmp/lumbre_kindle_offline --selftest
+python3 tests/bench_head_to_head.py                                 # Head-to-head en PDFs pesados
 npm install --no-save playwright
 PYTHON=.venv/bin/python node tests/browser.cjs
 ```
@@ -129,3 +153,65 @@ PYTHON=.venv/bin/python LECTOR_TEST_MIC=/tmp/lector-pregunta.wav node tests/brow
 
 En una sesión Wayland, `node tests/desktop.cjs` comprueba que el lanzador abre una ventana de Chromium, carga la muestra e inicia la narración. Usa un perfil y una biblioteca temporales. Con `LECTOR_TEST_RELAY=1`, también verifica que el servidor sigue activo si Chromium delega la apertura en una instancia ya iniciada con ese perfil temporal.
 Con Daniela disponible, `LECTOR_TEST_PIPER=1 node tests/desktop.cjs` también compara el audio reproducido con la salida de eSpeak NG para el mismo texto.
+
+---
+
+## Arquitectura unificada multi-dispositivo (v2)
+
+Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin daemons separados ni plugins de KOReader. Ver el diseño completo en [docs/arquitectura-unificada.md](docs/arquitectura-unificada.md) y el prototipo de Kindle 4 en [docs/port-kindle4.md](docs/port-kindle4.md).
+
+### Modos de ejecución
+
+| Modo | Comando | Uso |
+| --- | --- | --- |
+| `hub-gui` | `./lector` o `./native/build/lector_native` | App de escritorio Qt6/Omarchy + hub local |
+| `headless` | `./lector --hub --host 0.0.0.0 --port 8788` | Servidor puro sin GUI (`systemd --user`, VPS, Raspberry Pi) |
+| `device` | `LUMBRE_HUB_URL=http://<hub>:8788 ./lector` | Cliente offline-first con sincronización de deltas |
+| `mcp` | `./lector --mcp` | Servidor MCP built-in (JSON-RPC 2.0 sobre `stdio`, stdlib pura) |
+
+### Capacidades built-in (Rondas 1–26)
+- **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), escrituras atómicas con `mkstemp`, consistencia SSOT reforzada e indexado en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
+- **Notebooks Markdown (`notebooks.py`, `annotations.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con bloques gestionados (`<!-- lumbre:annotations:start -->` / `<!-- lumbre:annotations:end -->`), slugs libres de colisiones (*collision-safe*), escrituras atómicas (`mkstemp`), validación YAML, edición `PATCH` con color `orange` y marcas `annotations.updated_at` sincronizadas bidireccionalmente con SQLite.
+- **Sync nativo, respaldo + OPDS 1.2 (`stats.py`, `opds.py`, `app.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (batch + LWW multi-dispositivo por `updated_at`), cursores de delta persistentes con `_sync_with_hub()` completo, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW, racha de 14/7 días y upsert de duración), respaldo/restauración ZIP (`/api/backup`) con rollback atómico, `/api/devices`, `/api/devices/<id>/queue`, `/opds` con paridad de 8 extensiones (`.epub`, `.pdf`, `.azw3`, `.mobi`, `.fb2`, `.djvu`, `.cbz`, `.cbr`) y caché LRU en RAM, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
+- **Servidor MCP `0.3.0` (`mcp_server.py`)**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://memory/*`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `get_reading_state`, `add_annotation`, `update_annotation`, `delete_annotation`, `export_study_pack`, búsqueda FTS5, memoria SSOT y envío a dispositivos.
+- **Clientes multi-dispositivo**:
+  - **Android (`android/src/ReaderActivity.java`)**: sincronización bidireccional offline-first con parseo `org.json`, replay de cola local `dirty.<bookId>`, pull desde `/api/sync/state` con resolución LWW por `updated_at`, descarga interactiva desde la cola del dispositivo y sincronización de estadísticas (`stats.pending_events`).
+  - **Kindle 4 online (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`, `--selftest` OK) con `TCP_NODELAY`, validación de `Content-Length` y escrituras atómicas `.tmp`, subcomandos `status`, `queue`, `sync` (con `updated_at`), `pull`, `ack`, `page <book_id> <page> [scale] [out_file]`.
+  - **Kindle 4 100% offline (`kindle/lumbre_kindle_offline.c`)**: prototipo C99 sin dependencias (`0` warnings con `-Wall -Wextra -Werror`, `--selftest` OK) con framebuffer `/dev/fb0`, `mxcfb_update_data`, cuantización E-Ink Pearl de 16 niveles (4-bit) y persistencia de estado atómica (`.tmp` + `rename`).
+- **Agente omnipotente (`actions.py`, `providers.py`)**: comandos compuestos en español rioplatense con ordinales (*"andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave"*), `send_to_device`, `sync_devices`, `undo_last_action`, proveedor local `OllamaProvider`, lecturas HTTP JSON acotadas y validación de URLs.
+- **Renderizado C++, narración y lectura (`native/src/pdf_worker.cpp`, `books.py`, `narration.py`, `db.py`, `shelf.py`, `voice.py`)**: pool persistente de 2 workers con backend opcional `libmupdf` (`LUMBRE_HAVE_MUPDF=1`, autodetectado por CMake; `sudo pacman -S libmupdf` en Arch/Omarchy) y fallback automático a `poppler-cpp` + `libpng`, autocrop de márgenes y cuantización E-Ink 4-bit/8-bit (`?format=eink&crop=1`), `/locate` zero-RAM, `shelf.sync` en paralelo, caché RAM de narración acotada por bytes con prioridad a Piper, *warmup* e *inflight coalescing*, recolección de conexiones SQLite de hilos terminados, aborto seguro en `shelf.py` y validación PCM en `voice.py`.
+- **Calidad y QA (Rondas 24–26)**: slugs de notebooks sin colisiones, modo doble página en Web (*Web Spread Mode*, `S`), `0` `ResourceWarning`s (verificado con `-W error::ResourceWarning`), `Content-Length` + `.tmp` atómico en Kindle, corrección LWW multi-dispositivo, rollback atómico en backup, consistencia SSOT de memoria y `native/bin/look-qa` aislado (`13/13` capturas).
+
+### Benchmarks head-to-head en PDFs pesados (`python3 tests/bench_head_to_head.py`)
+
+#### `ISLP.pdf` (19.1 MB, 613 páginas)
+
+| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| --- | --- | --- | --- |
+| Render PDF (cold) | `pdftoppm` `268.07 ms` | `cpp-worker` **`50.15 ms`** | **5.35×** |
+| Render PDF (LRU) | `pdftoppm` `268.07 ms` | **`0.0017 ms`** | **157,969×** |
+| Render PDF (prefetch) | `pdftoppm` `268.07 ms` | **`0.0035 ms`** | **75,770×** |
+| Peso E-Ink 4-bit + autocrop | `240.5 KB` | **`72.3 KB`** | **69.9% menos peso** |
+| Búsqueda texto completo | `pdftotext` full scan `5,097.71 ms` | FTS5 **`1.03 ms`** | **4,956×** |
+| `/locate` (warm) | `pdftotext -bbox` `47.98 ms` | **`0.697 ms`** | **68.8×** |
+
+#### `Introduction to Probability` (10.5 MB, 630 páginas)
+
+| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| --- | --- | --- | --- |
+| Render PDF (cold) | `pdftoppm` `432.45 ms` | `cpp-worker` **`70.23 ms`** | **6.16×** |
+| Render PDF (LRU) | `pdftoppm` `432.45 ms` | **`0.0042 ms`** | **102,719×** |
+| Peso E-Ink 4-bit + autocrop | `236.9 KB` | **`74.6 KB`** | **68.5% menos peso** |
+| Búsqueda texto completo | `pdftotext` full scan `4,152.00 ms` | FTS5 **`2.70 ms`** | **1,539×** |
+
+### Benchmarks internos (`python3 tests/bench_perf.py`)
+
+| Operación | Resultado | Notas |
+| --- | --- | --- |
+| FTS5 (2000 frags, 200 queries) | `p50=0.53 ms` · `p99=0.71 ms` | SQLite FTS5 `unicode61` |
+| `shelf.sync` | cold `54.9 ms` · warm `0.20 ms` | stat-cache + escaneo paralelo |
+| `/locate` | cold `30.2 ms` · warm `0.020 ms` | zero-RAM |
+| PDF render (`cpp-worker` pool) | cold `41.8 ms` · LRU `0.001 ms` | `poppler-cpp` (2 workers) + presupuesto en MB |
+| Ahorro E-Ink 4-bit + autocrop | **66.1% menos peso** | `?format=eink&crop=1` |
+| Narración prefetch hit | `0.009 ms` | RAM acotada por bytes + Piper priority + *warmup* |
+| Estrés HTTP 16 clientes (256 reqs) | `p50=19.9 ms` · `err=0` | `peak_py=4.5 MB` · `RSS=40.7 MB` |

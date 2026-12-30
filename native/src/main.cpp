@@ -15,6 +15,7 @@
 
 #include "controller.h"
 #include "mediacontrols.h"
+#include "pageimageprovider.h"
 #include "theme.h"
 
 namespace {
@@ -50,6 +51,8 @@ int main(int argc, char *argv[]) {
     Controller backend;
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("lumbrepage"), new PageImageProvider(backend.pageImageCache()));
+    backend.setImageProviderRegistered(true);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.load(QUrl("qrc:/Main.qml"));

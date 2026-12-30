@@ -27,7 +27,13 @@ haya dentro, hasta cuatro niveles, se incorpora al catálogo.
   a la biblioteca.
 - `GET /config` agrega `library` junto a `voice`, `openai` y `chatgpt`.
 - `GET /books/<id>/page/<n>` renderiza un PDF aunque provenga de la carpeta:
-  cuando no hay BLOB en SQLite se lee el archivo de la biblioteca.
+  cuando no hay BLOB en SQLite se lee el archivo de la biblioteca mediante el
+  pool de 2 workers C++ (`poppler-cpp`) con soporte para `?format=eink&crop=1`.
+- `GET /download/<rel>` transmite el archivo en bloques de 64 KB (streaming sin
+  cargar el PDF/EPUB completo en RAM) y valida estrictamente la ruta contra
+  *path traversal*.
+- `GET /cover/<rel>` sirve portadas desde caché en disco con encabezados
+  `ETag` y `304 Not Modified`.
 
 ## Garantías de seguridad
 
@@ -40,8 +46,12 @@ haya dentro, hasta cuatro niveles, se incorpora al catálogo.
   archivo distinto; los duplicados usan `nombre (1).ext`.
 - Un archivo modificado en los últimos 2 segundos se posterga: probablemente
   sea una copia en curso.
-- Un archivo inválido o ilegible no se incorpora y no rompe el catálogo. Se
-  reintenta cuando cambian su tamaño, fecha o permisos.
+- Un archivo inválido o ilegible no se incorpora y no rompe el catálogo. Si la
+  lectura falla o la ruta es insegura, `shelf.py` aborta de forma segura y
+  reintenta cuando cambian tamaño, fecha o permisos.
+- Las escrituras en `memory.py` y `notebooks.py` son atómicas mediante
+  `mkstemp` + `fsync` + reemplazo atómico, evitando archivos truncados ante
+  cortes o accesos concurrentes.
 - Un libro que desaparece de la carpeta no se borra del catálogo: se conservan
   el progreso y la narración guardada.
 
@@ -64,5 +74,13 @@ anteriores siguen listándose y su `position` y narración no se tocan.
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_library.py' -v
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m unittest discover -s tests -v     # 117 passed, 4 skipped
 ```
+
+## Sincronización, Notebooks y Memoria SSOT
+
+Además de los PDF/EPUB de `LECTOR_LIBRARY`, Lumbre mantiene junto a la biblioteca (o en rutas configurables) archivos abiertos legibles en Obsidian o git:
+
+- **`LECTOR_NOTEBOOKS`** (por defecto `<biblioteca>/../notebooks/`): un archivo `<slug>.md` por libro con YAML frontmatter, escrituras atómicas (`mkstemp`) y merge idempotente sincronizado automáticamente con los resaltados SQLite (con validación YAML en `annotations.py`).
+- **`LECTOR_MEMORY`** (por defecto `<biblioteca>/../memoria/`): memoria persistente del agente (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`) con escrituras atómicas (`mkstemp`), indexada en SQLite FTS5 (`p50=0.51 ms / p99=0.70 ms`) y sincronizada entre dispositivos mediante deltas idempotentes (`/api/sync/memory`).
+- **Stat-cache en `shelf.sync`**: escaneo frío `176 ms`, verificación warm sin cambios `0.19 ms`.

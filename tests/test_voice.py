@@ -194,3 +194,73 @@ class PiperTests(unittest.TestCase):
         with self.assertLogs('voice', 'WARNING') as logs:
             self.assertEqual(voice.speak('private book text'), b'espeak')
         self.assertNotIn('private book text', '\n'.join(logs.output))
+
+    def test_background_call_raises_voice_busy_when_foreground_waiter_is_queued(self):
+        self.engine.synthesize_wav.side_effect = self.synthesize
+        with voice._piper_state_lock:
+            voice._fg_waiters = 1
+        try:
+            for kwargs in ({'background': True}, {'priority': 'bg'}, {'is_prefetch': True}):
+                with self.assertRaises(voice.VoiceBusy):
+                    voice.speak('Prefetch.', **kwargs)
+        finally:
+            with voice._piper_state_lock:
+                voice._fg_waiters = 0
+        self.loader.assert_not_called()
+        self.espeak.assert_not_called()
+
+        fg_result = {}
+        fg_done = Event()
+
+        def run_fg():
+            try:
+                fg_result['audio'] = voice.speak('Play now.', priority='fg')
+            finally:
+                fg_done.set()
+
+        with voice.piper_lock:
+            fg_thread = Thread(target=run_fg)
+            fg_thread.start()
+            deadline_event = Event()
+            while not fg_done.is_set():
+                with voice._piper_state_lock:
+                    if voice._fg_waiters > 0:
+                        break
+                deadline_event.wait(0.005)
+            self.assertGreater(voice._fg_waiters, 0)
+            with self.assertRaises(voice.VoiceBusy):
+                voice.speak('Background.', is_prefetch=True)
+        fg_thread.join(timeout=2)
+        self.assertTrue(fg_done.is_set())
+        self.assertEqual(voice._fg_waiters, 0)
+        self.assertIn('audio', fg_result)
+
+    def test_warmup_piper_handles_missing_busy_and_error_safely(self):
+        self.model.unlink()
+        self.assertIsNone(voice.warmup_piper())
+        self.loader.assert_not_called()
+
+        self.model.touch()
+        with voice.piper_lock:
+            thread = voice.warmup_piper()
+            self.assertIsNotNone(thread)
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+        self.loader.assert_not_called()
+
+        self.loader.side_effect = RuntimeError('missing runtime')
+        with self.assertLogs('voice', 'WARNING'):
+            thread = voice.warmup_piper()
+            thread.join(timeout=2)
+        self.assertFalse(voice.piper_lock.locked())
+
+        self.loader.side_effect = None
+        self.loader.reset_mock()
+        thread = voice.warmup_piper()
+        thread.join(timeout=2)
+        self.loader.assert_called_once_with(str(self.model), config_path=str(self.config), use_cuda=False)
+        self.assertFalse(voice.piper_lock.locked())
+
+    def test_speak_rejects_invalid_priority(self):
+        with self.assertRaises(ValueError):
+            voice.speak('Hola', priority='urgent')

@@ -4,3 +4,6 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$root/build" -j"$(nproc)"
+if [ "${LUMBRE_SKIP_DESKTOP_INSTALL:-0}" != "1" ] && [ -x "$root/bin/install-desktop" ] && [ -w "${HOME:-/nonexistent}" ]; then
+  "$root/bin/install-desktop" >/dev/null || true
+fi

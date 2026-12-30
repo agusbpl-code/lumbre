@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lux
+GenericName=Lector PDF y EPUB
+Comment=Lector de PDF y EPUB rápido, accesible y agent-first
+Exec=@LUX_BIN_PATH@ %f
+Icon=lux
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;
+StartupWMClass=lector_native
+Keywords=pdf;epub;libro;lector;

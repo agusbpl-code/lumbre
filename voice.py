@@ -11,7 +11,7 @@ import unicodedata
 import wave
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
@@ -24,11 +24,24 @@ VOICE = os.environ.get('LECTOR_VOICE', 'es-419')
 SPEED = os.environ.get('LECTOR_SPEED', '165')
 model_lock = Lock()
 piper_lock = Lock()
+_piper_state_lock = Lock()
+_fg_waiters = 0
 wake_lock = Lock()
 wake_sessions = {}
 WAKE_SESSION_TTL = 30.0
 WAKE_SESSION_LIMIT = 2
 WAKE_WORDS = re.compile(r'\besper(?:a|ar|en|ame)\b')
+MAX_TRANSCRIBE_PCM_BYTES = 4 * 1024 * 1024
+MAX_WAKE_CHUNK_BYTES = 256 * 1024
+MAX_CLOUD_SPEECH_CHARS = 5000
+
+
+def _validate_pcm(pcm, max_bytes):
+    if not isinstance(pcm, (bytes, bytearray)):
+        raise ValueError('El audio PCM debe ser bytes.')
+    if len(pcm) > max_bytes or len(pcm) % 2 != 0:
+        raise ValueError('Tamaño de audio PCM inválido.')
+    return bytes(pcm) if isinstance(pcm, bytearray) else pcm
 
 
 def can_listen():
@@ -75,8 +88,13 @@ class VoiceBusy(Exception):
 
 
 def cloud_speech(text):
-    region = os.environ.get('AZURE_SPEECH_REGION', '')
-    key = os.environ.get('AZURE_SPEECH_KEY', '')
+    if not isinstance(text, str):
+        raise ValueError('El texto para la voz online debe ser texto.')
+    text = text.strip()
+    if not text or len(text) > MAX_CLOUD_SPEECH_CHARS:
+        raise ValueError('El texto para la voz online está vacío o es demasiado largo.')
+    region = os.environ.get('AZURE_SPEECH_REGION', '').strip()
+    key = os.environ.get('AZURE_SPEECH_KEY', '').strip()
     if not key or not re.fullmatch(r'[a-z0-9]+', region):
         raise ValueError('Configurá AZURE_SPEECH_KEY y AZURE_SPEECH_REGION para usar la voz online.')
     ssml = (f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="es-AR">'
@@ -100,11 +118,54 @@ def cloud_speech(text):
     return audio
 
 
-def speak(text, *, background=False):
+def warmup_piper(daemon=True):
+    """Opt-in non-blocking preload of the configured Piper model under piper_lock."""
+    model = configured_piper_model()
+    if not model:
+        return None
+
+    def _preload():
+        with _piper_state_lock:
+            if _fg_waiters > 0 or not piper_lock.acquire(blocking=False):
+                return
+        try:
+            load_piper(model)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                'No se pudo precargar Piper (%s).', type(exc).__name__)
+        finally:
+            piper_lock.release()
+
+    thread = Thread(target=_preload, name='lumbre-piper-warmup', daemon=daemon)
+    thread.start()
+    return thread
+
+
+def speak(text, *, background=False, priority=None, is_prefetch=False):
+    global _fg_waiters
+    if priority is not None:
+        if priority not in ('fg', 'bg'):
+            raise ValueError("priority debe ser 'fg' o 'bg'.")
+        is_bg = priority == 'bg'
+    else:
+        is_bg = bool(background or is_prefetch)
     if model := configured_piper_model():
-        if not piper_lock.acquire(timeout=0 if background else 0.5):
-            if background:
-                raise VoiceBusy
+        if is_bg:
+            with _piper_state_lock:
+                if _fg_waiters > 0 or not piper_lock.acquire(blocking=False):
+                    raise VoiceBusy
+            acquired = True
+        else:
+            with _piper_state_lock:
+                _fg_waiters += 1
+            try:
+                acquired = piper_lock.acquire(timeout=0.5)
+            finally:
+                with _piper_state_lock:
+                    _fg_waiters -= 1
+        if not acquired:
+            logging.getLogger(__name__).warning(
+                'Piper está ocupado; se utilizará eSpeak NG.')
         else:
             try:
                 voice = load_piper(model)
@@ -115,7 +176,7 @@ def speak(text, *, background=False):
                         raise ValueError
                 return audio.getvalue()
             except Exception as exc:
-                if background:
+                if is_bg:
                     raise ValueError('Piper no pudo generar la narración para guardar.') from exc
                 logging.getLogger(__name__).warning(
                     'Piper no pudo generar audio (%s); se utilizará eSpeak NG.',
@@ -143,8 +204,8 @@ def _recognize(recognizer, pcm):
     segments = []
     for start in range(0, len(pcm), 8000):
         if recognizer.AcceptWaveform(pcm[start:start + 8000]):
-            segments.append(json.loads(recognizer.Result())['text'])
-    segments.append(json.loads(recognizer.FinalResult())['text'])
+            segments.append(json.loads(recognizer.Result()).get('text', ''))
+    segments.append(json.loads(recognizer.FinalResult()).get('text', ''))
     return ' '.join(filter(None, segments))
 
 
@@ -161,6 +222,7 @@ def transcribe_pcm(pcm):
     """Recognize raw 16 kHz mono signed-16 samples without FFmpeg or disk."""
     if not can_wake():
         raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
+    pcm = _validate_pcm(pcm, MAX_TRANSCRIBE_PCM_BYTES)
     return _recognize(_recognizer(), pcm)
 
 
@@ -173,12 +235,13 @@ class WakeSession:
         self.used = time.monotonic()
 
     def feed(self, pcm):
+        pcm = _validate_pcm(pcm, MAX_WAKE_CHUNK_BYTES)
         with self.lock:
             self.used = time.monotonic()
             if self.recognizer.AcceptWaveform(pcm):
-                text = json.loads(self.recognizer.Result())['text']
+                text = json.loads(self.recognizer.Result()).get('text', '')
             else:
-                text = json.loads(self.recognizer.PartialResult())['partial']
+                text = json.loads(self.recognizer.PartialResult()).get('partial', '')
         return contains_wake(text), text
 
 

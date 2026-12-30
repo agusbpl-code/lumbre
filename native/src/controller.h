@@ -7,7 +7,12 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
+#include <QVariantMap>
 #include <QDesktopServices>
+#include <QHash>
+#include <memory>
+
+#include "pageimageprovider.h"
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -47,6 +52,7 @@ class Controller : public QObject {
     Q_PROPERTY(bool textView READ textView NOTIFY textViewChanged)
     Q_PROPERTY(QString format READ format NOTIFY formatChanged)
     Q_PROPERTY(QUrl pageImageUrl READ pageImageUrl NOTIFY pageImageUrlChanged)
+    Q_PROPERTY(QUrl fastPageImageUrl READ fastPageImageUrl NOTIFY pageImageUrlChanged)
     Q_PROPERTY(QString bookId READ bookId NOTIFY bookIdChanged)
     Q_PROPERTY(QString voiceMode READ voiceMode NOTIFY voiceModeChanged)
     Q_PROPERTY(QString provider READ provider NOTIFY providerChanged)
@@ -78,6 +84,45 @@ class Controller : public QObject {
     Q_PROPERTY(bool narrationSaved READ narrationSaved NOTIFY narrationSaveChanged)
     Q_PROPERTY(int narrationProgress READ narrationProgress NOTIFY narrationSaveChanged)
 
+    Q_PROPERTY(QVariantList annotations READ annotations NOTIFY annotationsChanged)
+    Q_PROPERTY(QVariantList toc READ toc NOTIFY tocChanged)
+    Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
+    Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged)
+    Q_PROPERTY(bool searchAllBooks READ searchAllBooks WRITE setSearchAllBooks NOTIFY searchAllBooksChanged)
+    Q_PROPERTY(double playbackSpeed READ playbackSpeed NOTIFY playbackSpeedChanged)
+    Q_PROPERTY(QString exportedMarkdown READ exportedMarkdown NOTIFY exportedMarkdownChanged)
+    Q_PROPERTY(bool einkMode READ einkMode NOTIFY renderOptionsChanged)
+    Q_PROPERTY(bool autocrop READ autocrop NOTIFY renderOptionsChanged)
+    Q_PROPERTY(bool spreadMode READ spreadMode WRITE setSpreadMode NOTIFY spreadModeChanged)
+    Q_PROPERTY(QString readingTheme READ readingTheme NOTIFY readingStyleChanged)
+    Q_PROPERTY(int readingFontSize READ readingFontSize NOTIFY readingStyleChanged)
+    Q_PROPERTY(double readingLineHeight READ readingLineHeight NOTIFY readingStyleChanged)
+    Q_PROPERTY(QString readingFontFamily READ readingFontFamily NOTIFY readingStyleChanged)
+    Q_PROPERTY(int readingWidthCh READ readingWidthCh NOTIFY readingStyleChanged)
+    Q_PROPERTY(QString readingAlign READ readingAlign NOTIFY readingStyleChanged)
+    Q_PROPERTY(bool canJumpBack READ canJumpBack NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(bool canJumpForward READ canJumpForward NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(int jumpDepth READ jumpDepth NOTIFY jumpHistoryChanged)
+    Q_PROPERTY(QString backupStatus READ backupStatus NOTIFY backupChanged)
+    Q_PROPERTY(bool backupBusy READ backupBusy NOTIFY backupChanged)
+    Q_PROPERTY(bool backupError READ backupError NOTIFY backupChanged)
+    Q_PROPERTY(QVariantList devices READ devices NOTIFY syncPanelChanged)
+    Q_PROPERTY(QVariantList memoryResults READ memoryResults NOTIFY syncPanelChanged)
+    Q_PROPERTY(QVariantMap readingStats READ readingStats NOTIFY syncPanelChanged)
+    Q_PROPERTY(QString syncStatus READ syncStatus NOTIFY syncPanelChanged)
+    Q_PROPERTY(bool asking READ asking NOTIFY askingChanged)
+
+    // Full paginated page blocks (EPUB/text view) with exact active-fragment range.
+    Q_PROPERTY(QVariantList pageBlocks READ pageBlocks NOTIFY pageBlocksChanged)
+    Q_PROPERTY(QString pageText READ pageText NOTIFY pageBlocksChanged)
+    Q_PROPERTY(int activeFragmentStart READ activeFragmentStart NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(int activeFragmentEnd READ activeFragmentEnd NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(int activeFragmentDocPos READ activeFragmentDocPos NOTIFY activeFragmentRangeChanged)
+    Q_PROPERTY(QString blockType READ blockType NOTIFY textChanged)
+    Q_PROPERTY(QString tableSummaryText READ tableSummaryText NOTIFY tableSummaryTextChanged)
+    // PDF word boxes for freehand mouse selection on the rendered page.
+    Q_PROPERTY(QVariantMap pageWords READ pageWords NOTIFY pageWordsChanged)
+
 public:
     explicit Controller(QObject *parent = nullptr);
     ~Controller() override;
@@ -92,6 +137,7 @@ public:
     void setReadinessTimeout(int milliseconds);
     // Light periodic GET /books; tests shorten it to observe the refresh.
     void setLibraryRefreshInterval(int milliseconds);
+    void setStatsHeartbeatInterval(int milliseconds);
 
     QString mode() const { return m_mode; }
     QString title() const { return m_title; }
@@ -110,6 +156,7 @@ public:
     bool textView() const { return m_textView; }
     QString format() const { return m_format; }
     QUrl pageImageUrl() const { return m_pageImageUrl; }
+    QUrl fastPageImageUrl() const;
     QString bookId() const { return m_bookId; }
     QString voiceMode() const { return m_voiceMode; }
     QString provider() const { return m_provider; }
@@ -127,7 +174,89 @@ public:
     bool savingNarration() const { return m_saveIndex >= 0; }
     bool narrationSaved() const { return m_narrationSaved; }
     int narrationProgress() const { return qMax(0, m_saveIndex); }
+    QVariantList annotations() const { return m_annotations; }
+    QVariantList toc() const { return m_toc; }
+    QVariantList searchResults() const { return m_searchResults; }
+    QString searchQuery() const { return m_searchQuery; }
+    bool searchAllBooks() const { return m_searchAllBooks; }
+    double playbackSpeed() const { return m_playbackSpeed; }
+    QString exportedMarkdown() const { return m_exportedMarkdown; }
+    Q_INVOKABLE QUrl pageImageUrlFor(int pageNum) const;
+    bool einkMode() const { return m_einkMode; }
+    bool autocrop() const { return m_autocrop; }
+    bool spreadMode() const { return m_spreadMode; }
+    Q_INVOKABLE void setSpreadMode(bool enabled);
+    QString readingTheme() const { return m_readingTheme; }
+    int readingFontSize() const { return m_readingFontSize; }
+    double readingLineHeight() const { return m_readingLineHeight; }
+    QString readingFontFamily() const { return m_readingFontFamily; }
+    int readingWidthCh() const { return m_readingWidthCh; }
+    QString readingAlign() const { return m_readingAlign; }
+    bool canJumpBack() const { return !m_jumpStack.isEmpty(); }
+    bool canJumpForward() const { return !m_jumpForwardStack.isEmpty(); }
+    int jumpDepth() const { return m_jumpStack.size(); }
+    QString backupStatus() const { return m_backupStatus; }
+    bool backupBusy() const { return m_backupBusy; }
+    bool backupError() const { return m_backupError; }
+    QVariantList devices() const { return m_devices; }
+    QVariantList memoryResults() const { return m_memoryResults; }
+    QVariantMap readingStats() const { return m_readingStats; }
+    QString syncStatus() const { return m_syncStatus; }
+    bool asking() const { return m_asking; }
+    QVariantList pageBlocks() const { return m_pageBlocks; }
+    QString pageText() const { return m_pageText; }
+    int activeFragmentStart() const { return m_activeFragmentStart; }
+    int activeFragmentEnd() const { return m_activeFragmentEnd; }
+    int activeFragmentDocPos() const { return m_activeFragmentDocPos; }
+    QString blockType() const;
+    QString tableSummaryText() const { return m_tableSummaryText; }
+    QVariantMap pageWords() const;
+    Q_INVOKABLE QVariantMap pageWordsFor(int pageNum) const;
+    Q_INVOKABLE void ensurePageWords(int pageNum);
+    Q_INVOKABLE QString pageRichText(const QString &textColor, const QString &highlightBg, const QString &mutedColor = QString()) const;
+    Q_INVOKABLE void clearTableSummary();
+    Q_INVOKABLE void seekBlockFragment(int fragmentIdx);
+    PageImageCache *pageImageCache() { return m_pageImageCache.get(); }
+    void setImageProviderRegistered(bool registered) { m_imageProviderRegistered = registered; }
+
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearAnswer();
+    Q_INVOKABLE void nextPage();
+    Q_INVOKABLE void previousPage();
+
+    Q_INVOKABLE void toggleEinkMode();
+    Q_INVOKABLE void toggleAutocrop();
+    Q_INVOKABLE void setReadingTheme(const QString &theme);
+    Q_INVOKABLE void setReadingFontSize(int size);
+    Q_INVOKABLE void setReadingLineHeight(double height);
+    Q_INVOKABLE void setReadingFontFamily(const QString &family);
+    Q_INVOKABLE void setReadingWidthCh(int widthCh);
+    Q_INVOKABLE void setReadingAlign(const QString &align);
+    Q_INVOKABLE bool smartJump(const QString &referenceText = QString());
+    Q_INVOKABLE void jumpBack();
+    Q_INVOKABLE void jumpForward();
+    Q_INVOKABLE void downloadBackup(const QString &destPath, bool includeBooks = false);
+    Q_INVOKABLE void restoreBackup(const QString &srcPath);
+    Q_INVOKABLE void refreshSyncPanel();
+    Q_INVOKABLE void sendCurrentBookToDevice(const QString &deviceId);
+    Q_INVOKABLE void triggerSync();
+    Q_INVOKABLE void searchMemory(const QString &query);
+
     Q_INVOKABLE void toggleSaveNarration();
+    Q_INVOKABLE void refreshAnnotations();
+    Q_INVOKABLE QString rangeText(int startIdx, int endIdx) const;
+    Q_INVOKABLE void addAnnotation(const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void addAnnotationRange(int startIdx, int endIdx, const QString &note = QString(), const QString &color = QStringLiteral("yellow"));
+    Q_INVOKABLE void addAnnotationQuote(const QString &quote, const QString &note = QString(), const QString &color = QStringLiteral("yellow"), int targetPage = -1, const QString &rectJson = QString());
+    Q_INVOKABLE void updateAnnotation(const QString &id, const QString &note, const QString &color);
+    Q_INVOKABLE void deleteAnnotation(const QString &id);
+    Q_INVOKABLE void exportAnnotationsMarkdown();
+    Q_INVOKABLE void refreshToc();
+    Q_INVOKABLE void searchBook(const QString &query);
+    Q_INVOKABLE void setSearchAllBooks(bool allBooks);
+    Q_INVOKABLE void goToPage(int targetPage);
+    Q_INVOKABLE void setPlaybackSpeed(double rate);
+    Q_INVOKABLE void cyclePlaybackSpeed();
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void toggle();
@@ -142,8 +271,10 @@ public:
     Q_INVOKABLE void audioFailed();
     Q_INVOKABLE void refreshLibrary();
     Q_INVOKABLE void openBook(const QString &id);
+    Q_INVOKABLE void openBookAt(const QString &bookId, int fragmentIdx = -1, int targetPage = -1);
     Q_INVOKABLE void ask(const QString &question);
     Q_INVOKABLE void importBook();
+    Q_INVOKABLE void importBookPath(const QString &pathOrUrl);
     Q_INVOKABLE void toggleTextView();
     Q_INVOKABLE void refreshModels();
     Q_INVOKABLE void setVoiceMode(const QString &mode);
@@ -200,13 +331,52 @@ signals:
     void narrationSaveChanged();
     void followReaderChanged();
     void highlightChanged();
+    void annotationsChanged();
+    void tocChanged();
+    void searchResultsChanged();
+    void searchQueryChanged();
+    void searchAllBooksChanged();
+    void playbackSpeedChanged();
+    void exportedMarkdownChanged();
+    void searchRequested(const QString &query);
+    void renderOptionsChanged();
+    void spreadModeChanged();
+    void readingStyleChanged();
+    void jumpHistoryChanged();
+    void backupChanged();
+    void syncPanelChanged();
+    void askingChanged();
+    void pageBlocksChanged();
+    void activeFragmentRangeChanged();
+    void pageWordsChanged();
+    void tableSummaryTextChanged();
 
 private:
     void readReadiness();
     void loadSample();
     void loadBook(const QString &id);
+    void scheduleProgressSave();
     void saveProgress();
+    void sendStatsHeartbeat();
+    void executeSearchBook(const QString &query);
+    void prefetchAdjacentPages(int currentPage);
+    QString cacheKeyFor(int pageNum) const;
+    QUrl pageUrlFor(int pageNum) const;
+    void refreshCurrentPageUrl();
+    void executeActions(const QJsonArray &actions);
+    void persistPlaybackSpeed(double rate);
     void requestNarration();
+    void requestSpeakText(const QString &spoken, int revision);
+    void startTableSummary(int position);
+    void speakPendingTableSummary(int revision);
+    void setTableSummaryText(const QString &text);
+    void resetTableSummaryState();
+    void refreshPageBlocks(int pageNum);
+    void rebuildPageTextAndRange();
+    void fetchPageWords(int pageNum);
+    void fetchVisiblePageWords();
+    void clearPageCaches();
+    QVariantList fallbackBlocksForPage(int pageNum) const;
     void pumpNarration();
     void resetNarration();
     QNetworkReply *postNarration(const QString &path, int index, const QString &mode);
@@ -318,6 +488,74 @@ private:
     bool m_followReader = false;
     QString m_highlight;
     QPointer<QNetworkReply> m_highlightReply;
+    QTimer m_progressTimer;
+    bool m_progressDirty = false;
+    QTimer m_statsTimer;
+    qint64 m_pageEnteredEpoch = 0;
+    int m_lastStatsPage = 0;
+    QSet<int> m_prefetchedPages;
+    QSet<QString> m_inflightPages;
+    std::shared_ptr<PageImageCache> m_pageImageCache;
+    bool m_imageProviderRegistered = false;
+    bool m_einkMode = false;
+    bool m_autocrop = false;
+    bool m_spreadMode = false;
+    QString m_readingTheme = QStringLiteral("dark");
+    int m_readingFontSize = 26;
+    double m_readingLineHeight = 1.35;
+    QString m_readingFontFamily = QStringLiteral("sans");
+    int m_readingWidthCh = 64;
+    QString m_readingAlign = QStringLiteral("left");
+    QList<int> m_jumpStack;
+    QList<int> m_jumpForwardStack;
+    QString m_backupStatus;
+    bool m_backupBusy = false;
+    bool m_backupError = false;
+    QVariantList m_devices;
+    QVariantList m_memoryResults;
+    QVariantMap m_readingStats;
+    QString m_syncStatus;
+    bool m_asking = false;
+    QVariantList m_pageBlocks;
+    int m_pageBlocksPage = 0;
+    QString m_pageText;
+    struct BlockSpan {
+        int start = 0;
+        int end = 0;
+        int docStart = 0;
+        int docEnd = 0;
+        int fragmentIdx = -1;
+    };
+    QList<BlockSpan> m_blockSpans;
+    int m_activeFragmentStart = -1;
+    int m_activeFragmentEnd = -1;
+    int m_activeFragmentDocPos = 0;
+    QHash<int, QVariantList> m_pageBlocksCache;
+    QSet<int> m_inflightPageBlocks;
+    QPointer<QNetworkReply> m_pageBlocksReply;
+    QHash<int, QVariantMap> m_pageWordsCache;
+    QSet<int> m_inflightPageWords;
+    enum class TableSummaryPhase { None, Intro, WaitingForSummary, SpeakingSummary };
+    TableSummaryPhase m_tableSummaryPhase = TableSummaryPhase::None;
+    QString m_tableSummaryText;
+    QString m_pendingTableSummary;
+    bool m_tableSummaryReady = false;
+    int m_tableSummaryPosition = -1;
+    int m_lastSummarizedTablePos = -1;
+    QPointer<QNetworkReply> m_tableSummaryReply;
+    QVariantList m_annotations;
+    QVariantList m_toc;
+    QVariantList m_searchResults;
+    QString m_searchQuery;
+    bool m_searchAllBooks = false;
+    QString m_pendingJumpBook;
+    int m_pendingJumpFragment = -1;
+    int m_pendingJumpPage = -1;
+    double m_playbackSpeed = 1.0;
+    QString m_exportedMarkdown;
+    QPointer<QNetworkReply> m_searchReply;
+    QTimer m_searchDebounce;
+    QString m_pendingSearch;
     VoiceInput *m_voiceInput = nullptr;
     bool m_wakeAvailable = false;
     bool m_conversationEnabled = false;

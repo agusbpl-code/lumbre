@@ -56,9 +56,9 @@ class MediaPlayer : public QDBusAbstractAdaptor {
     Q_PROPERTY(bool CanGoNext READ canGoNext)
     Q_PROPERTY(bool CanGoPrevious READ canGoPrevious)
     Q_PROPERTY(bool CanSeek READ canSeek CONSTANT)
-    Q_PROPERTY(double MinimumRate READ fixedRate CONSTANT)
-    Q_PROPERTY(double MaximumRate READ fixedRate CONSTANT)
-    Q_PROPERTY(double Rate READ fixedRate CONSTANT)
+    Q_PROPERTY(double MinimumRate READ minimumRate CONSTANT)
+    Q_PROPERTY(double MaximumRate READ maximumRate CONSTANT)
+    Q_PROPERTY(double Rate READ rate WRITE setRate)
     Q_PROPERTY(qlonglong Position READ position)
 
 public:
@@ -70,6 +70,7 @@ public:
         connect(reader, &Controller::positionChanged, this, &MediaPlayer::publish);
         connect(reader, &Controller::playingChanged, this, &MediaPlayer::publish);
         connect(reader, &Controller::conversationChanged, this, &MediaPlayer::publish);
+        connect(reader, &Controller::playbackSpeedChanged, this, &MediaPlayer::publish);
     }
 
     QString playbackStatus() const {
@@ -88,6 +89,7 @@ public:
             {QStringLiteral("xesam:title"), m_reader->title().left(256)},
             {QStringLiteral("lumbre:fragment"), m_reader->position() + 1},
             {QStringLiteral("lumbre:fragments"), m_reader->size()},
+            {QStringLiteral("lumbre:speed"), m_reader->playbackSpeed()},
         };
     }
 
@@ -97,7 +99,10 @@ public:
     bool canGoNext() const { return playable() && m_reader->position() + 1 < m_reader->size(); }
     bool canGoPrevious() const { return playable() && m_reader->position() > 0; }
     bool canSeek() const { return false; }
-    double fixedRate() const { return 1.0; }
+    double minimumRate() const { return 0.75; }
+    double maximumRate() const { return 2.0; }
+    double rate() const { return m_reader->playbackSpeed(); }
+    void setRate(double value) { m_reader->setPlaybackSpeed(value); }
     qlonglong position() const { return 0; }
 
 public slots:
@@ -107,6 +112,7 @@ public slots:
     void Stop() { Pause(); }
     void Next() { if (canGoNext()) m_reader->nextPart(); }
     void Previous() { if (canGoPrevious()) m_reader->previousPart(); }
+    void CycleSpeed() { m_reader->cyclePlaybackSpeed(); }
 
 private:
     bool playable() const { return m_reader->ready() && m_reader->size() > 0; }
@@ -116,6 +122,7 @@ private:
             {QStringLiteral("PlaybackStatus"), playbackStatus()}, {QStringLiteral("Metadata"), metadata()},
             {QStringLiteral("CanPlay"), canPlay()}, {QStringLiteral("CanPause"), canPause()},
             {QStringLiteral("CanGoNext"), canGoNext()}, {QStringLiteral("CanGoPrevious"), canGoPrevious()},
+            {QStringLiteral("Rate"), rate()},
         };
         QVariantMap changed;
         for (auto it = all.cbegin(); it != all.cend(); ++it) {
