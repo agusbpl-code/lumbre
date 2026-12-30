@@ -30,7 +30,14 @@ wake_lock = Lock()
 wake_sessions = {}
 WAKE_SESSION_TTL = 30.0
 WAKE_SESSION_LIMIT = 2
-WAKE_WORDS = re.compile(r'\besper(?:a|ar|en|ame)\b')
+WAKE_WORDS = re.compile(r'\b(?:esper(?:a|ar|en|ame)|(?:ey|ei|eh)[\s,]+(?:lux|luz))\b')
+# TODO(wake-v2): reemplazar/complementar Vosk grammar por un modelo ONNX dedicado de
+# openWakeWord entrenado para «ey lux» rioplatense (no «jei») para detección instantánea (~80 ms).
+WAKE_GRAMMAR = json.dumps([
+    'ey lux', 'ey luz', 'ei lux', 'ei luz', 'eh lux', 'eh luz',
+    'espera', 'esperame', 'esperen',
+    '[unk]',
+])
 MAX_TRANSCRIBE_PCM_BYTES = 4 * 1024 * 1024
 MAX_WAKE_CHUNK_BYTES = 256 * 1024
 MAX_CLOUD_SPEECH_CHARS = 5000
@@ -193,10 +200,12 @@ def load_model():
     return Model(str(MODEL))
 
 
-def _recognizer():
+def _recognizer(grammar=None):
     from vosk import KaldiRecognizer
     with model_lock:
         model = load_model()
+    if grammar is not None:
+        return KaldiRecognizer(model, 16000, grammar)
     return KaldiRecognizer(model, 16000)
 
 
@@ -230,7 +239,7 @@ class WakeSession:
     """One streaming recognizer per explicit listening session."""
 
     def __init__(self):
-        self.recognizer = _recognizer()
+        self.recognizer = _recognizer(WAKE_GRAMMAR)
         self.lock = Lock()
         self.used = time.monotonic()
 

@@ -44,12 +44,16 @@ absent. Readiness is the first stdout line, accepted only when it is exactly
   editable transcript is placed in the question field and is never submitted
   automatically; written questions remain available.
 - Offers an explicit **Conversación por voz** mode while reading. Local Vosk
-  detects «esperá/espera»; the reader pauses, transcribes a bounded spoken
-  question locally, sends only its text through the selected provider, speaks
-  the answer through `/speak` and resumes at the interrupted fragment. Capture
-  is closed when the mode is disabled, the book changes, the service stops or
+  (`WakeSession` using a restricted `WAKE_GRAMMAR` over 100 ms PCM chunks)
+  detects Rioplatense «ey lux» (`ey/ei/eh` + `lux/luz`) or «esperá/espera»; the
+  reader pauses, transcribes a bounded spoken question locally with the full
+  vocabulary, sends only its text through the selected provider, speaks the
+  answer through `/speak` and resumes at the interrupted fragment. Capture is
+  closed when the mode is disabled, the book changes, the service stops or
   capture fails; it remains closed while the answer plays. This mode requires a
-  valid local Vosk model and a compatible default input device.
+  valid local Vosk model and a compatible default input device (see
+  `docs/voz-y-wake-word.md` for PipeWire WebRTC echo cancellation and the
+  `openWakeWord` roadmap).
 - Follows the Omarchy palette (plus built-in `dark`, `sepia`, and `paper`
   reading themes), typography controls (`18–36 px` font size, `1.15–1.85` line
   height), and Hyprland's window rounding.

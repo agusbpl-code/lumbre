@@ -63,9 +63,9 @@ QString modelSetting(const QString &provider) {
 constexpr int defaultReadinessTimeout = 5000;
 
 // Voice conversation tuning. The capture is already mono 16 kHz signed 16-bit,
-// so 6400 bytes are 200 ms and 32000 bytes are one second.
-constexpr int wakeChunkBytes = 6400;
-constexpr int wakeQueueLimit = 25;
+// so 3200 bytes are 100 ms and 32000 bytes are one second (50 chunks = 5 s).
+constexpr int wakeChunkBytes = 3200;
+constexpr int wakeQueueLimit = 50;
 constexpr int questionSilenceMs = 900;
 constexpr int questionNoSpeechMs = 5000;
 constexpr int questionMaximumMs = 13000;
@@ -305,7 +305,9 @@ void Controller::stopRecording() {
                 if (revision != m_revision || !m_ready)
                     return;
                 if (reply->error() != QNetworkReply::NoError) {
-                    setError(tr("No se pudo transcribir el audio."));
+                    const QString detail = QJsonDocument::fromJson(reply->readAll()).object()
+                                               .value(QStringLiteral("error")).toString().trimmed();
+                    setError(detail.isEmpty() ? tr("No se pudo transcribir el audio.") : detail);
                     return;
                 }
                 const QString text = QJsonDocument::fromJson(reply->readAll()).object()
@@ -1602,7 +1604,7 @@ void Controller::refreshConversationStatus() {
         return;
     }
     if (m_conversationState == QStringLiteral("listening")) {
-        setConversationStatus(tr("Escuchando «esperá»…"));
+        setConversationStatus(tr("Escuchando «ey lux» o «esperá»…"));
     } else if (m_conversationState == QStringLiteral("question")) {
         setConversationStatus(tr("Te escucho. Preguntá…"));
     } else if (m_conversationState == QStringLiteral("thinking")) {
@@ -1612,7 +1614,7 @@ void Controller::refreshConversationStatus() {
     } else if (m_mode == QStringLiteral("finished")) {
         setConversationStatus(tr("La lectura terminó. La conversación queda lista."));
     } else {
-        setConversationStatus(tr("Conversación activada. Reproducí para escuchar «esperá»."));
+        setConversationStatus(tr("Conversación activada. Reproducí para escuchar «ey lux» o «esperá»."));
     }
 }
 

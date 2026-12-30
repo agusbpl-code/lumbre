@@ -4508,7 +4508,7 @@ ApplicationWindow {
                         Accessible.checked: backend.conversationEnabled
                         Accessible.description: backend.conversationEnabled
                                                 ? backend.conversationStatus
-                                                : qsTr("Decí «esperá» mientras Lux narra para preguntar por voz.")
+                                                : qsTr("Decí «ey lux» o «esperá» mientras Lux narra para preguntar por voz.")
                         ToolTip.text: text + (backend.conversationEnabled
                                               ? " · " + backend.conversationStatus : "")
                         background: Rectangle {

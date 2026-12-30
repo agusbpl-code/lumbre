@@ -14,8 +14,21 @@ for command in python3 pdftotext pdftoppm espeak-ng curl; do
     exit 1
   }
 done
-python3 -m venv .venv
-.venv/bin/python -m pip install 'PyJWT[crypto]>=2.10,<3'
+if [[ ! -x .venv/bin/python ]]; then
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --python 3.12 .venv || uv venv .venv
+  else
+    python3 -m venv .venv
+  fi
+fi
+pip_install() {
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python .venv/bin/python "$@"
+  else
+    .venv/bin/python -m pip install "$@"
+  fi
+}
+pip_install 'PyJWT[crypto]>=2.10,<3'
 if "$voice"; then
   for command in ffmpeg curl unzip; do
     command -v "$command" >/dev/null || {
@@ -23,7 +36,7 @@ if "$voice"; then
       exit 1
     }
   done
-  .venv/bin/python -m pip install 'vosk==0.3.45'
+  pip_install 'vosk==0.3.45'
   directory="${LECTOR_DATA:-$HOME/.local/share/lector-omarchy}"
   model="vosk-model-small-es-0.42"
   mkdir -p "$directory"

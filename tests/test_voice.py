@@ -23,8 +23,15 @@ class WakeTests(unittest.TestCase):
     def test_wake_words_normalize_accents_and_boundaries(self):
         self.assertTrue(voice.contains_wake('esperá'))
         self.assertTrue(voice.contains_wake('Espera un momento.'))
+        self.assertTrue(voice.contains_wake('ey lux'))
+        self.assertTrue(voice.contains_wake('Ey, Lux!'))
+        self.assertTrue(voice.contains_wake('ei luz'))
+        self.assertTrue(voice.contains_wake('eh lux'))
         self.assertFalse(voice.contains_wake('esperanza'))
         self.assertFalse(voice.contains_wake('desespera'))
+        self.assertFalse(voice.contains_wake('ey'))
+        self.assertFalse(voice.contains_wake('luz'))
+        self.assertFalse(voice.contains_wake('jei lux'))
 
     def test_wake_sessions_and_pcm_transcription_stay_local(self):
         class Recognizer:
@@ -43,9 +50,15 @@ class WakeTests(unittest.TestCase):
         class Model:
             pass
 
+        calls = []
+
+        def make_recognizer(model, rate, *extra):
+            calls.append((rate, extra))
+            return Recognizer()
+
         fake = SimpleNamespace(
             Model=lambda path: Model(),
-            KaldiRecognizer=lambda model, rate: Recognizer(),
+            KaldiRecognizer=make_recognizer,
             SetLogLevel=lambda level: None,
         )
         voice.load_model.cache_clear()
@@ -60,6 +73,7 @@ class WakeTests(unittest.TestCase):
             self.assertIn('a' * 32, voice.wake_sessions)
             voice.wake_stop('a' * 32)
             self.assertNotIn('a' * 32, voice.wake_sessions)
+        self.assertEqual(calls, [(16000, ()), (16000, (voice.WAKE_GRAMMAR,))])
 
     def test_wake_rejects_invalid_session_names(self):
         with patch.object(voice, 'can_wake', return_value=True):
