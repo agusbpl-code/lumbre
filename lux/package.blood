@@ -1,0 +1,28 @@
+Package {
+    name: "lux"
+    entry: "lux.main"
+    ffi: Ffi {
+        symbols: ["lux_mupdf_*", "lux_x11_*", "lux_wl_*", "lux_db_*", "lux_http_*"]
+        linux: Link {
+            c_sources: [
+                "csrc/mupdf_shim.c",
+                "csrc/sqlite_shim.c",
+                "csrc/http_shim.c",
+                "csrc/x11_shim.c",
+                "csrc/wayland_shim.c",
+                "csrc/xdg-shell-client-protocol.c",
+            ]
+            libs: [
+                "mupdf",
+                "X11",
+                "Xext",
+                "cairo",
+                "sqlite3",
+                "pthread",
+                "wayland-client",
+                "wayland-cursor",
+                "xkbcommon",
+            ]
+        }
+    }
+}

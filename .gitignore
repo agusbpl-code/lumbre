@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 node_modules/
 native/build/
+lux/build/
+dist/

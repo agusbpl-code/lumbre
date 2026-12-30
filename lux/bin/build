@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LUX_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+mkdir -p "${LUX_DIR}/build"
+cd "${LUX_DIR}"
+
+blood check
+blood lint
+blood build --release -o build/lux
+
+if [[ "${LUMBRE_SKIP_DESKTOP_INSTALL:-0}" != "1" ]]; then
+    "${SCRIPT_DIR}/install-desktop"
+fi

@@ -9,7 +9,7 @@ Este documento resume la arquitectura real, los comandos de verificación y las 
   - Organización `QSettings` en `main.cpp`: `"Lumbre"` (`~/.config/Lumbre/lector-native.ini`).
   - Variables de entorno: `LECTOR_*` y `LUMBRE_*`.
 - **Dispositivos reales soportados hoy:**
-  - **Linux (Omarchy / Arch):** app nativa C++/Qt6 (`native/`) + worker C++ (`native/src/pdf_worker.cpp`) + hub local (`app.py`).
+  - **Linux (Omarchy / Arch):** lector nativo **Lux** en Blood (`lux/`, binario `lux/build/lux`, `lux` en `~/.local/bin/`) + servidor opcional **`lux-server`** (`./lux-server` / `./lector --hub`). Se preserva además la app Qt6 (`native/` + `native/src/pdf_worker.cpp`).
   - **Kindle 4 (`armv7l`, 256 MB RAM):** cliente C99 puro (`kindle/lumbre_kindle.c`, `kindle/lumbre_kindle_offline.c`).
   - **Tablet Android 11 (`SM-T330NU`):** cliente nativo (`android/src/ReaderActivity.java`).
   - **`web/`:** congelado como fallback/demo (NO borrar).
@@ -24,7 +24,10 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -v
 # Node (flujos web/helpers)
 node --test tests/flow.test.mjs
 
-# Nativo Qt6 (0 warnings de compilación y 0 warnings QML; también actualiza lux.desktop)
+# Lux oficial en Blood (0 warnings / 0 lint findings; también actualiza lux.desktop y ~/.local/bin/lux{,-server})
+./lux/bin/build
+
+# Nativo Qt6 (0 warnings de compilación y 0 warnings QML)
 ./native/bin/build && ./native/bin/test
 
 # QA visual aislado (13 capturas PNG)
@@ -71,10 +74,27 @@ Otros scripts útiles:
 - **Modo Vim:** `NORMAL` / `VISUAL` / `:COMANDO` con indicador inferior (se oculta el pill `NORMAL`/`VISUAL` cuando el banner compacto de `VISUAL` está visible). `scrollWithPageTurn(deltaY)` aplica cooldown de `260 ms` y `pendingScrollToBottom` al retroceder.
 - **Modo foco (`Z`):** barras superior/scrubber, inferior y panel derecho se ocultan y reaparecen por hover en sensores de borde (`14–16 px`) con delay de cierre de `350 ms`.
 - **Voz online pasiva:** en `Controller::pumpNarration()`, no llamar a `setError(...)` en fallos `cloud` de prefetch si `m_mode != "reading"`.
+- **Voz local / Wake word (`voice.py` y `setup.sh`):** `WAKE_GRAMMAR` solo se pasa a `KaldiRecognizer` dentro de `WakeSession` (nunca en `transcribe()` ni `transcribe_pcm()`), y únicamente debe incluir palabras presentes en el vocabulario de `vosk-model-small-es-0.42` (evitar voseo con tilde como `esperá`/`pará`). `setup.sh` debe preservar `.venv` existente (Python 3.12 creado por `uv` desde `./native/bin/setup-voice`) y usar `uv pip install` cuando `uv` esté disponible. Ver `docs/voz-y-wake-word.md`.
 - **Modelos CLI locales (`app.py`):** `_detect_local_cli_models()` ejecuta `agy models`, limpia ANSI y frames `\r` de spinner y cachea con TTL de 60 s.
 - **Agente:** respuestas y tarjetas con `source === "agent"` muestran `native/src/icons/robot.svg`.
 
-## 6. Convenciones de Git y pruebas
+## 6. Invariantes y trampas resueltas de Lux en Blood (`lux/`)
+- **Sandbox de `package.blood`:** `blood` rechaza rutas absolutas en `include_dirs` y flags `-isystem` en `c_flags`. Usar siempre headers estándar en `/usr/include/` (`<cairo/cairo.h>`, `<mupdf/fitz.h>`, `<sqlite3.h>`, `<wayland-client.h>`, `<wayland-cursor.h>`, `<X11/Xlib.h>`) con `c_flags` vacíos.
+- **Cálculo de dimensiones en `mupdf_shim.c`:** `compute_scaled_size()` DEBE usar exactamente `fz_round_rect(fz_transform_rect(bounds, ctm))` (idéntico a `render_page_with_ctx()`). Usar `(int32_t)(bw * scale + 0.5f)` genera un desfasaje de 1 px que hace que `render_page_with_ctx()` devuelva `-5` (`out_cap < need`), dejando el viewport en blanco durante resizes y evitando el primer `wl_surface_attach` / `commit` en Wayland.
+- **Wayland nativo (`wayland_shim.c`) + fallback X11 (`x11_shim.c`):**
+  - Se selecciona Wayland automáticamente cuando `WAYLAND_DISPLAY` está definido, salvo `LUX_BACKEND=x11`.
+  - `main.blood` debe llamar a `X11Win.get_size` antes del primer `load_page_bgra` para que el frame 1 nazca ajustado y centrado al tamaño real asignado por el compositor (p. ej. Hyprland con `scale: 1.25`).
+  - En `wayland_shim.c`: coalescer eventos consecutivos `ev == 2` para animaciones fluidas, mantener `xdg_toplevel_set_app_id("lux")` y `StartupWMClass=lux`, cargar cursor `left_ptr` vía `wayland-cursor` y mantener paridad total de atajos e histéresis de hover (`48 px` / `+20 px`).
+  - En `x11_shim.c`: **nunca** mutar `x->win_w`/`x->win_h` silenciosamente en `MotionNotify` sin devolver `ev == 2` (si no, `ConfigureNotify` posterior se descarta y la página queda anclada arriba a la izquierda); verificar `XGetGeometry` también en `Expose`, y cerrar `present_focus` con `XSync(x->dpy, False)` en lugar de solo `XFlush` para evitar frames vacíos en XWayland.
+  - En `main.blood` (`ev == 2`): actualizar `cur_idx` solo si `load_page_bgra` devuelve `>= 0`.
+- **Bajo consumo de RAM y FTS5 en 4 hilos (`mupdf_shim.c`):** mantener límites de store de MuPDF (`8 MB` principal / `4 MB` worker), **NUNCA** llamar a `fz_empty_store(ctx)` por página dentro de `fts_index_worker` (vacía la caché de fuentes y degrada el indexado de `571 ms` a `~7 s` en `ISLP.pdf`), y silenciar warnings no críticos de MuPDF salvo `LUX_DEBUG=1`.
+- **Audio temporal seguro en `http_shim.c`:** usar `mkstemp` (`0600`) bajo `${XDG_RUNTIME_DIR}` (fallback `/tmp`) en lugar de una ruta fija en `/tmp/`, borrar el archivo en `lux_http_stop_audio()` y ejecutar `ffplay`/`paplay`/`aplay` con `execlp` (sin shell).
+- **Release, CLI e higiene de privacidad:**
+  - `lux` soporta `--version`/`-V`, `--help`/`-h` y `--bench`; `lux/bin/install-desktop` usa `Keywords=pdf;epub;libro;lector;estudio;` (sin warnings de `desktop-file-validate`).
+  - `./packaging/make-release.sh` genera `dist/lux-vX.Y.Z-linux-x86_64.tar.gz` y `dist/SHA256SUMS`; sincronizar siempre `sha256sums` en `packaging/PKGBUILD`.
+  - Antes de publicar reportes en `landing-export/`, sanitizar rutas locales (`/home/<user>/...`) y nombres crudos de archivos descargados. Mantener `dist/` y `lux/build/` ignorados en `.gitignore`.
+
+## 7. Convenciones de Git y pruebas
 - Commits atómicos en español con prefijo (`feat(...)`, `fix(...)`).
 - No hacer `git push` salvo que el usuario lo pida explícitamente.
 - No commitear capturas temporales (`scratch/`) ni `.venv/`.

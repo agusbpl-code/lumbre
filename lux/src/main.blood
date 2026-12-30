@@ -1,0 +1,1136 @@
+namespace lux
+
+extern service MuPdf {
+    fn open(path: std.ffi.CStr, mut out_pages: i32) -> Option<std.ffi.MutPtr<u8>> = "lux_mupdf_open"
+    fn close(handle: std.ffi.MutPtr<u8>) = "lux_mupdf_close"
+    fn page_dims(handle: std.ffi.MutPtr<u8>, page: i32, target_h: i32, mut out_w: i32, mut out_h: i32) -> i32 = "lux_mupdf_page_dims"
+    fn render_bgra(
+        handle: std.ffi.MutPtr<u8>,
+        page: i32,
+        target_h: i32,
+        autocrop: i32,
+        theme: i32,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+        mut out_w: i32,
+        mut out_h: i32,
+        @ptr mut out_crop4: [f32],
+    ) -> i32 = "lux_mupdf_render_bgra"
+    fn render_spread_bgra(
+        handle: std.ffi.MutPtr<u8>,
+        page: i32,
+        target_h: i32,
+        autocrop: i32,
+        theme: i32,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+        mut out_w: i32,
+        mut out_h: i32,
+    ) -> i32 = "lux_mupdf_render_spread_bgra"
+    fn get_toc(handle: std.ffi.MutPtr<u8>, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_get_toc"
+    fn extract_page_text(handle: std.ffi.MutPtr<u8>, page: i32, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_mupdf_extract_page_text"
+    fn search_page_rects(handle: std.ffi.MutPtr<u8>, page: i32, needle: std.ffi.CStr, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_mupdf_search_page_rects"
+    fn prefetch(handle: std.ffi.MutPtr<u8>, page: i32, target_h: i32, autocrop: i32, theme: i32) = "lux_mupdf_prefetch"
+    fn take_prefetched(
+        handle: std.ffi.MutPtr<u8>,
+        page: i32,
+        target_h: i32,
+        autocrop: i32,
+        theme: i32,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+        mut out_w: i32,
+        mut out_h: i32,
+        @ptr mut out_crop4: [f32],
+    ) -> i32 = "lux_mupdf_take_prefetched"
+    fn index_book_fts_parallel(mupdf_handle: std.ffi.MutPtr<u8>, db_handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, num_threads: i32) -> i32 = "lux_mupdf_index_book_fts_parallel"
+}
+
+extern service LuxDb {
+    fn open(db_path: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "lux_db_open"
+    fn close(handle: std.ffi.MutPtr<u8>) = "lux_db_close"
+    fn has_index(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr) -> i32 = "lux_db_has_index"
+    fn search_fts(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, query: std.ffi.CStr, @ptr mut out_pages: [i32], max_hits: i32) -> i32 = "lux_db_search_fts"
+    fn load_page_annotations(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, page: i32, @ptr mut out_rects: [f32], max_rects: i32) -> i32 = "lux_db_load_page_annotations"
+    fn save_highlight(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, page: i32, x0: f32, y0: f32, x1: f32, y1: f32, quote: std.ffi.CStr, note: std.ffi.CStr, color: std.ffi.CStr) -> i32 = "lux_db_save_highlight"
+    fn count_book_annotations(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr) -> i32 = "lux_db_count_book_annotations"
+    fn find_book_by_source(handle: std.ffi.MutPtr<u8>, path: std.ffi.CStr, @ptr mut out_id: [u8], out_cap: std.ffi.CSize, mut out_page: i32) -> i32 = "lux_db_find_book_by_source"
+    fn save_progress(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, page: i32) -> i32 = "lux_db_save_progress"
+    fn list_books(handle: std.ffi.MutPtr<u8>, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_db_list_books"
+    fn list_book_notes(handle: std.ffi.MutPtr<u8>, book_id: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_db_list_book_notes"
+}
+
+extern service LuxHttp {
+    fn default_port() -> i32 = "lux_http_default_port"
+    fn ping(host: std.ffi.CStr, port: i32, timeout_ms: i32) -> i32 = "lux_http_ping"
+    fn ask(host: std.ffi.CStr, port: i32, book_id: std.ffi.CStr, page: i32, prompt: std.ffi.CStr, @ptr mut out_utf8: [u8], out_cap: std.ffi.CSize) -> i32 = "lux_http_ask"
+    fn speak_text(host: std.ffi.CStr, port: i32, text: std.ffi.CStr) -> i32 = "lux_http_speak_text"
+    fn stop_audio() = "lux_http_stop_audio"
+    fn is_playing() -> i32 = "lux_http_is_playing"
+}
+
+extern service LuxWl {
+    fn available() -> i32 = "lux_wl_available"
+}
+
+extern service X11Win {
+    fn open(w: i32, h: i32, title: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "lux_x11_open"
+    fn close(handle: std.ffi.MutPtr<u8>) = "lux_x11_close"
+    fn set_title(handle: std.ffi.MutPtr<u8>, title: std.ffi.CStr) = "lux_x11_set_title"
+    fn set_text_mode(handle: std.ffi.MutPtr<u8>, enabled: i32) = "lux_x11_set_text_mode"
+    fn get_size(handle: std.ffi.MutPtr<u8>, mut out_w: i32, mut out_h: i32) = "lux_x11_get_size"
+    fn set_overlay(
+        handle: std.ffi.MutPtr<u8>,
+        sidebar_open: i32,
+        sidebar_tab: i32,
+        sidebar_title: std.ffi.CStr,
+        sidebar_lines: std.ffi.CStr,
+        modal_mode: i32,
+        modal_title: std.ffi.CStr,
+        modal_lines: std.ffi.CStr,
+        is_playing: i32,
+        spread_mode: i32,
+    ) = "lux_x11_set_overlay"
+    fn present_focus(
+        handle: std.ffi.MutPtr<u8>,
+        @ptr bgra: [u8],
+        img_w: i32,
+        img_h: i32,
+        @ptr crop4: [f32],
+        theme: i32,
+        progress_permille: i32,
+        show_top: i32,
+        top_text: std.ffi.CStr,
+        show_bottom: i32,
+        bottom_text: std.ffi.CStr,
+        toast_text: std.ffi.CStr,
+        @ptr hl_rects: Option<[f32]>,
+        hl_count: i32,
+        @ptr ann_rects: Option<[f32]>,
+        ann_count: i32,
+    ) -> i32 = "lux_x11_present_focus"
+    fn poll_event(handle: std.ffi.MutPtr<u8>, mut out_a: i32, mut out_b: i32, mut out_c: i32, mut out_d: i32) -> i32 = "lux_x11_poll_event"
+}
+
+struct CachedPage {
+    page: i32
+    target_h: i32
+    autocrop: i32
+    theme: i32
+    spread: i32
+    w: i32
+    h: i32
+    crop4: Vec<f32>
+    pixels: Vec<u8>
+}
+
+fn parse_page_arg(s: str, max_page: i32) -> i32 {
+    if s.is_empty() {
+        return 1i32
+    }
+    let val: i32 = 0i32
+    let bytes = s.len()
+    let i: u64 = 0u64
+    while (i < bytes) {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 1i32
+        }
+        val = val * 10i32 + (b - 48u8).to_i32()
+        i += 1u64
+    }
+    if val < 1i32 { return 1i32 }
+    if val > max_page { return max_page }
+    val
+}
+
+fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return path.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+fn theme_name(theme: i32) -> str {
+    if theme == 1i32 { return "Sepia" }
+    if theme == 2i32 { return "Noche" }
+    "Oscuro"
+}
+
+fn resolve_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LECTOR_DATA") is .Some(data) {
+        if !data.is_empty() {
+            return "$data/library.sqlite3"
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "$home/.local/share/lector-omarchy/library.sqlite3"
+        }
+    }
+    "/tmp/lux_blood_fts.sqlite3"
+}
+
+fn load_page_bgra(
+    doc: std.ffi.MutPtr<u8>,
+    page: i32,
+    target_h: i32,
+    autocrop: i32,
+    theme: i32,
+    spread: i32,
+    mut cache: Vec<CachedPage>,
+) -> i64 needs { MuPdf } {
+    if cache.len() > 0u64 {
+        let c = cache[0u64]
+        if c.page == page && c.target_h == target_h && c.autocrop == autocrop && c.theme == theme && c.spread == spread {
+            return 0i64
+        }
+    }
+
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let crop4: Vec<f32> = Vec.filled(4u64, 0.0)
+    crop4[2u64] = 1.0
+    crop4[3u64] = 1.0
+
+    let buf: Vec<u8> = []
+    let written: i32 = 0i32
+
+    if spread != 0i32 {
+        let cap_u: u64 = 16777216u64 // 16 MB max spread buffer (allocated only while spread is on)
+        buf = Vec.filled(cap_u, 0u8)
+        written = MuPdf.render_spread_bgra(
+            doc,
+            page,
+            target_h,
+            autocrop,
+            theme,
+            mut buf.slice_mut(0u64, cap_u),
+            std.ffi.CSize.from_u64(cap_u),
+            mut w,
+            mut h,
+        )
+    } else {
+        let need = MuPdf.page_dims(doc, page, target_h, mut w, mut h)
+        if need <= 0i32 {
+            return -1i64
+        }
+        let need_u = need.to_u64()
+        buf = Vec.filled(need_u, 0u8)
+        written = MuPdf.take_prefetched(
+            doc,
+            page,
+            target_h,
+            autocrop,
+            theme,
+            mut buf.slice_mut(0u64, need_u),
+            std.ffi.CSize.from_u64(need_u),
+            mut w,
+            mut h,
+            mut crop4.view_of_mut(),
+        )
+        if written <= 0i32 {
+            written = MuPdf.render_bgra(
+                doc,
+                page,
+                target_h,
+                autocrop,
+                theme,
+                mut buf.slice_mut(0u64, need_u),
+                std.ffi.CSize.from_u64(need_u),
+                mut w,
+                mut h,
+                mut crop4.view_of_mut(),
+            )
+        }
+    }
+
+    if written <= 0i32 {
+        return -1i64
+    }
+
+    if cache.len() >= 1u64 {
+        let _ = cache.remove(0u64) catch { std.NotFound { .. } => return -1i64 }
+    }
+    cache.push(CachedPage { page, target_h, autocrop, theme, spread, w, h, crop4: move crop4, pixels: move buf })
+    0i64
+}
+
+fn read_toc_text(doc: std.ffi.MutPtr<u8>) -> str needs { MuPdf } {
+    let cap: u64 = 16384u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let n = MuPdf.get_toc(doc, mut buf.view_of_mut(), std.ffi.CSize.from_u64(cap))
+    if n <= 0i32 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf.view_range(0u64, n.to_u64())) catch { std.Malformed { .. } => return "" }
+}
+
+fn read_notes_text(db_opt: Option<std.ffi.MutPtr<u8>>, book_id: str) -> str needs { LuxDb, std.mem.Arena } {
+    if db_opt is .Some(db) {
+        let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => return "" }
+        let cap: u64 = 16384u64
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let n = LuxDb.list_book_notes(db, cbook, mut buf.view_of_mut(), std.ffi.CSize.from_u64(cap))
+        if n > 0i32 {
+            return std.text.from_utf8_slice(buf.view_range(0u64, n.to_u64())) catch { std.Malformed { .. } => return "" }
+        }
+    }
+    ""
+}
+
+fn load_library_entries(db_opt: Option<std.ffi.MutPtr<u8>>) -> (str, Vec<str>) needs { LuxDb } {
+    let paths: Vec<str> = []
+    if db_opt is .Some(db) {
+        let cap: u64 = 16384u64
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let n = LuxDb.list_books(db, mut buf.view_of_mut(), std.ffi.CSize.from_u64(cap))
+        if n > 0i32 {
+            let raw = std.text.from_utf8_slice(buf.view_range(0u64, n.to_u64())) catch { std.Malformed { .. } => return ("", move paths) }
+            let formatted = ""
+            let rows = raw.split("\n")
+            let idx: i32 = 0i32
+            let i: u64 = 0u64
+            while (i < rows.len()) {
+                let row = rows[i]
+                if !row.is_empty() {
+                    let cols = row.split("\t")
+                    if cols.len() >= 3u64 {
+                        let src = cols[1u64].clone()
+                        let pg = cols[2u64].clone()
+                        let title = basename(src)
+                        paths.push(src)
+                        formatted.push("$idx\t$title\t$pg\n")
+                        idx += 1i32
+                    }
+                }
+                i += 1u64
+            }
+            return (formatted, move paths)
+        }
+    }
+    ("", move paths)
+}
+
+fn ensure_fts_index(
+    doc: std.ffi.MutPtr<u8>,
+    db: std.ffi.MutPtr<u8>,
+    book_id: std.ffi.CStr,
+) -> bool needs { MuPdf, LuxDb } {
+    if LuxDb.has_index(db, book_id) != 0i32 {
+        return true
+    }
+    MuPdf.index_book_fts_parallel(doc, db, book_id, 4i32) >= 0i32
+}
+
+fn ensure_db(mut db_opt: Option<std.ffi.MutPtr<u8>>, db_path: str) -> Option<std.ffi.MutPtr<u8>> needs { LuxDb, std.mem.Arena } {
+    if db_opt is .Some(d) {
+        return .Some(d)
+    }
+    let cdb = std.ffi.CStr.from_str(db_path) catch { std.Malformed { .. } => return .None }
+    let opened = LuxDb.open(cdb)
+    db_opt = opened
+    opened
+}
+
+fn lookup_book_id(db_opt: Option<std.ffi.MutPtr<u8>>, pdf_path: str, fallback: str) -> str needs { LuxDb, std.mem.Arena } {
+    if db_opt is .Some(db) {
+        let cp = std.ffi.CStr.from_str(pdf_path) catch { std.Malformed { .. } => return fallback.clone() }
+        let id_buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let saved_pg: i32 = 1i32
+        if LuxDb.find_book_by_source(db, cp, mut id_buf.view_of_mut(), std.ffi.CSize.from_u64(128u64), mut saved_pg) != 0i32 {
+            // Find NUL terminator
+            let len: u64 = 0u64
+            while (len < id_buf.len() && id_buf[len] != 0u8) {
+                len += 1u64
+            }
+            if len > 0u64 {
+                return std.text.from_utf8_slice(id_buf.view_range(0u64, len)) catch { std.Malformed { .. } => return fallback.clone() }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+fn update_title(win: std.ffi.MutPtr<u8>, short_name: str, page: i32, total_pages: i32) needs { X11Win, std.mem.Arena } {
+    let t = "$short_name — $page/$total_pages · Lux"
+    let ct = std.ffi.CStr.from_str(t) catch { std.Malformed { .. } => return }
+    X11Win.set_title(win, ct)
+}
+
+fn build_top_pill(short_name: str, page: i32, total_pages: i32, zoom_pct: i32, autocrop: i32, theme: i32, ann_total: i32) -> str {
+    let pct = if total_pages > 0i32 { (page * 100i32) / total_pages } else { 0i32 }
+    let crop_tag = if autocrop != 0i32 { "  |  Crop" } else { "" }
+    let ann_tag = if ann_total > 0i32 { "  |  $ann_total nota(s)" } else { "" }
+    let th = theme_name(theme)
+    "$short_name  |  $page / $total_pages  |  $pct%  |  $zoom_pct%  |  $th$crop_tag$ann_tag"
+}
+
+fn build_bottom_pill(
+    input_mode: i32,
+    input_buf: str,
+    search_term: str,
+    hit_count: i32,
+    hit_idx: i32,
+) -> str {
+    if input_mode == 1i32 {
+        return "/ $input_buf"
+    }
+    if input_mode == 2i32 {
+        return ": $input_buf"
+    }
+    if input_mode == 3i32 {
+        return "Lux AI: $input_buf"
+    }
+    if !search_term.is_empty() {
+        if hit_count > 0i32 {
+            return "'$search_term' ${hit_idx + 1i32}/$hit_count (n/N)  |  / buscar  :ir  a AI  t tema  c crop  Z foco"
+        }
+        return "'$search_term' 0 hits  |  / buscar  :ir  a AI  t tema  c crop  Z foco"
+    }
+    "/ buscar  |  :ir  |  a AI  |  t tema  |  c crop  |  Z foco"
+}
+
+fn reload_page_annotations(
+    db_opt: Option<std.ffi.MutPtr<u8>>,
+    book_id: str,
+    page: i32,
+    mut ann_rects: Vec<f32>,
+) -> i32 needs { LuxDb, std.mem.Arena } {
+    if db_opt is .Some(db) {
+        let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => return 0i32 }
+        return LuxDb.load_page_annotations(db, cbook, page, mut ann_rects.view_of_mut(), 64i32)
+    }
+    0i32
+}
+
+fn present_current(
+    win: std.ffi.MutPtr<u8>,
+    doc: std.ffi.MutPtr<u8>,
+    cache: Vec<CachedPage>,
+    cur_idx: i64,
+    page: i32,
+    total_pages: i32,
+    theme: i32,
+    show_top: i32,
+    top_text: str,
+    show_bottom: i32,
+    bottom_text: str,
+    toast_text: str,
+    search_term: str,
+    ann_rects: Vec<f32>,
+    ann_count: i32,
+    spread_mode: i32,
+) needs { X11Win, MuPdf, std.mem.Arena } {
+    if cur_idx < 0i64 {
+        return
+    }
+    let c = cache[cur_idx.to_u64()]
+    let permille = if total_pages > 0i32 { (page * 1000i32) / total_pages } else { 0i32 }
+    let ctop = std.ffi.CStr.from_str(top_text) catch { std.Malformed { .. } => c"" }
+    let cbot = std.ffi.CStr.from_str(bottom_text) catch { std.Malformed { .. } => c"" }
+    let ctoast = std.ffi.CStr.from_str(toast_text) catch { std.Malformed { .. } => c"" }
+
+    let hl_count: i32 = 0i32
+    let hl_rects: Vec<f32> = Vec.filled(256u64, 0.0)
+    if spread_mode == 0i32 && !search_term.is_empty() {
+        let needle = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
+        hl_count = MuPdf.search_page_rects(doc, page, needle, mut hl_rects.view_of_mut(), 64i32)
+    }
+
+    let hl_opt: Option<[f32]> = if hl_count > 0i32 { .Some(hl_rects.view_of()) } else { .None }
+    let ann_opt: Option<[f32]> = if spread_mode == 0i32 && ann_count > 0i32 { .Some(ann_rects.view_of()) } else { .None }
+
+    let _ = X11Win.present_focus(
+        win,
+        c.pixels.view_of(),
+        c.w,
+        c.h,
+        c.crop4.view_of(),
+        theme,
+        permille,
+        show_top,
+        ctop,
+        show_bottom,
+        cbot,
+        ctoast,
+        hl_opt,
+        hl_count,
+        ann_opt,
+        if spread_mode == 0i32 { ann_count } else { 0i32 },
+    )
+}
+
+fn push_overlay(
+    win: std.ffi.MutPtr<u8>,
+    sidebar_open: i32,
+    sidebar_tab: i32,
+    toc_text: str,
+    notes_text: str,
+    agent_text: str,
+    modal_mode: i32,
+    lib_text: str,
+    spread_mode: i32,
+) needs { X11Win, LuxHttp, std.mem.Arena } {
+    let sb_title = if sidebar_tab == 0i32 { "Índice" } else if sidebar_tab == 1i32 { "Notas" } else { "Agente Lux" }
+    let sb_lines = if sidebar_tab == 0i32 { toc_text } else if sidebar_tab == 1i32 { notes_text } else { agent_text }
+    let m_title = if modal_mode == 1i32 { "Biblioteca" } else if modal_mode == 2i32 { "Atajos de teclado" } else { "" }
+    let m_lines = if modal_mode == 1i32 { lib_text } else { "" }
+
+    let cst = std.ffi.CStr.from_str(sb_title) catch { std.Malformed { .. } => c"" }
+    let csl = std.ffi.CStr.from_str(sb_lines) catch { std.Malformed { .. } => c"" }
+    let cmt = std.ffi.CStr.from_str(m_title) catch { std.Malformed { .. } => c"" }
+    let cml = std.ffi.CStr.from_str(m_lines) catch { std.Malformed { .. } => c"" }
+    let playing = LuxHttp.is_playing()
+    X11Win.set_overlay(win, sidebar_open, sidebar_tab, cst, csl, modal_mode, cmt, cml, playing, spread_mode)
+}
+
+fn median_f64(mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+fn run_bench_mode(args: Vec<str>) -> u8 needs { MuPdf, LuxDb, LuxWl, std.mem.Arena, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        return 1u8
+    }
+    let pdf_path = args[1].clone()
+    let far_page_arg = if args.len() >= 3u64 { args[2].clone() } else { "300" }
+    let freq_term = if args.len() >= 4u64 { args[3].clone() } else { "regression" }
+    let end_term = if args.len() >= 5u64 { args[4].clone() } else { "Bonferroni" }
+
+    let cpath = std.ffi.CStr.from_str(pdf_path) catch { std.Malformed { .. } => return 1u8 }
+    let total_pages: i32 = 0i32
+    let .Some(doc) = MuPdf.open(cpath, mut total_pages) else {
+        return 2u8
+    }
+    defer MuPdf.close(doc)
+
+    let far_page = parse_page_arg(far_page_arg, total_pages)
+    let scale_h: i32 = 1500i32
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let need = MuPdf.page_dims(doc, far_page, scale_h, mut w, mut h)
+    if need <= 0i32 { return 2u8 }
+    let need_u = need.to_u64()
+    let _buf: Vec<u8> = Vec.filled(need_u, 0u8)
+    let crop4: Vec<f32> = Vec.filled(4u64, 0.0)
+
+    let bench_pages: Vec<i32> = [10i32, 120i32, 240i32, 360i32, 480i32]
+    let render_samples: Vec<f64> = []
+    let bi: u64 = 0u64
+    while (bi < bench_pages.len()) {
+        let bp = bench_pages[bi]
+        if bp <= total_pages {
+            let bw: i32 = 0i32
+            let bh: i32 = 0i32
+            let bneed = MuPdf.page_dims(doc, bp, scale_h, mut bw, mut bh)
+            if bneed > 0i32 {
+                let bneed_u = bneed.to_u64()
+                let bbuf: Vec<u8> = Vec.filled(bneed_u, 0u8)
+                let t0 = std.perf.now_ns()
+                let _ = MuPdf.render_bgra(doc, bp, scale_h, 0i32, 0i32, mut bbuf.slice_mut(0u64, bneed_u), std.ffi.CSize.from_u64(bneed_u), mut bw, mut bh, mut crop4.view_of_mut())
+                let t1 = std.perf.now_ns()
+                render_samples.push((t1 - t0).to_f64() / 1000000.0)
+            }
+        }
+        bi += 1u64
+    }
+    let render_p50 = median_f64(mut render_samples)
+
+    let db_path = "/tmp/lux_blood_bench.sqlite3"
+    let cdb = std.ffi.CStr.from_str(db_path) catch { std.Malformed { .. } => return 2u8 }
+    let .Some(db) = LuxDb.open(cdb) else { return 2u8 }
+    defer LuxDb.close(db)
+    let cbook = std.ffi.CStr.from_str(basename(pdf_path)) catch { std.Malformed { .. } => return 2u8 }
+
+    let t_idx0 = std.perf.now_ns()
+    let _ = ensure_fts_index(doc, db, cbook)
+    let t_idx1 = std.perf.now_ns()
+    let index_ms = (t_idx1 - t_idx0).to_f64() / 1000000.0
+
+    let out_pages: Vec<i32> = Vec.filled(256u64, 0i32)
+    let cf = std.ffi.CStr.from_str(freq_term) catch { std.Malformed { .. } => return 2u8 }
+    let ce = std.ffi.CStr.from_str(end_term) catch { std.Malformed { .. } => return 2u8 }
+
+    let fq_samples: Vec<f64> = []
+    let fq_hits: i32 = 0i32
+    let q: i32 = 0i32
+    while (q < 20i32) {
+        let t0 = std.perf.now_ns()
+        fq_hits = LuxDb.search_fts(db, cbook, cf, mut out_pages.view_of_mut(), 256i32)
+        let t1 = std.perf.now_ns()
+        fq_samples.push((t1 - t0).to_f64() / 1000000.0)
+        q += 1i32
+    }
+    let fq_p50 = median_f64(mut fq_samples)
+
+    let eq_samples: Vec<f64> = []
+    let eq_hits: i32 = 0i32
+    q = 0i32
+    while (q < 20i32) {
+        let t0 = std.perf.now_ns()
+        eq_hits = LuxDb.search_fts(db, cbook, ce, mut out_pages.view_of_mut(), 256i32)
+        let t1 = std.perf.now_ns()
+        eq_samples.push((t1 - t0).to_f64() / 1000000.0)
+        q += 1i32
+    }
+    let eq_p50 = median_f64(mut eq_samples)
+
+    let wl_avail = LuxWl.available()
+    let line = "{\"pages\":$total_pages,\"far_page\":$far_page,\"wl_available\":$wl_avail,\"render_cold_p50_ms\":$render_p50,\"fts5_init_4t_ms\":$index_ms,\"freq_term\":\"$freq_term\",\"freq_p50_ms\":$fq_p50,\"freq_hits\":$fq_hits,\"end_term\":\"$end_term\",\"end_p50_ms\":$eq_p50,\"end_hits\":$eq_hits}\n"
+    let _ = std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 2u8 }
+    0u8
+}
+
+fn find_most_recent_book(db_path: str) -> Option<str> needs { LuxDb, std.mem.Arena } {
+    let cdb = std.ffi.CStr.from_str(db_path) catch { std.Malformed { .. } => return .None }
+    if LuxDb.open(cdb) is .Some(db) {
+        let (_, paths) = load_library_entries(.Some(db))
+        let out: Option<str> = if !paths.is_empty() { .Some(paths[0u64].clone()) } else { .None }
+        LuxDb.close(db)
+        return out
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    if !args.is_empty() && (args[0] == "--version" || args[0] == "-V") {
+        return provide { std.sys.Host } {
+            let _ = std.sys.Stdio.write_out("lux 0.1.0 (Blood + MuPDF + Cairo + FTS5 + Wayland/X11)\n") catch { std.sys.IoError { .. } => return 1u8 }
+            0u8
+        }
+    }
+    if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
+        let usage = "usage: lux [file.pdf|epub] [page]\n       lux --bench <file.pdf> [far_page] [freq_term] [end_term]\n\noptions:\n  --help, -h     show this help and exit\n  --version, -V  show version and exit\n\nenvironment:\n  LUX_BACKEND=x11     force X11 backend instead of Wayland\n  LUX_DEBUG=1         enable debug logging\n  LECTOR_SERVER_PORT  port for optional lux-server integration\n"
+        return provide { std.sys.Host } {
+            let _ = std.sys.Stdio.write_out(usage) catch { std.sys.IoError { .. } => return 1u8 }
+            0u8
+        }
+    }
+    if !args.is_empty() && args[0] == "--bench" {
+        return provide { std.sys.Host } {
+            provide { MuPdf } {
+                provide { LuxDb } {
+                    provide { LuxWl } {
+                        provide { std.mem.Arena } {
+                            run_bench_mode(args)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let db_path = provide { std.sys.Host } { resolve_db_path() }
+    let pdf_path = ""
+    let start_page_override: i32 = 0i32
+    if args.is_empty() {
+        // 0-argument launcher mode: open the most recent book from shared library.sqlite3.
+        let recent_opt: Option<str> = provide { LuxDb } {
+            provide { std.mem.Arena } {
+                find_most_recent_book(db_path)
+            }
+        }
+        if recent_opt is .Some(p) {
+            pdf_path = p
+        } else {
+            provide { std.sys.Host } {
+                let _ = std.sys.Stdio.write_err_bytes("usage: lux <file.pdf|epub> [page] | lux --bench <file.pdf> [far_page] [freq_term] [end_term]\n") catch { std.sys.IoError { .. } => return 1u8 }
+            }
+            return 1u8
+        }
+    } else {
+        pdf_path = args[0].clone()
+        if args.len() >= 2u64 {
+            start_page_override = parse_page_arg(args[1], 999999i32)
+        }
+    }
+    let short_name = basename(pdf_path)
+
+    provide { MuPdf } {
+        provide { LuxDb } {
+            provide { LuxHttp } {
+                provide { X11Win } {
+                    provide { std.mem.Arena } {
+                        let srv_port = LuxHttp.default_port()
+                        let cpath = std.ffi.CStr.from_str(pdf_path) catch { std.Malformed { .. } => return 1u8 }
+                        let total_pages: i32 = 0i32
+                        let .Some(doc) = MuPdf.open(cpath, mut total_pages) else {
+                            return 2u8
+                        }
+                        if total_pages < 1i32 {
+                            MuPdf.close(doc)
+                            return 2u8
+                        }
+
+                        let page: i32 = if start_page_override >= 1i32 {
+                            if start_page_override > total_pages { total_pages } else { start_page_override }
+                        } else {
+                            1i32
+                        }
+                        let base_h: i32 = 660i32
+                        let zoom_pct: i32 = 100i32
+                        let autocrop: i32 = 0i32
+                        let spread_mode: i32 = 0i32
+                        let theme: i32 = 0i32
+                        let render_h: i32 = base_h
+                        let init_w: i32 = 1020i32
+                        let init_h: i32 = 776i32
+
+                        let pw: i32 = 0i32
+                        let ph: i32 = 0i32
+                        if MuPdf.page_dims(doc, page, base_h, mut pw, mut ph) > 0i32 {
+                            init_w = if pw + 180i32 > 960i32 { pw + 180i32 } else { 960i32 }
+                            init_h = ph + 116i32
+                        }
+
+                        let title0 = "$short_name — $page/$total_pages · Lux"
+                        let ctitle0 = std.ffi.CStr.from_str(title0) catch { std.Malformed { .. } => { MuPdf.close(doc); return 2u8 } }
+                        let .Some(win) = X11Win.open(init_w, init_h, ctitle0) else {
+                            MuPdf.close(doc)
+                            return 2u8
+                        }
+                        defer X11Win.close(win)
+                        defer LuxHttp.stop_audio()
+
+                        let win_w: i32 = init_w
+                        let win_h: i32 = init_h
+                        X11Win.get_size(win, mut win_w, mut win_h)
+                        if win_w > 64i32 && win_h > 64i32 {
+                            let avail_w = win_w - 48i32
+                            let avail_h = win_h - 24i32
+                            if avail_w > 64i32 && avail_h > 64i32 {
+                                let fit_h = avail_h
+                                let fw: i32 = 0i32
+                                let fh: i32 = 0i32
+                                if MuPdf.page_dims(doc, page, fit_h, mut fw, mut fh) > 0i32 {
+                                    if fw > avail_w && fw > 0i32 {
+                                        fit_h = (fit_h * avail_w) / fw
+                                    }
+                                }
+                                if fit_h > 64i32 {
+                                    base_h = fit_h
+                                    render_h = (base_h * zoom_pct) / 100i32
+                                }
+                            }
+                        }
+
+                        let db_opt: Option<std.ffi.MutPtr<u8>> = .None
+                        let book_id = short_name.clone()
+
+                        let cache: Vec<CachedPage> = []
+                        let cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+
+                        let bars_pinned: i32 = 0i32 // Instant Focus Mode launch (0 ms Fontconfig)!
+                        let hover_top: i32 = 0i32
+                        let hover_bottom: i32 = 0i32
+                        let sidebar_open: i32 = 0i32
+                        let sidebar_tab: i32 = 0i32 // 0=Índice, 1=Notas, 2=Agente
+                        let modal_mode: i32 = 0i32   // 0=none, 1=library, 2=help
+                        let toc_loaded: i32 = 0i32
+                        let toc_text = ""
+                        let notes_text = ""
+                        let agent_text = "Presioná 'a' o escribí en la barra inferior para consultar a lux-server."
+                        let lib_text = ""
+                        let lib_paths: Vec<str> = []
+
+                        let input_mode: i32 = 0i32 // 0=normal, 1=search(/), 2=goto(:), 3=ask(a)
+                        let input_buf = ""
+                        let search_term = ""
+                        let toast_text = ""
+                        let hit_pages: Vec<i32> = Vec.filled(256u64, 0i32)
+                        let hit_count: i32 = 0i32
+                        let hit_idx: i32 = 0i32
+                        let ann_rects: Vec<f32> = Vec.filled(256u64, 0.0)
+                        let ann_count: i32 = 0i32
+                        let ann_total: i32 = 0i32
+                        let turned_once: i32 = 0i32
+
+                        let show_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
+                        let show_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 { 1i32 } else { 0i32 }
+                        let top_pill = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                        let bot_pill = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
+                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, show_top, top_pill, show_bot, bot_pill, toast_text, search_term, ann_rects, ann_count, spread_mode)
+
+                        let running = true
+                        while (running) {
+                            let a: i32 = 0i32
+                            let b: i32 = 0i32
+                            let c: i32 = 0i32
+                            let d: i32 = 0i32
+                            let ev = X11Win.poll_event(win, mut a, mut b, mut c, mut d)
+                            let need_present = false
+
+                            if ev == 4i32 {
+                                running = false
+                            } else if ev == 1i32 {
+                                need_present = true
+                            } else if ev == 2i32 {
+                                if a > 64i32 && b > 64i32 {
+                                    win_w = a
+                                    win_h = b
+                                    let side_pad = if sidebar_open != 0i32 { 280i32 } else { 0i32 }
+                                    let avail_w = win_w - side_pad - 48i32
+                                    let avail_h = win_h - (if bars_pinned != 0i32 { 116i32 } else { 24i32 })
+                                    if avail_h > 64i32 && avail_w > 64i32 {
+                                        let fit_h = avail_h
+                                        let fw: i32 = 0i32
+                                        let fh: i32 = 0i32
+                                        if MuPdf.page_dims(doc, page, fit_h, mut fw, mut fh) > 0i32 {
+                                            if spread_mode == 0i32 {
+                                                if fw > avail_w && fw > 0i32 {
+                                                    fit_h = (fit_h * avail_w) / fw
+                                                }
+                                            } else {
+                                                let spread_w = fw * 2i32 + 18i32
+                                                if spread_w > avail_w && spread_w > 0i32 {
+                                                    fit_h = (fit_h * avail_w) / spread_w
+                                                }
+                                            }
+                                        }
+                                        if fit_h > 64i32 && fit_h != base_h {
+                                            base_h = fit_h
+                                            render_h = (base_h * zoom_pct) / 100i32
+                                            let next_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                            if next_idx >= 0i64 {
+                                                cur_idx = next_idx
+                                            }
+                                        }
+                                    }
+                                    need_present = true
+                                }
+                            } else if ev == 7i32 {
+                                hover_top = a
+                                hover_bottom = b
+                                need_present = true
+                            } else if ev == 8i32 {
+                                // Clicked a TOC or Note row in the right Study Sidebar
+                                if a >= 1i32 && a <= total_pages {
+                                    page = a
+                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                    ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                    update_title(win, short_name, page, total_pages)
+                                    need_present = true
+                                }
+                            } else if ev == 9i32 {
+                                // Clicked a book row in the Library Modal
+                                let idx_u = a.to_u64()
+                                if idx_u < lib_paths.len() {
+                                    let target_path = lib_paths[idx_u].clone()
+                                    let ctp = std.ffi.CStr.from_str(target_path) catch { std.Malformed { .. } => c"" }
+                                    let new_pages: i32 = 0i32
+                                    if MuPdf.open(ctp, mut new_pages) is .Some(new_doc) {
+                                        if new_pages >= 1i32 {
+                                            MuPdf.close(doc)
+                                            doc = new_doc
+                                            pdf_path = target_path
+                                            short_name = basename(pdf_path)
+                                            book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                            total_pages = new_pages
+                                            page = 1i32
+                                            toc_loaded = 0i32
+                                            toc_text = ""
+                                            search_term = ""
+                                            hit_count = 0i32
+                                            cache.clear()
+                                            modal_mode = 0i32
+                                            cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                            ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                            if sidebar_open != 0i32 && sidebar_tab == 0i32 {
+                                                toc_text = read_toc_text(doc)
+                                                toc_loaded = 1i32
+                                            } else if sidebar_open != 0i32 && sidebar_tab == 1i32 {
+                                                notes_text = read_notes_text(db_opt, book_id)
+                                            }
+                                            update_title(win, short_name, page, total_pages)
+                                            toast_text = "Abierto: $short_name ($total_pages págs.)"
+                                            need_present = true
+                                        } else {
+                                            MuPdf.close(new_doc)
+                                        }
+                                    }
+                                }
+                            } else if ev == 6i32 {
+                                let x0 = a.to_f32() / 10000.0
+                                let y0 = b.to_f32() / 10000.0
+                                let x1 = c.to_f32() / 10000.0
+                                let y1 = d.to_f32() / 10000.0
+                                if ensure_db(mut db_opt, db_path) is .Some(db) {
+                                    book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                    let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                    let ok = LuxDb.save_highlight(db, cbook, page, x0, y0, x1, y1, c"", c"", c"green")
+                                    if ok != 0i32 {
+                                        ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                        ann_total = LuxDb.count_book_annotations(db, cbook)
+                                        notes_text = read_notes_text(db_opt, book_id)
+                                        toast_text = "Resaltado guardado en SQLite (pág. $page)"
+                                    }
+                                }
+                                need_present = true
+                            } else if ev == 5i32 {
+                                if a == 27i32 {
+                                    input_mode = 0i32
+                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 0i32)
+                                    need_present = true
+                                } else if a == 8i32 {
+                                    if !input_buf.is_empty() {
+                                        let cut = input_buf[0u64..(input_buf.len() - 1u64)].clone()
+                                        input_buf = cut
+                                    }
+                                    need_present = true
+                                } else if a == 13i32 {
+                                    let mode_now = input_mode
+                                    let entered = input_buf.clone()
+                                    input_mode = 0i32
+                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 0i32)
+                                    if mode_now == 2i32 && !entered.is_empty() {
+                                        let target = parse_page_arg(entered, total_pages)
+                                        if target != page {
+                                            page = target
+                                            cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                            ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                            update_title(win, short_name, page, total_pages)
+                                        }
+                                        toast_text = ""
+                                    } else if mode_now == 1i32 && !entered.is_empty() {
+                                        search_term = entered
+                                        toast_text = "Indexando texto (4 hilos FTS5)..."
+                                        let top_p = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                        let bot_p = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
+                                        present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_p, 1i32, bot_p, toast_text, "", ann_rects, ann_count, spread_mode)
+                                        if ensure_db(mut db_opt, db_path) is .Some(db) {
+                                            book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                            let _ = ensure_fts_index(doc, db, cbook)
+                                            let cq = std.ffi.CStr.from_str(search_term) catch { std.Malformed { .. } => c"" }
+                                            hit_count = LuxDb.search_fts(db, cbook, cq, mut hit_pages.view_of_mut(), 256i32)
+                                            hit_idx = 0i32
+                                            toast_text = ""
+                                            if hit_count > 0i32 {
+                                                page = hit_pages[0u64]
+                                                cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                                ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                                update_title(win, short_name, page, total_pages)
+                                            } else {
+                                                toast_text = "Sin resultados para '$search_term'"
+                                            }
+                                        } else {
+                                            toast_text = "Error abriendo SQLite FTS5"
+                                        }
+                                    } else if mode_now == 3i32 && !entered.is_empty() {
+                                        let chost = c"127.0.0.1"
+                                        if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
+                                            toast_text = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                        } else {
+                                            if ensure_db(mut db_opt, db_path) is .Some(_db) {
+                                                book_id = lookup_book_id(db_opt, pdf_path, short_name)
+                                            }
+                                            let rep_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                            let cprompt = std.ffi.CStr.from_str(entered) catch { std.Malformed { .. } => c"" }
+                                            let rn = LuxHttp.ask(chost, srv_port, cbook, page, cprompt, mut rep_buf.view_of_mut(), std.ffi.CSize.from_u64(4096u64))
+                                            if rn > 0i32 {
+                                                let rep = std.text.from_utf8_slice(rep_buf.view_range(0u64, rn.to_u64())) catch { std.Malformed { .. } => "(respuesta inválida)" }
+                                                agent_text = "Pregunta (pág. $page):\n$entered\n\nLux AI:\n$rep"
+                                                sidebar_open = 1i32
+                                                sidebar_tab = 2i32
+                                                toast_text = ""
+                                            } else {
+                                                toast_text = "lux-server no respondió a /ask (verificá que el libro esté en el hub)"
+                                            }
+                                        }
+                                    }
+                                    need_present = true
+                                } else if a >= 32i32 && a <= 126i32 {
+                                    let ch = std.text.from_utf8([a.to_u8()].to_vec()) catch { std.Malformed { .. } => continue }
+                                    input_buf.push(ch)
+                                    need_present = true
+                                }
+                            } else if ev == 3i32 {
+                                let next_page = page
+                                let redraw = false
+                                let step = if spread_mode != 0i32 { 2i32 } else { 1i32 }
+                                if a == 1i32 {
+                                    if page + step <= total_pages { next_page = page + step } else { next_page = total_pages }
+                                } else if a == 2i32 {
+                                    if page - step >= 1i32 { next_page = page - step } else { next_page = 1i32 }
+                                } else if a == 3i32 {
+                                    next_page = 1i32
+                                } else if a == 4i32 {
+                                    next_page = total_pages
+                                } else if a == 5i32 {
+                                    if zoom_pct < 250i32 {
+                                        zoom_pct += 15i32
+                                        render_h = (base_h * zoom_pct) / 100i32
+                                        redraw = true
+                                    }
+                                } else if a == 6i32 {
+                                    if zoom_pct > 55i32 {
+                                        zoom_pct -= 15i32
+                                        render_h = (base_h * zoom_pct) / 100i32
+                                        redraw = true
+                                    }
+                                } else if a == 7i32 {
+                                    zoom_pct = 100i32
+                                    render_h = base_h
+                                    redraw = true
+                                } else if a == 8i32 {
+                                    autocrop = if autocrop == 0i32 { 1i32 } else { 0i32 }
+                                    redraw = true
+                                } else if a == 9i32 {
+                                    if modal_mode != 0i32 {
+                                        modal_mode = 0i32
+                                        need_present = true
+                                    } else if !toast_text.is_empty() {
+                                        toast_text = ""
+                                        need_present = true
+                                    } else {
+                                        running = false
+                                    }
+                                } else if a == 10i32 {
+                                    modal_mode = 0i32
+                                    input_mode = 1i32
+                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 1i32)
+                                    need_present = true
+                                } else if a == 11i32 {
+                                    modal_mode = 0i32
+                                    input_mode = 2i32
+                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 1i32)
+                                    need_present = true
+                                } else if a == 12i32 && hit_count > 0i32 {
+                                    hit_idx = (hit_idx + 1i32) % hit_count
+                                    next_page = hit_pages[hit_idx.to_u64()]
+                                } else if a == 13i32 && hit_count > 0i32 {
+                                    hit_idx = (hit_idx - 1i32 + hit_count) % hit_count
+                                    next_page = hit_pages[hit_idx.to_u64()]
+                                } else if a == 14i32 {
+                                    theme = (theme + 1i32) % 3i32
+                                    redraw = true
+                                } else if a == 15i32 {
+                                    bars_pinned = if bars_pinned == 0i32 { 1i32 } else { 0i32 }
+                                    need_present = true
+                                } else if a == 16i32 {
+                                    modal_mode = 0i32
+                                    input_mode = 3i32
+                                    input_buf = ""
+                                    X11Win.set_text_mode(win, 1i32)
+                                    need_present = true
+                                } else if a == 17i32 {
+                                    // Play/Pause voice narration via lux-server
+                                    if LuxHttp.is_playing() != 0i32 {
+                                        LuxHttp.stop_audio()
+                                        toast_text = "Audio detenido"
+                                    } else {
+                                        let chost = c"127.0.0.1"
+                                        if LuxHttp.ping(chost, srv_port, 300i32) == 0i32 {
+                                            toast_text = "Voz requiere lux-server activo (127.0.0.1:$srv_port)"
+                                        } else {
+                                            let tb: Vec<u8> = Vec.filled(600u64, 0u8)
+                                            let tn = MuPdf.extract_page_text(doc, page, mut tb.view_of_mut(), std.ffi.CSize.from_u64(600u64))
+                                            if tn > 0i32 {
+                                                let txt = std.text.from_utf8_slice(tb.view_range(0u64, tn.to_u64())) catch { std.Malformed { .. } => { toast_text = "Texto de página inválido"; need_present = true; continue } }
+                                                if !txt.is_empty() {
+                                                    let ctxt = std.ffi.CStr.from_str(txt) catch { std.Malformed { .. } => c"" }
+                                                    if LuxHttp.speak_text(chost, srv_port, ctxt) != 0i32 {
+                                                        toast_text = "Leyendo página $page vía lux-server…"
+                                                    } else {
+                                                        toast_text = "lux-server no pudo sintetizar audio"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    need_present = true
+                                } else if a == 18i32 {
+                                    spread_mode = if spread_mode == 0i32 { 1i32 } else { 0i32 }
+                                    redraw = true
+                                } else if a == 19i32 {
+                                    if modal_mode == 1i32 {
+                                        modal_mode = 0i32
+                                    } else {
+                                        let _ = ensure_db(mut db_opt, db_path)
+                                        let (lt, lp) = load_library_entries(db_opt)
+                                        lib_text = lt
+                                        lib_paths = move lp
+                                        modal_mode = 1i32
+                                    }
+                                    need_present = true
+                                } else if a == 20i32 {
+                                    sidebar_tab = 0i32
+                                    if toc_loaded == 0i32 {
+                                        toc_text = read_toc_text(doc)
+                                        toc_loaded = 1i32
+                                    }
+                                    need_present = true
+                                } else if a == 21i32 {
+                                    sidebar_tab = 1i32
+                                    notes_text = read_notes_text(db_opt, book_id)
+                                    need_present = true
+                                } else if a == 22i32 {
+                                    sidebar_tab = 2i32
+                                    need_present = true
+                                } else if a == 23i32 {
+                                    sidebar_open = if sidebar_open == 0i32 { 1i32 } else { 0i32 }
+                                    if sidebar_open != 0i32 && sidebar_tab == 0i32 && toc_loaded == 0i32 {
+                                        toc_text = read_toc_text(doc)
+                                        toc_loaded = 1i32
+                                    } else if sidebar_open != 0i32 && sidebar_tab == 1i32 {
+                                        notes_text = read_notes_text(db_opt, book_id)
+                                    }
+                                    need_present = true
+                                } else if a == 24i32 {
+                                    modal_mode = if modal_mode == 2i32 { 0i32 } else { 2i32 }
+                                    need_present = true
+                                }
+
+                                if running && (next_page != page || redraw) {
+                                    if next_page != page {
+                                        toast_text = ""
+                                        turned_once = 1i32
+                                    }
+                                    page = next_page
+                                    cur_idx = load_page_bgra(doc, page, render_h, autocrop, theme, spread_mode, mut cache)
+                                    ann_count = reload_page_annotations(db_opt, book_id, page, mut ann_rects)
+                                    if db_opt is .Some(db) {
+                                        let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                                        let _ = LuxDb.save_progress(db, cbook, page)
+                                    }
+                                    update_title(win, short_name, page, total_pages)
+                                    need_present = true
+                                }
+                            }
+
+                            if running && need_present {
+                                push_overlay(win, sidebar_open, sidebar_tab, toc_text, notes_text, agent_text, modal_mode, lib_text, spread_mode)
+                                let s_top = if bars_pinned != 0i32 || hover_top != 0i32 { 1i32 } else { 0i32 }
+                                let s_bot = if bars_pinned != 0i32 || hover_bottom != 0i32 || input_mode != 0i32 { 1i32 } else { 0i32 }
+                                let tp = build_top_pill(short_name, page, total_pages, zoom_pct, autocrop, theme, ann_total)
+                                let bp = build_bottom_pill(input_mode, input_buf, search_term, hit_count, hit_idx)
+                                present_current(win, doc, cache, cur_idx, page, total_pages, theme, s_top, tp, s_bot, bp, toast_text, search_term, ann_rects, ann_count, spread_mode)
+                                if turned_once != 0i32 && spread_mode == 0i32 && page < total_pages {
+                                    MuPdf.prefetch(doc, page + 1i32, render_h, autocrop, theme)
+                                }
+                            }
+                        }
+
+                        if db_opt is .Some(d) {
+                            let cbook = std.ffi.CStr.from_str(book_id) catch { std.Malformed { .. } => c"" }
+                            let _ = LuxDb.save_progress(d, cbook, page)
+                            LuxDb.close(d)
+                        }
+                        MuPdf.close(doc)
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
