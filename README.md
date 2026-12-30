@@ -1,18 +1,83 @@
-# Lumbre
+# Lux
 
-Lumbre es un lector de PDF y EPUB para Omarchy. Corre en tu computadora y ofrece una ventana nativa y una versión de escritorio en Chromium. El modo de prueba funciona sin cuenta y sin enviar el libro a un servicio externo.
+Sitio oficial y benchmarks: [lux-reader.cloud.run](https://lux-reader.cloud.run)
+
+**Lux** (repositorio `lumbre`) es un lector nativo de PDF y EPUB para Linux/Omarchy escrito en **Blood** con **MuPDF**, **Cairo**, **SQLite FTS5** y **Wayland nativo** (con fallback automático a **X11**). Arranca en modo foco en milisegundos con un binario liviano y puede conectarse de forma opcional a **`lux-server`** (`./lux-server` o `./lector --hub`) para agente de IA y narración TTS local u online.
+
+El proyecto conserva además el cliente **Qt6** (`native/`), la interfaz web en Chromium (`web/`), el widget de barra de Omarchy y los clientes para Kindle 4 y Android. Los identificadores internos (`lumbre`, `LUMBRE_*`, `LECTOR_*`, `lector_native`) se preservan por compatibilidad.
+
+## Instalación rápida
+
+### 1. Release binario
+
+```sh
+tar -xzf lux-v0.1.0-linux-x86_64.tar.gz && cd lux-v0.1.0-linux-x86_64 && ./install.sh
+```
+
+### 2. Arch / Omarchy (`PKGBUILD`)
+
+```sh
+cd packaging && makepkg -si
+```
+
+### 3. Desde fuente con Blood
+
+```sh
+./lux/bin/build
+```
+
+`./lux/bin/build` compila el binario oficial en `lux/build/lux`, actualiza `lux.desktop` e instala `lux` y `lux-server` en `~/.local/bin/`.
+
+## Benchmarks verificados
+
+Medidos directamente en esta máquina con `python3 tests/bench_readers.py` sobre **`ISLP.pdf`** (613 págs., 19.12 MiB). Hardware: `11th Gen Intel(R) Core(TM) i5-1155G7 @ 2.50GHz (4 cores / 8 threads)`, `15.26 GiB` RAM, Omarchy (`7.3.10-6-omarchy`), harness `Xvfb :99 1280x900x24 (LIBGL_ALWAYS_SOFTWARE=1)`, commit `c013edc`. Reporte completo y notas metodológicas en [landing-export/benchmarks-readers.md](landing-export/benchmarks-readers.md).
+
+| Lector | Motor | Arranque / 1.ª pág. (`p50` / `p95`) | RAM pág. 2 `RSS` (`p50` / `p95`) | RAM +20 págs. `RSS` (`p50` / `p95`) | Búsqueda texto completo | Modo E-Ink recortado |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Lux Blood (v7 Full)** | Blood 0.0.26 + MIT-SHM + Cairo + Wayland + 4t-FTS5 + libmupdf + HTTP | 235 ms (p95 374 ms) | 28.6 MB (p95 28.6 MB) | 49.6 MB (p95 49.6 MB) | FTS5 4-hilos: **0.212 ms** (`regression`) / **0.023 ms** (`Bonferroni`) *(indexado inicial 4t: **572 ms**)* | Sí (visual `c` + `crop4`; sin PNG hub) |
+| **MuPDF GUI** | X11 + MuPDF (C nativo) | 279 ms (p95 284 ms) | 26.4 MB (p95 26.5 MB) | 32.4 MB (p95 32.5 MB) | No instrumentable con precisión en GUI | No |
+| **Evince** | GTK3 + Poppler | 579 ms (p95 736 ms) | 158.1 MB (p95 158.8 MB) (7 procs) | 173.3 MB (p95 173.9 MB) | No instrumentable con precisión en GUI | No |
+| **GNOME Papers** | GTK4 + Poppler (sucesor de Evince) | 598 ms (p95 607 ms) | 221.4 MB (p95 221.5 MB) | 257.5 MB (p95 257.9 MB) | No instrumentable con precisión en GUI | No |
+| **KOReader** | LuaJIT + SDL2 + MuPDF | 650 ms (p95 658 ms) | 166.8 MB (p95 176.0 MB) (2 procs) | 223.5 MB (p95 244.1 MB) | No instrumentable con precisión en GUI | Render local en dispositivo (sin pipeline PNG hub) |
+| **Zathura** | GTK3 + MuPDF (pdf-mupdf) | 682 ms (p95 686 ms) | 197.8 MB (p95 198.0 MB) | 220.6 MB (p95 221.0 MB) | No instrumentable con precisión en GUI | No |
+| **Lux (lumbre)** *(Qt6)* | Qt6 + Python `app.py` + C++ worker (`poppler-cpp`) | App ready: 930 ms (p95 948 ms)<br>Abrir ISLP: 1692 ms (p95 1699 ms) | 667.4 MB (p95 670.8 MB) (2 procs) | 702.9 MB (p95 711.1 MB) | FTS5: 1.353 ms (`regression`) / 0.226 ms (`Bonferroni`) *(indexado inicial único: 3425 ms)* | **Sí** (72.3 KB vs 240.6 KB, **−70.0%**) |
+| **Calibre (`ebook-viewer`)** | Python + QtWebEngine (Chromium) | Timeout / sin pintar (2 errores) | N/D (9 procs) | N/D | No instrumentable con precisión en GUI | No |
+| **`pdftoppm` / `pdftotext` (CLI)** | Poppler | N/A (CLI) | N/A | N/A | 3429 ms (p95 3438 ms) (`regression`) / 3417 ms (p95 3466 ms) (`Bonferroni`) | No |
+| **`mutool draw` (CLI)** | MuPDF | N/A (CLI) | N/A | N/A | 1685 ms (p95 1714 ms) (`regression`) / 1695 ms (p95 1697 ms) (`Bonferroni`) | No |
+
+## Atajos de teclado de Lux
+
+Atajos activos en el cliente nativo **Lux** (`lux/src/main.blood`):
+
+| Tecla | Acción |
+| --- | --- |
+| `j` / `k` / `←` / `→` | Avanzar o retroceder página (de a 2 en modo doble página; también `↓`/`↑`/`PgDn`/`PgUp`/`Espacio`) |
+| `/` | Buscar texto completo en el libro (SQLite FTS5, 4 hilos) |
+| `n` / `N` | Ir a la siguiente / anterior coincidencia de búsqueda |
+| `:` | Ir a un número de página |
+| `c` | Alternar recorte automático de márgenes (*autocrop*) |
+| `t` | Cambiar tema (`Oscuro`, `Sepia`, `Noche`) |
+| `S` | Alternar modo doble página (*spread mode*) |
+| `Ctrl+B` | Abrir o cerrar el panel lateral (Índice / Notas / Agente) |
+| `Ctrl+L` | Abrir o cerrar la biblioteca |
+| `a` | Consultar al agente Lux vía `lux-server` |
+| `p` | Reproducir o pausar lectura en voz alta vía `lux-server` |
+| `Z` | Alternar barras fijas / modo foco |
+| `+` / `-` / `0` | Acercar (`+15%`), alejar (`-15%`) o restablecer zoom (`100%`) |
+| `?` | Mostrar u ocultar la ayuda de atajos |
+| `q` / `Esc` | Cerrar modal o notificación activa, o salir de Lux |
 
 ## Visión del proyecto
 
-Lumbre es un lector de PDF **agent-first**. La lectura en voz alta y la integración con agentes forman parte del flujo de lectura desde el inicio. El estudio es el uso principal previsto. El mismo flujo sirve para leer una novela, un ensayo o cualquier otro documento.
+Lux es un lector de PDF **agent-first**. La lectura en voz alta y la integración con agentes forman parte del flujo de lectura desde el inicio. El estudio es el uso principal previsto. El mismo flujo sirve para leer una novela, un ensayo o cualquier otro documento.
 
 El agente responde sobre el contenido y ejecuta acciones dentro del lector cuando se lo pedís: por ejemplo, «Andá a la página 5 y subrayá el segundo párrafo en cian con nota: clave», «Abrí el PDF de la clase pasada», «Mandale este libro a la tablet» o «Deshacé la última acción». La conversación con el documento, las acciones compuestas y las anotaciones forman parte integrada del lector.
 
 La biblioteca es una carpeta dedicada que podés abrir desde tu gestor de archivos. Tanto **Importar** (o arrastrar y soltar PDF/EPUB en la ventana) como copiar archivos a esa carpeta incorporan el documento al mismo catálogo, detectan los archivos nuevos y reutilizan la narración guardada para la misma configuración de voz.
 
-Lumbre combina lectura cómoda (`dark`/`sepia`/`paper`, tipografía ajustable, paleta de comandos, búsqueda, marcadores, modo foco y *Smart Jump*) con integración agent-first y sincronización multi-dispositivo.
+Lux combina lectura cómoda (`dark`/`sepia`/`paper`, tipografía ajustable, paleta de comandos, búsqueda, marcadores, modo foco y *Smart Jump*) con integración agent-first y sincronización multi-dispositivo.
 
-## Instalar y abrir en Omarchy / Arch Linux
+## Instalar y abrir en Omarchy / Arch Linux (servidor `lux-server` y fallback Chromium/Qt6)
 
 Descomprimí el archivo y abrí una terminal en la carpeta `lector-omarchy`.
 
@@ -30,11 +95,11 @@ Para ver todas las opciones del lanzador, ejecutá `./lector --help`. Para fijar
 
 ## Escuchar desde la barra de Omarchy
 
-En la ventana nativa, usá el botón de auriculares junto al campo de preguntas o `Ctrl+M` para ocultar la ventana y seguir escuchando. Volver a abrir Lumbre desde el lanzador devuelve la ventana a la misma sesión.
+En la ventana nativa, usá el botón de auriculares junto al campo de preguntas o `Ctrl+M` para ocultar la ventana y seguir escuchando. Volver a abrir Lux desde el lanzador devuelve la ventana a la misma sesión.
 
-El widget de Lumbre aparece en la barra mientras el lector está abierto. El botón de reproducción alterna play y pausa. La flecha abre un panel con el libro, el fragmento actual, los controles anterior y siguiente y **Volver al documento**. El clic derecho en play también abre el panel.
+El widget de Lux aparece en la barra mientras el lector está abierto. El botón de reproducción alterna play y pausa. La flecha abre un panel con el libro, el fragmento actual, los controles anterior y siguiente y **Volver al documento**. El clic derecho en play también abre el panel.
 
-Para agregar el widget en otra instalación de Omarchy, desde la carpeta de Lumbre:
+Para agregar el widget en otra instalación de Omarchy, desde la carpeta de Lux:
 
 ```bash
 ./omarchy/instalar-plugin.sh
@@ -42,9 +107,9 @@ Para agregar el widget en otra instalación de Omarchy, desde la carpeta de Lumb
 
 ## Voz offline y online
 
-En **Configuración → Voz de lectura**, elegí **Offline · Voz local** o **Online · Elena (voz de IA)**. Lumbre recuerda la elección y conserva el audio preparado por separado para cada voz.
+En **Configuración → Voz de lectura**, elegí **Offline · Voz local** o **Online · Elena (voz de IA)**. Lux recuerda la elección y conserva el audio preparado por separado para cada voz.
 
-Para Elena, creá un recurso de Azure Speech y pasá su clave y región al proceso de Lumbre. Podés abrirlo desde una terminal:
+Para Elena, creá un recurso de Azure Speech y pasá su clave y región al proceso de Lux. Podés abrirlo desde una terminal:
 
 ```bash
 read -rsp 'Clave de Azure Speech: ' AZURE_SPEECH_KEY; echo
@@ -57,15 +122,15 @@ La voz online es independiente del proveedor de preguntas. Azure recibe el texto
 
 ## Usar el lector
 
-En la ventana nativa, Lumbre prepara en disco los fragmentos desde la posición actual hasta el final del PDF o EPUB, incluso en pausa. Con la voz online, la preparación empieza al pulsar Reproducir. El botón **Guardar narración** permite generar y conservar el audio de todo el PDF o EPUB en la biblioteca local. Durante el guardado, el botón cambia a **Cancelar** y se muestra una barra de progreso. Podés retomar el guardado y reutilizar los fragmentos ya generados. La narración se reutiliza cuando volvés a abrir el documento con la misma configuración de voz y velocidad.
+En la ventana nativa, Lux prepara en disco los fragmentos desde la posición actual hasta el final del PDF o EPUB, incluso en pausa. Con la voz online, la preparación empieza al pulsar Reproducir. El botón **Guardar narración** permite generar y conservar el audio de todo el PDF o EPUB en la biblioteca local. Durante el guardado, el botón cambia a **Cancelar** y se muestra una barra de progreso. Podés retomar el guardado y reutilizar los fragmentos ya generados. La narración se reutiliza cuando volvés a abrir el documento con la misma configuración de voz y velocidad.
 
-La biblioteca es una carpeta dedicada dentro del directorio de datos. **Abrir biblioteca** la muestra en el gestor de archivos; también podés copiar allí PDF o EPUB. Lumbre los incorpora al catálogo al actualizarlo. La importación desde la aplicación sigue disponible.
+La biblioteca es una carpeta dedicada dentro del directorio de datos. **Abrir biblioteca** la muestra en el gestor de archivos; también podés copiar allí PDF o EPUB. Lux los incorpora al catálogo al actualizarlo. La importación desde la aplicación sigue disponible.
 
-Con una transcripción de voz, podés decir «Abrí el PDF de Cálculo I» o «Abrime Física del Sonido». Si hay más de un resultado, Lumbre informa los títulos para que elijas; si no coincide ninguno, conserva el libro abierto. Las preguntas y el dictado común siguen yendo al campo de consulta.
+Con una transcripción de voz, podés decir «Abrí el PDF de Cálculo I» o «Abrime Física del Sonido». Si hay más de un resultado, Lux informa los títulos para que elijas; si no coincide ninguno, conserva el libro abierto. Las preguntas y el dictado común siguen yendo al campo de consulta.
 
-En PDF, **Seguir lector** pide localizar el fragmento actual, lo resalta sobre la página y lo centra al avanzar. El seguimiento respeta el zoom; podés desplazar la página manualmente y desactivarlo con el mismo botón. Si el texto no se puede localizar, Lumbre deja el resaltado oculto.
+En PDF, **Seguir lector** pide localizar el fragmento actual, lo resalta sobre la página y lo centra al avanzar. El seguimiento respeta el zoom; podés desplazar la página manualmente y desactivarlo con el mismo botón. Si el texto no se puede localizar, Lux deja el resaltado oculto.
 
-En la ventana nativa **Conversación por voz** es opcional y se activa con su botón (o `Ctrl+Shift+V`). Mientras narrás, Vosk local detecta «esperá»; Lumbre pausa, escucha una pregunta breve, pronuncia la respuesta y retoma el mismo fragmento. La escucha requiere Vosk, el modelo local y un micrófono compatible. El audio queda en memoria y solo llega al servicio loopback; no se guarda ni se envía a servicios externos. No se ha validado cancelación de eco en hardware.
+En la ventana nativa **Conversación por voz** es opcional y se activa con su botón (o `Ctrl+Shift+V`). Mientras narrás, Vosk local en modo gramática detecta «ey lux» (rioplatense, `ey/ei/eh` + `lux/luz`) o «esperá»; Lux pausa, escucha una pregunta breve, pronuncia la respuesta y retoma el mismo fragmento. La escucha requiere Vosk, el modelo local y un micrófono compatible. El audio queda en memoria y solo llega al servicio loopback; no se guarda ni se envía a servicios externos. Para interrumpir usando parlantes, se recomienda habilitar cancelación de eco en PipeWire (`libpipewire-module-echo-cancel` con WebRTC AEC); ver [`docs/voz-y-wake-word.md`](docs/voz-y-wake-word.md) para configuración, detalles de `.venv` y el roadmap de *wake word* ONNX (`openWakeWord`).
 
 1. Probá el libro de muestra o importá un PDF con texto seleccionable o un EPUB sin DRM.
 2. Elegí **Reproducir**. Para ver el texto resaltado de un PDF, elegí **Ver texto**. **Ver página** vuelve a la página original.
@@ -74,7 +139,7 @@ En la ventana nativa **Conversación por voz** es opcional y se activa con su bo
 
 ### Visión futura: editar desde una selección
 
-Durante la lectura, una selección de texto podría aceptar una instrucción por voz o un comentario al agente para reemplazar palabras o cambiar tipografía, estilo o color. Lumbre debería mostrar una vista previa que se pueda revisar y deshacer. Si existe una fuente editable, aplicaría allí el cambio; para un PDF sin fuente, guardaría una anotación o propuesta asociada a la página. Las acciones acotadas podrían exponerse también por MCP. Este flujo es trabajo futuro y no forma parte de la versión actual.
+Durante la lectura, una selección de texto podría aceptar una instrucción por voz o un comentario al agente para reemplazar palabras o cambiar tipografía, estilo o color. Lux debería mostrar una vista previa que se pueda revisar y deshacer. Si existe una fuente editable, aplicaría allí el cambio; para un PDF sin fuente, guardaría una anotación o propuesta asociada a la página. Las acciones acotadas podrían exponerse también por MCP. Este flujo es trabajo futuro y no forma parte de la versión actual.
 
 Los libros y el progreso se guardan en `~/.local/share/lector-omarchy/`. `LECTOR_DATA` cambia esa ubicación. `LECTOR_VOICE` y `LECTOR_SPEED` cambian la voz de eSpeak NG y la velocidad en palabras por minuto para narración y respuestas. Los valores predeterminados son `es-419` y `165`.
 
@@ -101,7 +166,7 @@ El lector no descarga paquetes ni modelos. Para usar otro modelo o ubicación, i
 | Plan de ChatGPT | En Ajustes, elegí **Continuar con ChatGPT**, autorizá el uso de tu plan y seleccioná **Plan de ChatGPT**. Sujeto a elegibilidad y permisos de tu cuenta. El flujo remoto requiere verificación con una cuenta real. |
 | API de OpenAI | Configurá `OPENAI_API_KEY` en el entorno del proceso local y seleccioná **API de OpenAI** en Ajustes. `OPENAI_MODEL` permite cambiar el modelo. El consumo corresponde a la cuenta de API. |
 
-En la ventana nativa, abrí **Configuración** junto al campo de preguntas o con `Ctrl+,`. Elegí el proveedor y después el **Modelo**. **Automático** usa el primer modelo de tu cuenta de ChatGPT o el valor de `OPENAI_MODEL` para la API, cuyo valor predeterminado es `gpt-4.1-mini`. Para el Plan de ChatGPT, pulsá **Cargar modelos** después de autorizar la cuenta. El proveedor y el modelo de cada proveedor se recuerdan al volver a abrir Lumbre. El modelo seleccionado se aplica a las preguntas por escrito y por voz.
+En la ventana nativa, abrí **Configuración** junto al campo de preguntas o con `Ctrl+,`. Elegí el proveedor y después el **Modelo**. **Automático** usa el primer modelo de tu cuenta de ChatGPT o el valor de `OPENAI_MODEL` para la API, cuyo valor predeterminado es `gpt-4.1-mini`. Para el Plan de ChatGPT, pulsá **Cargar modelos** después de autorizar la cuenta. El proveedor y el modelo de cada proveedor se recuerdan al volver a abrir Lux. El modelo seleccionado se aplica a las preguntas por escrito y por voz.
 
 Cuando seleccionás un proveedor remoto y enviás una pregunta, se envían el texto de la pregunta, fragmentos cercanos y coincidencias del libro, y hasta cuatro turnos de conversación. El audio se transcribe localmente. La clave de API y las credenciales OAuth permanecen del lado del servicio local.
 
@@ -158,7 +223,7 @@ Con Daniela disponible, `LECTOR_TEST_PIPER=1 node tests/desktop.cjs` también co
 
 ## Arquitectura unificada multi-dispositivo (v2)
 
-Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin daemons separados ni plugins de KOReader. Ver el diseño completo en [docs/arquitectura-unificada.md](docs/arquitectura-unificada.md) y el prototipo de Kindle 4 en [docs/port-kindle4.md](docs/port-kindle4.md).
+Lux absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin daemons separados ni plugins de KOReader. Ver el diseño completo en [docs/arquitectura-unificada.md](docs/arquitectura-unificada.md) y el prototipo de Kindle 4 en [docs/port-kindle4.md](docs/port-kindle4.md).
 
 ### Modos de ejecución
 
@@ -186,7 +251,7 @@ Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin
 
 #### `ISLP.pdf` (19.1 MB, 613 páginas)
 
-| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| Operación | Motor de sistema | Lux | Mejora / Ahorro |
 | --- | --- | --- | --- |
 | Render PDF (cold) | `pdftoppm` `268.07 ms` | `cpp-worker` **`50.15 ms`** | **5.35×** |
 | Render PDF (LRU) | `pdftoppm` `268.07 ms` | **`0.0017 ms`** | **157,969×** |
@@ -197,7 +262,7 @@ Lumbre absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin
 
 #### `Introduction to Probability` (10.5 MB, 630 páginas)
 
-| Operación | Motor de sistema | Lumbre | Mejora / Ahorro |
+| Operación | Motor de sistema | Lux | Mejora / Ahorro |
 | --- | --- | --- | --- |
 | Render PDF (cold) | `pdftoppm` `432.45 ms` | `cpp-worker` **`70.23 ms`** | **6.16×** |
 | Render PDF (LRU) | `pdftoppm` `432.45 ms` | **`0.0042 ms`** | **102,719×** |

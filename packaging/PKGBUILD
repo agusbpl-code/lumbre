@@ -1,0 +1,25 @@
+# Maintainer: Lux contributors <https://github.com/agusbpl-code/lumbre>
+pkgname=lux-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lector de PDF y EPUB ultrarrápido (Blood + MuPDF + Cairo + FTS5 + Wayland/X11)"
+arch=('x86_64')
+url="https://github.com/agusbpl-code/lumbre"
+license=('MIT')
+depends=('mupdf' 'cairo' 'sqlite' 'wayland' 'libxkbcommon' 'libx11' 'libxext')
+optdepends=(
+    'python: lux-server para agente IA y voz TTS'
+    'ffmpeg: reproducción de audio TTS'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/lux-v${pkgver}-linux-x86_64.tar.gz")
+# SHA256 from dist/SHA256SUMS for v0.1.0.
+sha256sums=('2f5c034e398f6b895b2da132ed31cc4818dbb2dc63bbde71a8d996eff920a051')
+
+package() {
+    local _src="${srcdir}/lux-v${pkgver}-linux-x86_64"
+
+    install -Dm755 "${_src}/lux" "${pkgdir}/usr/bin/lux"
+    install -Dm644 "${_src}/lux.desktop" "${pkgdir}/usr/share/applications/lux.desktop"
+    install -Dm644 "${_src}/lux.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/lux.svg"
+    install -Dm644 "${_src}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
