@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import annotations as annotation_store  # noqa: E402
+import books as books_mod  # noqa: E402
 import db as db_mod  # noqa: E402
 import memory as memory_mod  # noqa: E402
 import notebooks as notebooks_mod  # noqa: E402
@@ -233,6 +234,32 @@ TOOLS: list[dict[str, Any]] = [
                 'title': {'type': 'string'},
             },
             'required': ['device_id', 'book_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'read_pages',
+        'description': 'Read text from a page or section range of a book (max 10 entries, 24000 chars).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+                'from_page': {'type': 'integer', 'minimum': 1, 'default': 1},
+                'to_page': {'type': 'integer', 'minimum': 1},
+            },
+            'required': ['book_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'get_toc',
+        'description': 'Return the table of contents / chapter outline for a book.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'string'},
+            },
+            'required': ['book_id'],
             'additionalProperties': False,
         },
     },
@@ -762,6 +789,72 @@ def call_tool(
                     return _tool_result({'error': '`device_id` y `book_id` son requeridos.'}, is_error=True)
                 item = stats_mod.enqueue_book_for_device(conn, dev_id, bid, title, transport='native')
                 return _tool_result(item)
+            if name == 'read_pages':
+                bid = _validate_book_id(args.get('book_id'))
+                raw_row = conn.execute('SELECT book FROM books WHERE id = ?', (bid,)).fetchone()
+                if not raw_row or not raw_row[0]:
+                    return _tool_result({'error': f'Libro no encontrado: {bid}'}, is_error=True)
+                book = json.loads(raw_row[0])
+                parts = book.get('parts') or []
+                from_pg = _clamp_int(args.get('from_page'), 1, 1, 100000)
+                to_pg = _clamp_int(args.get('to_page'), from_pg, from_pg, min(from_pg + 9, 100000))
+                selected = []
+                total_chars = 0
+                for idx, part in enumerate(parts):
+                    pg = part.get('page')
+                    pg_num = int(pg) if isinstance(pg, int) else (idx + 1)
+                    if from_pg <= pg_num <= to_pg:
+                        txt = books_mod.repair_shifted_cid_text(str(part.get('text') or ''))
+                        if total_chars + len(txt) > 24000:
+                            remaining = max(0, 24000 - total_chars)
+                            if remaining > 0:
+                                selected.append({'index': idx, 'page': pg_num, 'text': txt[:remaining]})
+                            break
+                        selected.append({'index': idx, 'page': pg_num, 'text': txt})
+                        total_chars += len(txt)
+                if not selected and parts:
+                    lo = max(0, from_pg - 1)
+                    hi = min(len(parts), to_pg)
+                    for idx in range(lo, hi):
+                        part = parts[idx]
+                        pg = part.get('page')
+                        pg_num = int(pg) if isinstance(pg, int) else (idx + 1)
+                        txt = books_mod.repair_shifted_cid_text(str(part.get('text') or ''))
+                        if total_chars + len(txt) > 24000:
+                            remaining = max(0, 24000 - total_chars)
+                            if remaining > 0:
+                                selected.append({'index': idx, 'page': pg_num, 'text': txt[:remaining]})
+                            break
+                        selected.append({'index': idx, 'page': pg_num, 'text': txt})
+                        total_chars += len(txt)
+                return _tool_result({
+                    'book_id': bid,
+                    'title': book.get('title') or bid,
+                    'kind': book.get('kind') or '',
+                    'total_parts': len(parts),
+                    'from_page': from_pg,
+                    'to_page': to_pg,
+                    'pages': selected,
+                })
+            if name == 'get_toc':
+                bid = _validate_book_id(args.get('book_id'))
+                raw_row = conn.execute('SELECT book FROM books WHERE id = ?', (bid,)).fetchone()
+                if not raw_row or not raw_row[0]:
+                    return _tool_result({'error': f'Libro no encontrado: {bid}'}, is_error=True)
+                book = json.loads(raw_row[0])
+                toc = book.get('toc') or []
+                if not toc:
+                    parts = book.get('parts') or []
+                    toc = [
+                        {'title': (str(p.get('text') or '').splitlines()[0][:80] if p.get('text') else f"Sección {i + 1}"), 'page': p.get('page', i + 1), 'index': i}
+                        for i, p in enumerate(parts[:80])
+                    ]
+                return _tool_result({
+                    'book_id': bid,
+                    'title': book.get('title') or bid,
+                    'kind': book.get('kind') or '',
+                    'toc': toc,
+                })
             return _tool_result({'error': f'Herramienta desconocida: {name}'}, is_error=True)
     except Exception as exc:
         return _tool_result({'error': str(exc)}, is_error=True)

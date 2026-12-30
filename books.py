@@ -266,6 +266,61 @@ _COMPOUND_PREFIXES = frozenset({
 })
 
 
+_CID_SHIFT_ANOMALY_RE = re.compile(r'[(+%)*"]|[0-9][A-Z]|[A-Z][0-9]')
+_CID_STANDALONE_T_RE = re.compile(r'(?<!\S)t(?!\S)')
+_CID_ALLOWED_CHARS = frozenset(
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:;-• '
+)
+_CID_VOWELS = frozenset('aeiouyAEIOUY')
+
+
+def _repair_shifted_cid_line(line):
+    body = line.rstrip('\r\n\f')
+    ending = line[len(body):]
+    if not body:
+        return line
+
+    # Replace control chars (< 32, e.g. \x01 = space shifted by -31) with space first
+    normalized = ''.join(' ' if ord(ch) < 32 else ch for ch in body)
+
+    without_bullets = _CID_STANDALONE_T_RE.sub('', normalized)
+    visible = [ch for ch in without_bullets if not ch.isspace()]
+    if len(visible) < 4:
+        return line
+
+    lowercase_count = sum(1 for ch in visible if 'a' <= ch <= 'z')
+    if lowercase_count / len(visible) >= 0.15:
+        return line
+
+    if not _CID_SHIFT_ANOMALY_RE.search(normalized):
+        return line
+
+    bulleted = _CID_STANDALONE_T_RE.sub('•', normalized)
+    candidate = ''.join(chr(ord(ch) + 31) if 33 <= ord(ch) <= 95 else ch for ch in bulleted)
+    if not candidate:
+        return line
+
+    allowed_count = sum(1 for ch in candidate if ch in _CID_ALLOWED_CHARS)
+    if allowed_count / len(candidate) < 0.85:
+        return line
+
+    letters = [ch for ch in candidate if ('a' <= ch <= 'z') or ('A' <= ch <= 'Z')]
+    if not letters:
+        return line
+    vowel_count = sum(1 for ch in letters if ch in _CID_VOWELS)
+    if vowel_count / len(letters) < 0.22:
+        return line
+
+    return candidate + ending
+
+
+def repair_shifted_cid_text(text):
+    """Repair line-by-line CID-shifted PDF text (-31 offset) safely."""
+    if not text:
+        return text
+    return ''.join(_repair_shifted_cid_line(line) for line in text.splitlines(keepends=True))
+
+
 def _dehyphenate_text(text):
     """Join syllabic line-breaks while preserving compound/prefixed hyphens."""
     def _replace(match):
@@ -462,7 +517,7 @@ def extract(name, source, *, book_id=None):
             raw = command(['pdftotext', '-enc', 'UTF-8', '-', '-'], source)
         if len(raw) > 8_000_000:
             raise ValueError('El texto extraído supera 8 MB.')
-        sections = raw.decode().removesuffix('\f').split('\f')
+        sections = [repair_shifted_cid_text(s) for s in raw.decode().removesuffix('\f').split('\f')]
         parts = fragments(sections, visual_pages=True)
         pages = len(sections)
     elif kind == 'epub':

@@ -63,7 +63,8 @@ class WakeTests(unittest.TestCase):
         )
         voice.load_model.cache_clear()
         self.addCleanup(voice.load_model.cache_clear)
-        with patch.dict('sys.modules', {'vosk': fake}), \
+        with patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'vosk'}), \
+             patch.dict('sys.modules', {'vosk': fake}), \
              patch.object(voice, 'can_wake', return_value=True), \
              patch.object(voice, 'command', side_effect=AssertionError('FFmpeg no debe ejecutarse')):
             self.assertEqual(voice.transcribe_pcm(b'\0' * 3200), 'espera la pregunta')
@@ -278,3 +279,372 @@ class PiperTests(unittest.TestCase):
     def test_speak_rejects_invalid_priority(self):
         with self.assertRaises(ValueError):
             voice.speak('Hola', priority='urgent')
+
+    def test_speak_punctuation_only_returns_silent_wav_without_warning_or_espeak(self):
+        with self.assertNoLogs('voice', 'WARNING'):
+            audio = voice.speak('...')
+        with wave.open(io.BytesIO(audio), 'rb') as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertEqual(wav.getframerate(), 22050)
+            self.assertEqual(wav.getnframes(), 2205)
+            self.assertEqual(wav.readframes(2205), b'\x00\x00' * 2205)
+        self.espeak.assert_not_called()
+
+        def empty_synth(_text, wav):
+            wav.setparams((1, 2, 22050, 0, 'NONE', 'not compressed'))
+
+        self.engine.synthesize_wav.side_effect = empty_synth
+        with self.assertNoLogs('voice', 'WARNING'):
+            audio_empty = voice.speak('Hola')
+        with wave.open(io.BytesIO(audio_empty), 'rb') as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertEqual(wav.getframerate(), 22050)
+            self.assertEqual(wav.getnframes(), 2205)
+            self.assertEqual(wav.readframes(2205), b'\x00\x00' * 2205)
+        self.espeak.assert_not_called()
+
+
+class CidRepairTests(unittest.TestCase):
+    def test_repair_shifted_cid_text_repairs_islp_and_preserves_normal_lines(self):
+        import books
+
+        raw = (
+            '(BSFUI\x01+BNFT\x01t\x01%BOJFMB\x018JUUFO\x01t\x015SFWPS\x01)BTUJF\n'
+            '3PCFSU 5JCTIJSBOJ t +POBUIBO 5BZMPS\n'
+            '\n'
+            '"O *OUSPEVDUJPO\n'
+            'UP 4UBUJTUJDBM -FBSOJOH\n'
+            'XJUI "QQMJDBUJPOT JO 1ZUIPO\n'
+            '\n'
+            'CHAPTER 1\n'
+            'FIGURE 1.3\n'
+            'TABLE 2.1\n'
+            'First Printing: July 5, 2023\n'
+        )
+        expected = (
+            'Gareth James • Daniela Witten • Trevor Hastie\n'
+            'Robert Tibshirani • Jonathan Taylor\n'
+            '\n'
+            'An Introduction\n'
+            'to Statistical Learning\n'
+            'with Applications in Python\n'
+            '\n'
+            'CHAPTER 1\n'
+            'FIGURE 1.3\n'
+            'TABLE 2.1\n'
+            'First Printing: July 5, 2023\n'
+        )
+        self.assertEqual(books.repair_shifted_cid_text(raw), expected)
+
+
+class TinyASRTests(unittest.TestCase):
+    def _fake_vosk_module(self, calls, result_text='hola desde vosk'):
+        class Recognizer:
+            def AcceptWaveform(self, pcm):
+                return True
+
+            def Result(self):
+                return json.dumps({'text': result_text})
+
+            def PartialResult(self):
+                return '{"partial":"espera"}'
+
+            def FinalResult(self):
+                return '{"text":""}'
+
+        class Model:
+            pass
+
+        def make_recognizer(model, rate, *extra):
+            calls.append((rate, extra))
+            return Recognizer()
+
+        return SimpleNamespace(
+            Model=lambda path: Model(),
+            KaldiRecognizer=make_recognizer,
+            SetLogLevel=lambda level: None,
+        )
+
+    def test_tinyasr_transcribe_pcm_uses_json_cli_runtime_dir_and_cleans_temp_file(self):
+        with tempfile.TemporaryDirectory() as runtime_dir:
+            seen = {}
+
+            def fake_command(args, data=None, timeout=40):
+                seen['args'] = args
+                seen['timeout'] = timeout
+                wav_path = args[-1]
+                seen['wav_path'] = wav_path
+                seen['existed'] = os.path.exists(wav_path)
+                seen['in_runtime'] = Path(wav_path).parent == Path(runtime_dir)
+                with wave.open(wav_path, 'rb') as wav:
+                    seen['params'] = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
+                return json.dumps({'text': '  Hola, ¿cómo andás?  '}).encode('utf-8')
+
+            env = {
+                'LECTOR_STT_BACKEND': 'auto',
+                'LECTOR_TINYASR_MODEL': 'en-es-it-pt',
+                'LECTOR_TINYASR_LANGS': 'es,en',
+                'LECTOR_TINYASR_THREADS': '2',
+                'XDG_RUNTIME_DIR': runtime_dir,
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(voice, 'tinyasr_bin', return_value='/usr/bin/tinyasr'), \
+                 patch.object(voice, 'command', side_effect=fake_command):
+                self.assertEqual(voice.active_stt_backend(), 'tinyasr')
+                self.assertEqual(voice.transcribe_pcm(b'\0' * 3200), 'Hola, ¿cómo andás?')
+
+            self.assertEqual(seen['args'][:-1], [
+                '/usr/bin/tinyasr', 'transcribe', '--json',
+                '--model', 'en-es-it-pt',
+                '--language', 'es', '--language', 'en',
+                '--threads', '2',
+            ])
+            self.assertEqual(seen['timeout'], 30)
+            self.assertTrue(seen['existed'])
+            self.assertTrue(seen['in_runtime'])
+            self.assertEqual(seen['params'], (1, 2, 16000))
+            self.assertFalse(os.path.exists(seen['wav_path']))
+
+    def test_tinyasr_transcribe_webm_uses_ffmpeg_then_tinyasr_and_cleans_on_error(self):
+        with tempfile.TemporaryDirectory() as runtime_dir:
+            wav_paths = []
+
+            def fake_command(args, data=None, timeout=40):
+                if args[0] == 'ffmpeg':
+                    return b'\0' * 3200
+                wav_paths.append(args[-1])
+                raise ValueError('tinyasr no pudo procesar el archivo o el audio.')
+
+            env = {'LECTOR_STT_BACKEND': 'tinyasr', 'XDG_RUNTIME_DIR': runtime_dir}
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(voice, 'tinyasr_bin', return_value='/usr/bin/tinyasr'), \
+                 patch.object(voice.shutil, 'which', side_effect=lambda name: '/usr/bin/ffmpeg' if name == 'ffmpeg' else None), \
+                 patch.object(voice, '_can_vosk', return_value=False), \
+                 patch.object(voice, 'command', side_effect=fake_command):
+                self.assertTrue(voice.can_listen())
+                with self.assertRaises(ValueError):
+                    voice.transcribe(b'webm-bytes')
+            self.assertEqual(len(wav_paths), 1)
+            self.assertFalse(os.path.exists(wav_paths[0]))
+
+    def test_auto_falls_back_to_vosk_when_tinyasr_missing(self):
+        calls = []
+        fake_vosk = self._fake_vosk_module(calls)
+        voice.load_model.cache_clear()
+        self.addCleanup(voice.load_model.cache_clear)
+        with patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'auto'}, clear=False), \
+             patch.dict('sys.modules', {'vosk': fake_vosk}), \
+             patch.object(voice, 'tinyasr_bin', return_value=None), \
+             patch.object(voice, '_can_vosk', return_value=True), \
+             patch.object(voice, 'can_wake', return_value=True):
+            self.assertEqual(voice.active_stt_backend(), 'vosk')
+            self.assertEqual(voice.transcribe_pcm(b'\0' * 3200), 'hola desde vosk')
+        self.assertEqual(calls, [(16000, ())])
+
+    def test_auto_falls_back_to_vosk_when_tinyasr_fails_or_returns_bad_json(self):
+        calls = []
+        fake_vosk = self._fake_vosk_module(calls)
+        voice.load_model.cache_clear()
+        self.addCleanup(voice.load_model.cache_clear)
+        for side_effect in (ValueError('fallo tinyasr'), b'not-json', b'{"text": 123}'):
+            calls.clear()
+            with self.subTest(side_effect=side_effect), \
+                 patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'auto'}, clear=False), \
+                 patch.dict('sys.modules', {'vosk': fake_vosk}), \
+                 patch.object(voice, 'tinyasr_bin', return_value='/usr/bin/tinyasr'), \
+                 patch.object(voice, 'can_wake', return_value=True), \
+                 patch.object(voice, 'command', side_effect=side_effect if isinstance(side_effect, Exception) else None,
+                              return_value=None if isinstance(side_effect, Exception) else side_effect), \
+                 self.assertLogs('voice', 'WARNING'):
+                self.assertEqual(voice.transcribe_pcm(b'\0' * 3200), 'hola desde vosk')
+            self.assertEqual(calls, [(16000, ())])
+
+    def test_explicit_backend_overrides(self):
+        calls = []
+        fake_vosk = self._fake_vosk_module(calls)
+        voice.load_model.cache_clear()
+        self.addCleanup(voice.load_model.cache_clear)
+        with patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'vosk'}, clear=False), \
+             patch.dict('sys.modules', {'vosk': fake_vosk}), \
+             patch.object(voice, 'tinyasr_bin', return_value='/usr/bin/tinyasr'), \
+             patch.object(voice, '_can_vosk', return_value=True), \
+             patch.object(voice, 'can_wake', return_value=True), \
+             patch.object(voice, 'command', side_effect=AssertionError('tinyasr no debe ejecutarse')):
+            self.assertEqual(voice.active_stt_backend(), 'vosk')
+            self.assertEqual(voice.transcribe_pcm(b'\0' * 3200), 'hola desde vosk')
+
+        with patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'tinyasr'}, clear=False), \
+             patch.dict('sys.modules', {'vosk': fake_vosk}), \
+             patch.object(voice, 'tinyasr_bin', return_value='/usr/bin/tinyasr'), \
+             patch.object(voice, 'can_wake', return_value=True), \
+             patch.object(voice, 'command', side_effect=ValueError('boom')):
+            self.assertEqual(voice.active_stt_backend(), 'tinyasr')
+            with self.assertRaises(ValueError):
+                voice.transcribe_pcm(b'\0' * 3200)
+
+    def test_wake_session_still_uses_vosk_grammar_when_tinyasr_forced(self):
+        calls = []
+        fake_vosk = self._fake_vosk_module(calls, result_text='ey lux')
+        voice.wake_sessions.clear()
+        self.addCleanup(voice.wake_sessions.clear)
+        voice.load_model.cache_clear()
+        self.addCleanup(voice.load_model.cache_clear)
+        with patch.dict(os.environ, {'LECTOR_STT_BACKEND': 'tinyasr'}, clear=False), \
+             patch.dict('sys.modules', {'vosk': fake_vosk}), \
+             patch.object(voice, 'can_wake', return_value=True), \
+             patch.object(voice, 'command', side_effect=AssertionError('tinyasr no debe usarse para wake')):
+            detected, text = voice.wake_feed('b' * 32, b'\0' * 3200)
+            self.assertTrue(detected)
+            self.assertEqual(text, 'ey lux')
+            voice.wake_stop('b' * 32)
+        self.assertEqual(calls, [(16000, (voice.WAKE_GRAMMAR,))])
+
+    def test_config_endpoint_exposes_stt_backend(self):
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), Handler))
+        server.auth = SimpleNamespace(status=lambda: {'connected': False})
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        with patch('app.active_stt_backend', return_value='tinyasr'):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            try:
+                conn.request('GET', '/config', headers={'Origin': f'http://127.0.0.1:{port}'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                payload = json.loads(response.read().decode('utf-8'))
+            finally:
+                conn.close()
+        self.assertEqual(payload['stt_backend'], 'tinyasr')
+
+    def test_ask_supports_ephemeral_page_text_and_respects_saved_provider(self):
+        import app as app_mod
+        import db as db_mod
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), Handler))
+        server.auth = SimpleNamespace(status=lambda: {'connected': False})
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+
+        seen = {}
+
+        class FakeProvider:
+            def answer(self, question, excerpts, history, model=None):
+                seen['question'] = question
+                seen['excerpts'] = excerpts
+                seen['model'] = model
+                return 'Respuesta desde proveedor guardado.'
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / 'test.db'
+            db_mod.initialize(db_path)
+            try:
+                with patch.object(app_mod, 'DB_PATH', db_path), \
+                     patch.object(app_mod, 'provider', side_effect=lambda name, auth=None: seen.setdefault('provider', name) and FakeProvider()):
+                    with app_mod.database() as conn:
+                        app_mod._set_provider_settings(conn, provider_name='gemini', model='gemini-2.5-flash')
+                    conn_http = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    try:
+                        body = json.dumps({
+                            'id': 'comprobante-cli.pdf',
+                            'position': 0,
+                            'question': 'resumen',
+                            'page_text': 'Comprobante de pago por $15000.',
+                            'title': 'comprobante.pdf',
+                        })
+                        conn_http.request('POST', '/ask', body, {
+                            'Origin': f'http://127.0.0.1:{port}',
+                            'Content-Type': 'application/json',
+                        })
+                        response = conn_http.getresponse()
+                        self.assertEqual(response.status, 200)
+                        payload = json.loads(response.read().decode('utf-8'))
+                    finally:
+                        conn_http.close()
+            finally:
+                db_mod.close_all(db_path)
+
+        self.assertEqual(payload['answer'], 'Respuesta desde proveedor guardado.')
+        self.assertEqual(seen['provider'], 'gemini')
+        self.assertEqual(seen['model'], 'gemini-2.5-flash')
+        self.assertEqual(seen['question'], 'resumen')
+        self.assertIn('15000', str(seen['excerpts']))
+
+    def test_visible_page_text_has_priority_and_aligns_epub_context(self):
+        import providers as providers_mod
+        epub = {
+            'id': 'hijacking-btc',
+            'title': 'Hijacking Bitcoin',
+            'kind': 'epub',
+            'parts': [
+                {'page': 1, 'text': 'Table of contents'},
+                {'page': 2, 'text': 'Introduction The past thirteen years of my life trying to make Bitcoin money.'},
+                {'page': 6, 'text': "It's a painful read, to be sure."},
+            ],
+        }
+        visible = 'Introduction\nThe past thirteen years of my life have been spent trying to make Bitcoin.'
+        excerpts = providers_mod.context(
+            epub,
+            1,
+            'que dice la primera palabra de esta pagina',
+            visible_page_text=visible,
+            visible_page_num=16,
+            book_meta={'id': 'hijacking-btc', 'title': 'Hijacking Bitcoin', 'kind': 'epub'},
+        )
+        self.assertTrue(excerpts.startswith('--- Página visible actualmente en pantalla (Pág. 16 de «Hijacking Bitcoin»'))
+        self.assertIn('Introduction\nThe past thirteen years', excerpts)
+        self.assertIn('--- Contexto adicional del libro ---', excerpts)
+
+    def test_mcp_read_pages_and_get_toc(self):
+        import db as db_mod
+        import mcp_server
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            db_path = base / 'library.sqlite3'
+            mem_dir = base / 'memory'
+            nbs_dir = base / 'notebooks'
+            mem_dir.mkdir()
+            nbs_dir.mkdir()
+            db_mod.initialize(db_path)
+            try:
+                book = {
+                    'title': 'Demo Book',
+                    'kind': 'pdf',
+                    'pages': 2,
+                    'parts': [
+                        {'page': 1, 'text': 'Page one hello world'},
+                        {'page': 2, 'text': 'Page two chapter end'},
+                    ],
+                    'toc': [{'title': 'Chapter 1', 'page': 1}],
+                }
+                with db_mod.connection(db_path) as conn:
+                    conn.execute(
+                        'INSERT INTO books (id, book, position) VALUES (?, ?, ?)',
+                        ('demo1234', json.dumps(book), 0),
+                    )
+                    conn.commit()
+                res_pages = mcp_server.call_tool(
+                    'read_pages',
+                    {'book_id': 'demo1234', 'from_page': 1, 'to_page': 2},
+                    data_dir=base, memory_dir=mem_dir, notebooks_dir=nbs_dir,
+                )
+                self.assertFalse(res_pages.get('isError'))
+                payload_pages = json.loads(res_pages['content'][0]['text'])
+                self.assertEqual(len(payload_pages['pages']), 2)
+                self.assertIn('Page one', payload_pages['pages'][0]['text'])
+
+                res_toc = mcp_server.call_tool(
+                    'get_toc',
+                    {'book_id': 'demo1234'},
+                    data_dir=base, memory_dir=mem_dir, notebooks_dir=nbs_dir,
+                )
+                self.assertFalse(res_toc.get('isError'))
+                payload_toc = json.loads(res_toc['content'][0]['text'])
+                self.assertEqual(payload_toc['toc'], [{'title': 'Chapter 1', 'page': 1}])
+            finally:
+                db_mod.close_all(db_path)

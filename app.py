@@ -44,7 +44,7 @@ import stats as stats_mod
 from books import DEMO, command, extract, fragments, fragment_location as book_fragment_location
 from narration import NarrationCache
 from providers import MockProvider, OllamaProvider, OpenAIProvider, context
-from voice import VoiceBusy, can_listen, can_wake, cloud_speech, speak, transcribe, transcribe_pcm, wake_feed, wake_stop
+from voice import VoiceBusy, active_stt_backend, can_listen, can_wake, cloud_speech, speak, transcribe, transcribe_pcm, wake_feed, wake_stop
 
 WEB = Path(__file__).resolve().parent / 'web'
 DEFAULT_PORT = 8765
@@ -1632,6 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
         return dict(
             voice=can_listen(),
             wake=can_wake(),
+            stt_backend=active_stt_backend(),
             openai=bool((os.environ.get('OPENAI_API_KEY') or '').strip()),
             ollama=bool((os.environ.get('LECTOR_OLLAMA_URL') or '').strip()),
             gemini=bool((os.environ.get('GEMINI_API_KEY') or '').strip()),
@@ -2535,11 +2536,55 @@ class Handler(BaseHTTPRequestHandler):
             return self.output(cloud_speech(word) if voice_mode == 'cloud' else speak(word), 'audio/wav')
         if path in ('/progress', '/ask'):
             identifier = data.get('id')
-            if not isinstance(identifier, str) or not _RE_BOOK_ID.fullmatch(identifier):
-                raise ValueError('Identificador de libro inválido.')
-            book = read_book(identifier)
+            is_ephemeral = False
+            book = None
             index = data.get('position')
-            if type(index) is not int or not 0 <= index < len(book['parts']):
+            if isinstance(identifier, str) and _RE_BOOK_ID.fullmatch(identifier):
+                try:
+                    book = read_book(identifier)
+                except ValueError:
+                    book = None
+            raw_page_text = data.get('page_text') if path == '/ask' else None
+            visible_page_text = ''
+            visible_page_num = (index + 1) if (type(index) is int and index >= 0) else None
+            if path == '/ask' and isinstance(raw_page_text, str) and raw_page_text.strip():
+                visible_page_text = books_mod.repair_shifted_cid_text(raw_page_text.strip()[:16000])
+            if book is None:
+                if path == '/ask' and visible_page_text:
+                    is_ephemeral = True
+                    page_num = visible_page_num or 1
+                    title_raw = str(data.get('title') or identifier or 'Documento').strip()[:200]
+                    book = {
+                        'id': identifier if isinstance(identifier, str) and identifier else 'local',
+                        'title': title_raw or 'Documento',
+                        'kind': 'pdf',
+                        'parts': [{
+                            'page': page_num,
+                            'text': visible_page_text,
+                        }],
+                    }
+                    index = 0
+                elif not isinstance(identifier, str) or not _RE_BOOK_ID.fullmatch(identifier):
+                    raise ValueError('Identificador de libro inválido.')
+                else:
+                    raise ValueError('No se encontró el libro.')
+            if not is_ephemeral and path == '/ask' and visible_page_text and (
+                book.get('kind') != 'pdf'
+                or type(index) is not int
+                or not 0 <= index < len(book['parts'])
+            ):
+                parts = book.get('parts') or []
+                vis_terms = providers_mod.terms(visible_page_text)
+                if vis_terms and parts:
+                    best_idx = max(
+                        range(len(parts)),
+                        key=lambda i: len(vis_terms & providers_mod.terms(parts[i].get('text') or '')),
+                    )
+                    if vis_terms & providers_mod.terms(parts[best_idx].get('text') or ''):
+                        index = best_idx
+                if type(index) is not int or not 0 <= index < len(parts):
+                    index = max(0, min(int(index) if isinstance(index, int) else 0, max(0, len(parts) - 1)))
+            if not is_ephemeral and (type(index) is not int or not 0 <= index < len(book['parts'])):
                 raise ValueError('Posición inválida.')
             if path == '/progress':
                 part = book['parts'][index]
@@ -2558,45 +2603,70 @@ class Handler(BaseHTTPRequestHandler):
             question = data.get('question')
             if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:
                 raise ValueError('Escribí una pregunta de hasta 600 caracteres.')
-            catalog = _list_catalog()
-            toc = _get_book_toc(identifier, book)
+            catalog = [] if is_ephemeral else _list_catalog()
+            toc = [] if is_ephemeral else _get_book_toc(identifier, book)
             with database() as conn:
                 current_speed = _get_playback_speed(conn)
+                saved_provider, saved_model = _get_provider_settings(conn)
 
             # Fast path: deterministic offline Spanish command router (<1 ms)
-            local_actions, local_answer = action_router.parse_local_command(
-                question,
-                book=book,
-                position=index,
-                catalog=catalog,
-                toc=toc,
-                current_speed=current_speed,
-            )
+            if is_ephemeral:
+                local_actions, local_answer = None, None
+            else:
+                local_actions, local_answer = action_router.parse_local_command(
+                    question,
+                    book=book,
+                    position=index,
+                    catalog=catalog,
+                    toc=toc,
+                    current_speed=current_speed,
+                )
             if local_actions is not None:
                 answer = local_answer or ''
                 act_list = action_router.validate_actions(local_actions, book=book, position=index, catalog=catalog)
             else:
-                provider_name = _normalize_provider_name(data.get('provider', 'mock'))
+                raw_prov = data.get('provider')
+                if isinstance(raw_prov, str) and raw_prov.strip():
+                    provider_name = _normalize_provider_name(raw_prov)
+                else:
+                    provider_name = saved_provider
                 active_provider = provider(provider_name, auth=self.server.auth)
                 history = data.get('history', [])[-4:]
                 if not isinstance(history, list) or any(not isinstance(turn, dict) for turn in history):
                     raise ValueError('Historial inválido.')
-                model = data.get('model', '')
-                if not isinstance(model, str):
+                raw_model = data.get('model')
+                if raw_model is None:
+                    model = saved_model
+                elif not isinstance(raw_model, str):
                     raise ValueError('Modelo inválido.')
-                study_intent = action_router.extract_study_intent(question, catalog)
+                else:
+                    model = raw_model or saved_model
+                study_intent = None if is_ephemeral else action_router.extract_study_intent(question, catalog)
                 with database() as conn:
                     mem_hits = memory_mod.search_memory(conn, question, book_slug=_slugify(book.get('title', '')), limit=4)
                     ann_hits = []
                     if study_intent:
                         target_bid = (study_intent.get('book') or {}).get('id') or identifier
                         ann_hits = annotation_store.list_annotations(conn, target_bid)
-                excerpts = context(book, index, question, memory_snippets=mem_hits, annotations=ann_hits)
+                excerpts = context(
+                    book,
+                    index,
+                    question,
+                    memory_snippets=mem_hits,
+                    annotations=ann_hits,
+                    visible_page_text=visible_page_text,
+                    visible_page_num=visible_page_num,
+                    book_meta={
+                        'id': identifier,
+                        'title': book.get('title', ''),
+                        'kind': book.get('kind', ''),
+                    },
+                )
                 if model and provider_name in _LLM_ACTION_PROVIDERS:
                     raw_answer = active_provider.answer(question, excerpts, history, model=model)
                 else:
                     raw_answer = active_provider.answer(question, excerpts, history)
-                if provider_name in _LLM_ACTION_PROVIDERS:
+                if provider_name in _LLM_ACTION_PROVIDERS and not is_ephemeral:
                     answer, act_list = action_router.extract_llm_response(
                         raw_answer, book=book, position=index, catalog=catalog
                     )
