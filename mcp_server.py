@@ -2,7 +2,7 @@
 """Built-in Lumbre MCP server (pure Python stdlib, JSON-RPC 2.0 over stdio).
 
 Run directly:
-    ./lector --mcp
+    ./lux-server --mcp
     python3 mcp_server.py
 """
 from __future__ import annotations

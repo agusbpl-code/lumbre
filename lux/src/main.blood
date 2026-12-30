@@ -1234,7 +1234,7 @@ pub fn main() -> u8 {
 
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
-                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá 'lux-server'."
                                             agent_text = "$preset_name (pág. $page):\n\"$q_sel\"\n\nError:\n$msg"
                                             toast_text = msg
                                         } else {
@@ -1399,7 +1399,7 @@ pub fn main() -> u8 {
 
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
-                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá 'lux-server'."
                                             agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
                                             toast_text = msg
                                         } else {
@@ -1613,7 +1613,7 @@ pub fn main() -> u8 {
                                         present_current(win, doc, cache, cur_idx, page, total_pages, theme, 1i32, top_a, 1i32, bot_a, toast_text, search_term, ann_rects, ann_count, spread_mode, sel_active, sel_rects, sel_count)
                                         let chost = c"127.0.0.1"
                                         if LuxHttp.ping(chost, srv_port, 350i32) == 0i32 {
-                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá './lector --hub'."
+                                            let msg = "lux-server offline (127.0.0.1:$srv_port). Iniciá 'lux-server'."
                                             agent_text = "Pregunta (pág. $page):\n$entered\n\nError:\n$msg"
                                             toast_text = msg
                                         } else {

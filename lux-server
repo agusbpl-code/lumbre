@@ -10,4 +10,33 @@ while [[ -L "$SOURCE" ]]; do
 done
 REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
-exec "${REPO_DIR}/lector" --hub "$@"
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Uso: lux-server [OPCIÓN] [ARGS...]
+
+Modos:
+  (sin opciones)     Inicia el servidor Lux (hub HTTP en puerto 8788).
+  --hub [ARGS]       Equivalente al modo por defecto (app.py --hub).
+  --mcp [ARGS]       Inicia el servidor MCP built-in por stdio.
+  -h, --help         Muestra esta ayuda y sale.
+
+Opciones de servidor:
+  --host HOST        Dirección de escucha (default: 0.0.0.0).
+  --port PUERTO      Puerto de escucha (1..65535, default: 8788).
+EOF
+    exit 0
+fi
+
+python=python3
+if [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
+    python="${REPO_DIR}/.venv/bin/python"
+fi
+
+if [[ "${1:-}" == "--mcp" ]]; then
+    shift
+    exec "$python" "${REPO_DIR}/mcp_server.py" "$@"
+fi
+if [[ "${1:-}" == "--hub" ]]; then
+    shift
+fi
+exec "$python" "${REPO_DIR}/app.py" --hub "$@"

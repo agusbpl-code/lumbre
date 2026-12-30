@@ -55,4 +55,4 @@ if "$voice"; then
     fi
   fi
 fi
-echo 'Lector listo. Ejecutá ./lector.'
+echo 'Lector listo. Ejecutá ./lux-server y lux.'

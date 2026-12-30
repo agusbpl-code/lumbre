@@ -9,7 +9,7 @@ Este documento resume la arquitectura real, los comandos de verificación y las 
   - Organización `QSettings` en `main.cpp`: `"Lumbre"` (`~/.config/Lumbre/lector-native.ini`).
   - Variables de entorno: `LECTOR_*` y `LUMBRE_*`.
 - **Dispositivos reales soportados hoy:**
-  - **Linux (Omarchy / Arch):** lector nativo **Lux** en Blood (`lux/`, binario `lux/build/lux`, `lux` en `~/.local/bin/`) + servidor opcional **`lux-server`** (`./lux-server` / `./lector --hub`). Se preserva además la app Qt6 (`native/` + `native/src/pdf_worker.cpp`).
+  - **Linux (Omarchy / Arch):** lector nativo **Lux** en Blood (`lux/`, binario `lux/build/lux`, `lux` en `~/.local/bin/`) + servidor opcional **`lux-server`** (`./lux-server` / `./lux-server --mcp`). Se preserva además la app Qt6 (`native/` + `native/src/pdf_worker.cpp`).
   - **Kindle 4 (`armv7l`, 256 MB RAM):** cliente C99 puro (`kindle/lumbre_kindle.c`, `kindle/lumbre_kindle_offline.c`).
   - **Tablet Android 11 (`SM-T330NU`):** cliente nativo (`android/src/ReaderActivity.java`).
   - **`web/`:** congelado como fallback/demo (NO borrar).
@@ -40,7 +40,7 @@ gcc -std=c99 -O2 -Wall -Wextra -Werror kindle/lumbre_kindle.c -o /tmp/lk && /tmp
 Otros scripts útiles:
 - `./native/bin/setup-voice` — crea `.venv` (Python 3.12 + `piper-tts` + `onnxruntime`) y descarga `es_AR-daniela-high` en `~/.local/share/piper/voices/` para TTS neuronal offline.
 - `./native/bin/install-desktop` — instala `~/.local/share/applications/lux.desktop` y `lux.svg` (se ejecuta solo desde `./native/bin/build`; omitir con `LUMBRE_SKIP_DESKTOP_INSTALL=1`).
-- `./lector --hub` / `./lector --mcp` — servidor headless y MCP built-in (JSON-RPC 2.0 stdio).
+- `./lux-server` / `./lux-server --mcp` — servidor headless (puerto `8788`) y MCP built-in (JSON-RPC 2.0 stdio).
 
 ## 3. Invariantes críticos de PDF y Autocrop
 - **Autocrop (`lumbre:crop`):** cuando `autocrop=true`, el PNG renderizado se recorta (`native/src/pdf_worker.cpp` o `books.postprocess_png()` en Pillow) e incrusta el recorte normalizado `cx,cy,cw,ch` en el chunk PNG `tEXt` `"lumbre:crop"` antes de `IDAT`.

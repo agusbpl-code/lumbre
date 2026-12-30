@@ -23,7 +23,7 @@ En cada consulta desde la barra inferior **`LUX AI`** (`a`):
 Lux incluye un servidor **MCP (`Model Context Protocol`)** built-in (JSON-RPC 2.0 sobre `stdio`, stdlib pura de Python) que se ejecuta con:
 
 ```sh
-./lector --mcp
+./lux-server --mcp
 ```
 
 El agente puede decidir cuándo leer otras páginas, revisar el índice, buscar con SQLite FTS5, leer o guardar anotaciones, o consultar memoria persistente entre sesiones y libros.
@@ -58,7 +58,7 @@ El agente puede decidir cuándo leer otras páginas, revisar el índice, buscar 
 ### `agy` (Antigravity CLI)
 
 ```sh
-agy mcp add lux -- /ruta/a/lux/lector --mcp
+agy mcp add lux -- /ruta/a/lux/lux-server --mcp
 agy mcp list
 ```
 
@@ -68,7 +68,7 @@ agy mcp list
 {
   "mcpServers": {
     "lux": {
-      "command": "/ruta/a/lux/lector",
+      "command": "/ruta/a/lux/lux-server",
       "args": ["--mcp"]
     }
   }
