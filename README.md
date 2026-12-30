@@ -2,7 +2,7 @@
 
 Sitio oficial y benchmarks: [lux-reader.cloud.run](https://lux-reader.cloud.run)
 
-**Lux** (repositorio `lumbre`) es un lector nativo de PDF y EPUB para Linux/Omarchy escrito en **Blood** con **MuPDF**, **Cairo**, **SQLite FTS5** y **Wayland nativo** (con fallback automático a **X11**). Arranca en modo foco en milisegundos con un binario liviano y puede conectarse de forma opcional a **`lux-server`** (`./lux-server` o `./lector --hub`) para agente de IA y narración TTS local u online.
+**Lux** (repositorio `lux`) es un lector nativo de PDF y EPUB para Linux/Omarchy escrito en **Blood** con **MuPDF**, **Cairo**, **SQLite FTS5** y **Wayland nativo** (con fallback automático a **X11**). Arranca en modo foco en milisegundos con un binario liviano y puede conectarse de forma opcional a **`lux-server`** (`./lux-server` o `./lector --hub`) para agente de IA y narración TTS local u online.
 
 El proyecto conserva además el cliente **Qt6** (`native/`), la interfaz web en Chromium (`web/`), el widget de barra de Omarchy y los clientes para Kindle 4 y Android. Los identificadores internos (`lumbre`, `LUMBRE_*`, `LECTOR_*`, `lector_native`) se preservan por compatibilidad.
 

@@ -1,10 +1,10 @@
-# Maintainer: Lux contributors <https://github.com/agusbpl-code/lumbre>
+# Maintainer: Lux contributors <https://github.com/agusbpl-code/lux>
 pkgname=lux-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Lector de PDF y EPUB ultrarrápido (Blood + MuPDF + Cairo + FTS5 + Wayland/X11)"
 arch=('x86_64')
-url="https://github.com/agusbpl-code/lumbre"
+url="https://github.com/agusbpl-code/lux"
 license=('MIT')
 depends=('mupdf' 'cairo' 'sqlite' 'wayland' 'libxkbcommon' 'libx11' 'libxext')
 optdepends=(

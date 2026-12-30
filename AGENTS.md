@@ -1,11 +1,11 @@
-# AGENTS.md — Guía técnica para agentes en **Lux** (`lumbre`)
+# AGENTS.md — Guía técnica para agentes en **Lux**
 
 Este documento resume la arquitectura real, los comandos de verificación y las **reglas duras / trampas ya resueltas** en este repositorio para que ningún agente futuro reintroduzca bugs ya corregidos.
 
 ## 1. Identidad, alcance y compatibilidad
 - **Marca visible:** **Lux** (título de ventana, `lux.desktop`, `native/src/icons/lux.svg`).
 - **Identificadores internos preservados (NO romper):**
-  - Repo / directorio: `lumbre`, binario nativo: `native/build/lector_native`.
+  - Repo / directorio: `lux` (antes `lumbre`), binario nativo Qt6: `native/build/lector_native`.
   - Organización `QSettings` en `main.cpp`: `"Lumbre"` (`~/.config/Lumbre/lector-native.ini`).
   - Variables de entorno: `LECTOR_*` y `LUMBRE_*`.
 - **Dispositivos reales soportados hoy:**
