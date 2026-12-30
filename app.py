@@ -47,7 +47,6 @@ from narration import NarrationCache
 from providers import MockProvider, OllamaProvider, OpenAIProvider, context
 from voice import VoiceBusy, active_stt_backend, can_listen, can_wake, cloud_speech, speak, transcribe, transcribe_pcm, wake_feed, wake_stop
 
-WEB = Path(__file__).resolve().parent / 'web'
 DEFAULT_PORT = 8765
 HUB_DEFAULT_PORT = 8788
 DATA = Path(os.environ.get('LECTOR_DATA', Path.home() / '.local/share/lector-omarchy'))
@@ -58,7 +57,6 @@ NOTEBOOKS_DIR = notebooks_mod.notebooks_root(DATA, LIBRARY)
 HUB_URL = os.environ.get('LUMBRE_HUB_URL', '').strip()
 DEVICE_ID = stats_mod.sanitize_device_name(os.environ.get('LUMBRE_DEVICE_ID') or socket.gethostname())
 NARRATION = NarrationCache(DATA / 'narration')
-STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.mjs': 'app.mjs', '/flow.mjs': 'flow.mjs'}
 BOOK_ID_RE = r'demo|[a-f0-9]{64}'
 _RE_BOOK_ID = re.compile(BOOK_ID_RE)
 _RE_BOOK = re.compile(rf'/books/({BOOK_ID_RE})(?:/page/(\d{{1,6}}))?')
@@ -648,7 +646,6 @@ def _shutdown_executors():
 
 
 atexit.register(_shutdown_executors)
-_STATIC_CACHE = {}
 _CATALOG_CACHE = {}
 _CATALOG_CACHE_LOCK = threading.Lock()
 _STATUS_DISK_CACHE = {}
@@ -839,19 +836,6 @@ def _validate_restore_zip(raw_zip):
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError, zipfile.LargeZipFile, UnicodeDecodeError) as exc:
         raise ValueError('El archivo ZIP de respaldo está dañado o no es válido.') from exc
-
-
-def _read_static_cached(file: Path):
-    key = str(file)
-    st = file.stat()
-    cached = _STATIC_CACHE.get(key)
-    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2], cached[3], cached[4]
-    raw = file.read_bytes()
-    raw_gzip = gzip.compress(raw, compresslevel=5) if len(raw) >= 1024 else None
-    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    _STATIC_CACHE[key] = (st.st_mtime_ns, st.st_size, raw, raw_gzip, etag)
-    return raw, raw_gzip, etag
 
 
 def _schedule_fts_index(identifier, parts):
@@ -1776,19 +1760,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- GET routes ----
         if method == 'GET':
-            if path in STATIC:
-                file = WEB / STATIC[path]
-                raw, raw_gzip, etag = _read_static_cached(file)
-                mime = mimetypes.guess_type(file.name)[0] or 'text/javascript'
-                cache_headers = {'ETag': etag, 'Cache-Control': 'private, no-cache'}
-                if _etag_matches(self.headers.get('If-None-Match'), etag):
-                    return self.output(b'', mime, status=304, headers=cache_headers)
-                accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
-                if raw_gzip is not None and 'gzip' in accept_encoding:
-                    cache_headers['Content-Encoding'] = 'gzip'
-                    cache_headers['Vary'] = 'Accept-Encoding'
-                    return self.output(raw_gzip, mime, headers=cache_headers)
-                return self.output(raw, mime, headers=cache_headers)
+            if path == '/':
+                return self.output({'service': 'lux-server', 'ok': True, 'status': '/api/status'})
             if path == '/config':
                 return self.output(self._config_payload())
             if path == '/lookup/define':

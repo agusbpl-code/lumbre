@@ -12,7 +12,6 @@ Este documento resume la arquitectura real, los comandos de verificación y las 
   - **Linux (Omarchy / Arch):** lector nativo **Lux** en Blood (`lux/`, binario `lux/build/lux`, `lux` en `~/.local/bin/`) + servidor opcional **`lux-server`** (`./lux-server` / `./lux-server --mcp`). Se preserva además la app Qt6 (`native/` + `native/src/pdf_worker.cpp`).
   - **Kindle 4 (`armv7l`, 256 MB RAM):** cliente C99 puro (`kindle/lumbre_kindle.c`, `kindle/lumbre_kindle_offline.c`).
   - **Tablet Android 11 (`SM-T330NU`):** cliente nativo (`android/src/ReaderActivity.java`).
-  - **`web/`:** congelado como fallback/demo (NO borrar).
 
 ## 2. Comandos obligatorios de verificación
 Antes de commitear cambios en cada capa, correr:
@@ -20,9 +19,6 @@ Antes de commitear cambios en cada capa, correr:
 ```bash
 # Python (cero ResourceWarnings)
 python3 -W error::ResourceWarning -m unittest discover -s tests -v
-
-# Node (flujos web/helpers)
-node --test tests/flow.test.mjs
 
 # Lux oficial en Blood (0 warnings / 0 lint findings; también actualiza lux.desktop y ~/.local/bin/lux{,-server})
 ./lux/bin/build

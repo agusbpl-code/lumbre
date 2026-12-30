@@ -62,7 +62,6 @@ class BackupAndCacheTests(unittest.TestCase):
         self.thread.join(timeout=2)
         db_mod.close_all(app.DB_PATH)
         app.DATA, app.DB_PATH, app.LIBRARY, app.MEMORY_DIR, app.NOTEBOOKS_DIR = self._orig
-        app._STATIC_CACHE.clear()
         app._clear_page_etag_cache()
         opds_mod.clear_caches()
         books_mod.DEFAULT_PAGE_CACHE.clear()
@@ -273,22 +272,6 @@ class BackupAndCacheTests(unittest.TestCase):
         self.assertFalse(app._etag_matches('"other", "nope"', etag))
         self.assertFalse(app._etag_matches('', etag))
         self.assertFalse(app._etag_matches(None, etag))
-
-        # Static pre-gzip cache serves gzip and handles weak/list If-None-Match
-        with self._req('/app.mjs', headers={'Accept-Encoding': 'gzip'}) as resp:
-            self.assertEqual(resp.status, 200)
-            self.assertEqual(resp.headers.get('Content-Encoding'), 'gzip')
-            srv_etag = resp.headers.get('ETag')
-            self.assertTrue(srv_etag)
-            cached = app._STATIC_CACHE[str(app.WEB / 'app.mjs')]
-            self.assertEqual(len(cached), 5)
-            self.assertIsNotNone(cached[3])
-            self.assertEqual(resp.read(), cached[3])
-
-        with self.assertRaises(HTTPError) as ctx:
-            self._req('/app.mjs', headers={'If-None-Match': f'"stale", W/{srv_etag}'})
-        self.assertEqual(ctx.exception.code, 304)
-        ctx.exception.close()
 
         # /api/status device count works directly from sync_devices
         with self._req('/api/status') as resp:
