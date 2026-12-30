@@ -54,7 +54,7 @@ Atajos activos en el cliente nativo **Lux** (`lux/src/main.blood`):
 | `j` / `k` / `←` / `→` | Avanzar o retroceder página (de a 2 en modo doble página; también `↓`/`↑`/`PgDn`/`PgUp`/`Espacio`) |
 | `/` | Buscar texto completo en el libro (SQLite FTS5, 4 hilos) |
 | `n` / `N` | Ir a la siguiente / anterior coincidencia de búsqueda |
-| `:` | Ir a un número de página |
+| `:` | Ir a un número de página (también clic directo en el contador `1/2` de la barra superior → pill `Ir a:` inline) |
 | `c` | Alternar recorte automático de márgenes (*autocrop*) |
 | `t` | Cambiar tema (`Oscuro`, `Sepia`, `Noche`) |
 | `S` | Alternar modo doble página (*spread mode*) |
@@ -65,7 +65,10 @@ Atajos activos en el cliente nativo **Lux** (`lux/src/main.blood`):
 | `Z` | Alternar barras fijas / modo foco |
 | `+` / `-` / `0` | Acercar (`+15%`), alejar (`-15%`) o restablecer zoom (`100%`) |
 | `?` | Mostrar u ocultar la ayuda de atajos |
-| `q` / `Esc` | Cerrar modal o notificación activa, o salir de Lux |
+| `Esc` | Cerrar modal → cancelar grabación → cerrar panel lateral → limpiar aviso (nunca cierra la app) |
+| `q` | Cerrar modal abierto o salir de Lux |
+
+Dentro de la caja de texto (`LUX AI`, `BUSCAR`, `IR A`) hay *key-repeat* en Wayland, soporte UTF-8 y atajos de edición estándar: `Ctrl+Backspace`/`Ctrl+W` (borrar palabra), `Delete`/`Ctrl+Delete`, `←`/`→`, `Ctrl+←`/`→`, `Home`/`Ctrl+A`, `End`/`Ctrl+E`, `Ctrl+U` (limpiar línea), `Ctrl+V` (`wl-paste`) y `Ctrl+C` (`wl-copy`).
 
 ## Visión del proyecto
 
@@ -119,6 +122,8 @@ unset AZURE_SPEECH_KEY AZURE_SPEECH_REGION
 ```
 
 La voz online es independiente del proveedor de preguntas. Azure recibe el texto de la narración y de las respuestas leídas en voz alta. Preparar el resto del libro puede generar cargos incluso mientras la reproducción está pausada.
+
+Para **dictado por voz (STT)** en `LUX AI`, `lux` graba con `pw-record --raw` (fallback `arecord`/`parecord`) y `lux-server` transcribe con **TinyASR** como subproceso CLI externo opcional (preservando la licencia **MIT** de Lux), con fallback automático a Vosk. Ver [docs/voz-y-wake-word.md](docs/voz-y-wake-word.md).
 
 ## Usar el lector
 
@@ -238,7 +243,7 @@ Lux absorbe y reemplaza a `biblioteca-sync` dentro de una sola plataforma sin da
 - **Memoria Persistente SSOT (`memory.py`)**: archivos abiertos Markdown + YAML frontmatter en `LECTOR_MEMORY` (`perfil.md`, `dudas.md`, `conexiones.md`, `libros/<slug>.md`), escrituras atómicas con `mkstemp`, consistencia SSOT reforzada e indexado en SQLite FTS5 (`<1 ms`) con deltas idempotentes (`/api/sync/memory`).
 - **Notebooks Markdown (`notebooks.py`, `annotations.py`)**: merge idempotente compatible con Obsidian en `LECTOR_NOTEBOOKS` con bloques gestionados (`<!-- lumbre:annotations:start -->` / `<!-- lumbre:annotations:end -->`), slugs libres de colisiones (*collision-safe*), escrituras atómicas (`mkstemp`), validación YAML, edición `PATCH` con color `orange` y marcas `annotations.updated_at` sincronizadas bidireccionalmente con SQLite.
 - **Sync nativo, respaldo + OPDS 1.2 (`stats.py`, `opds.py`, `app.py`)**: `/api/status` (con caché TTL), `/api/sync/state` (batch + LWW multi-dispositivo por `updated_at`), cursores de delta persistentes con `_sync_with_hub()` completo, `/api/sync/notebooks`, `/api/sync/memory`, `/api/sync/stats` (timestamps ISO LWW, racha de 14/7 días y upsert de duración), respaldo/restauración ZIP (`/api/backup`) con rollback atómico, `/api/devices`, `/api/devices/<id>/queue`, `/opds` con paridad de 8 extensiones (`.epub`, `.pdf`, `.azw3`, `.mobi`, `.fb2`, `.djvu`, `.cbz`, `.cbr`) y caché LRU en RAM, `/opds/opensearch.xml`, `/opds/search`, `/download/<rel>` (streaming en bloques de 64 KB), `/cover/<rel>` (caché en disco + `ETag`/`304`), compresión `gzip` y `ETag`/`304` para estáticos.
-- **Servidor MCP `0.3.0` (`mcp_server.py`)**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://memory/*`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `get_reading_state`, `add_annotation`, `update_annotation`, `delete_annotation`, `export_study_pack`, búsqueda FTS5, memoria SSOT y envío a dispositivos.
+- **Servidor MCP `0.3.0` (`mcp_server.py`) y contexto agéntico en 2 capas**: JSON-RPC 2.0 sobre `stdio` (stdlib pura) con `ping`, `resources/list` y `resources/read` (`lumbre://catalog`, `lumbre://memory/*`, `lumbre://notebooks/<name>`, `lumbre://annotations/<book_id>`), más herramientas como `read_pages`, `get_toc`, `get_reading_state`, `add_annotation`, `update_annotation`, `delete_annotation`, `export_study_pack`, búsqueda FTS5, memoria SSOT y envío a dispositivos. `POST /ask` prioriza siempre el texto visible de la página (con reparación CID `-31`) y alinea fragmentos EPUB; se registra en `agy` con `agy mcp add lux -- /ruta/a/lux/lector --mcp`. Guía completa en [docs/agente-y-mcp.md](docs/agente-y-mcp.md).
 - **Clientes multi-dispositivo**:
   - **Android (`android/src/ReaderActivity.java`)**: sincronización bidireccional offline-first con parseo `org.json`, replay de cola local `dirty.<bookId>`, pull desde `/api/sync/state` con resolución LWW por `updated_at`, descarga interactiva desde la cola del dispositivo y sincronización de estadísticas (`stats.pending_events`).
   - **Kindle 4 online (`kindle/lumbre_kindle.c`)**: cliente C nativo C99 (`0` warnings con `-Wall -Wextra -Werror`, `--selftest` OK) con `TCP_NODELAY`, validación de `Content-Length` y escrituras atómicas `.tmp`, subcomandos `status`, `queue`, `sync` (con `updated_at`), `pull`, `ack`, `page <book_id> <page> [scale] [out_file]`.
