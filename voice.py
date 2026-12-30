@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import time
 import unicodedata
 import wave
@@ -41,6 +42,45 @@ WAKE_GRAMMAR = json.dumps([
 MAX_TRANSCRIBE_PCM_BYTES = 4 * 1024 * 1024
 MAX_WAKE_CHUNK_BYTES = 256 * 1024
 MAX_CLOUD_SPEECH_CHARS = 5000
+DEFAULT_TINYASR_MODEL = 'en-es-it-pt'
+DEFAULT_TINYASR_LANGS = 'es,en'
+
+
+def stt_backend_preference():
+    pref = (os.environ.get('LECTOR_STT_BACKEND') or 'auto').strip().lower()
+    if pref in ('tinyasr', 'vosk', 'auto'):
+        return pref
+    return 'auto'
+
+
+def tinyasr_bin():
+    configured = (os.environ.get('LECTOR_TINYASR_BIN') if 'LECTOR_TINYASR_BIN' in os.environ else 'tinyasr').strip()
+    if not configured:
+        return None
+    if os.sep in configured or '/' in configured:
+        return configured if (os.path.isfile(configured) and os.access(configured, os.X_OK)) else None
+    return shutil.which(configured)
+
+
+def can_tinyasr():
+    return bool(tinyasr_bin())
+
+
+def _can_vosk():
+    return bool(MODEL.is_dir() and importlib.util.find_spec('vosk'))
+
+
+def active_stt_backend():
+    pref = stt_backend_preference()
+    if pref == 'tinyasr':
+        return 'tinyasr' if can_tinyasr() else None
+    if pref == 'vosk':
+        return 'vosk' if _can_vosk() else None
+    if can_tinyasr():
+        return 'tinyasr'
+    if _can_vosk():
+        return 'vosk'
+    return None
 
 
 def _validate_pcm(pcm, max_bytes):
@@ -52,7 +92,7 @@ def _validate_pcm(pcm, max_bytes):
 
 
 def can_listen():
-    return bool(MODEL.is_dir() and shutil.which('ffmpeg') and importlib.util.find_spec('vosk'))
+    return bool(shutil.which('ffmpeg') and active_stt_backend() is not None)
 
 
 def can_wake():
@@ -148,6 +188,16 @@ def warmup_piper(daemon=True):
     return thread
 
 
+def _silent_wav():
+    audio = io.BytesIO()
+    with wave.open(audio, 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(22050)
+        wav.writeframes(b'\x00\x00' * 2205)
+    return audio.getvalue()
+
+
 def speak(text, *, background=False, priority=None, is_prefetch=False):
     global _fg_waiters
     if priority is not None:
@@ -157,6 +207,8 @@ def speak(text, *, background=False, priority=None, is_prefetch=False):
     else:
         is_bg = bool(background or is_prefetch)
     if model := configured_piper_model():
+        if not any(ch.isalnum() for ch in text):
+            return _silent_wav()
         if is_bg:
             with _piper_state_lock:
                 if _fg_waiters > 0 or not piper_lock.acquire(blocking=False):
@@ -177,10 +229,19 @@ def speak(text, *, background=False, priority=None, is_prefetch=False):
             try:
                 voice = load_piper(model)
                 audio = io.BytesIO()
+                empty = False
                 with wave.open(audio, 'wb') as wav:
                     voice.synthesize_wav(text, wav)
                     if not wav.getnframes():
-                        raise ValueError
+                        empty = True
+                        try:
+                            wav.getnchannels()
+                        except wave.Error:
+                            wav.setnchannels(1)
+                            wav.setsampwidth(2)
+                            wav.setframerate(22050)
+                if empty:
+                    return _silent_wav()
                 return audio.getvalue()
             except Exception as exc:
                 if is_bg:
@@ -218,21 +279,107 @@ def _recognize(recognizer, pcm):
     return ' '.join(filter(None, segments))
 
 
+def _temp_wav_dir():
+    runtime_dir = (os.environ.get('XDG_RUNTIME_DIR') or '').strip()
+    if runtime_dir and os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK):
+        return runtime_dir
+    return None
+
+
+def _tinyasr_args(binary, wav_path):
+    model = (os.environ.get('LECTOR_TINYASR_MODEL') or DEFAULT_TINYASR_MODEL).strip() or DEFAULT_TINYASR_MODEL
+    args = [binary, 'transcribe', '--json', '--model', model]
+    raw_langs = os.environ['LECTOR_TINYASR_LANGS'] if 'LECTOR_TINYASR_LANGS' in os.environ else DEFAULT_TINYASR_LANGS
+    for lang in raw_langs.split(','):
+        lang = lang.strip()
+        if lang:
+            args.extend(['--language', lang])
+    raw_threads = (os.environ.get('LECTOR_TINYASR_THREADS') or '').strip()
+    if raw_threads:
+        try:
+            threads = int(raw_threads)
+        except ValueError:
+            threads = 0
+        if threads > 0:
+            args.extend(['--threads', str(threads)])
+    args.append(wav_path)
+    return args
+
+
+def _transcribe_pcm_tinyasr(pcm):
+    binary = tinyasr_bin()
+    if not binary:
+        raise ValueError('tinyasr no está disponible.')
+    fd, wav_path = tempfile.mkstemp(prefix='lux-stt-', suffix='.wav', dir=_temp_wav_dir())
+    try:
+        fh = os.fdopen(fd, 'wb')
+        fd = None
+        with fh:
+            with wave.open(fh, 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(pcm)
+        raw = command(_tinyasr_args(binary, wav_path), timeout=30)
+        payload = json.loads(raw.decode('utf-8'))
+        if not isinstance(payload, dict) or not isinstance(payload.get('text'), str):
+            raise ValueError('tinyasr devolvió una respuesta JSON inválida.')
+        return payload['text'].strip()
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+def _transcribe_pcm_with_backend(pcm, *, vosk_ready):
+    pref = stt_backend_preference()
+    if pref == 'tinyasr':
+        return _transcribe_pcm_tinyasr(pcm)
+    if pref == 'vosk':
+        if not vosk_ready:
+            raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
+        return _recognize(_recognizer(), pcm)
+    if can_tinyasr():
+        try:
+            return _transcribe_pcm_tinyasr(pcm)
+        except (ValueError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if vosk_ready:
+                logging.getLogger(__name__).warning(
+                    'TinyASR falló (%s); se utilizará Vosk.', type(exc).__name__)
+                return _recognize(_recognizer(), pcm)
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError('tinyasr no pudo transcribir el audio.') from exc
+    if not vosk_ready:
+        raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
+    return _recognize(_recognizer(), pcm)
+
+
 def transcribe(audio):
     if not can_listen():
         raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
     pcm = command(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
                    '-protocol_whitelist', 'pipe', '-f', 'webm', '-i', 'pipe:0',
                    '-t', '21', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'], audio, timeout=15)
-    return _recognize(_recognizer(), pcm)
+    return _transcribe_pcm_with_backend(pcm, vosk_ready=_can_vosk())
 
 
 def transcribe_pcm(pcm):
-    """Recognize raw 16 kHz mono signed-16 samples without FFmpeg or disk."""
-    if not can_wake():
+    """Recognize raw 16 kHz mono signed-16 samples using the configured STT backend."""
+    pref = stt_backend_preference()
+    if pref == 'tinyasr':
+        if not can_tinyasr():
+            raise ValueError('tinyasr no está disponible.')
+    elif pref == 'vosk':
+        if not can_wake():
+            raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
+    elif not (can_tinyasr() or can_wake()):
         raise ValueError('Instalá el modelo de voz usando ./setup.sh --voz.')
     pcm = _validate_pcm(pcm, MAX_TRANSCRIBE_PCM_BYTES)
-    return _recognize(_recognizer(), pcm)
+    return _transcribe_pcm_with_backend(pcm, vosk_ready=can_wake())
 
 
 class WakeSession:

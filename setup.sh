@@ -47,5 +47,12 @@ if "$voice"; then
     unzip -q "$temporary/model.zip" -d "$temporary"
     mv -- "$temporary/$model" "$directory/$model"
   fi
+  if [[ "${LECTOR_SKIP_TINYASR:-0}" != "1" ]] && ! command -v tinyasr >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1; then
+      uv tool install --python 3.12 --no-build tinyasr || echo "Aviso: no se pudo instalar tinyasr; se usará Vosk como motor STT." >&2
+    else
+      echo "Aviso: instalá uv y ejecutá 'uv tool install --python 3.12 --no-build tinyasr' para habilitar TinyASR (opcional; Vosk sigue disponible)." >&2
+    fi
+  fi
 fi
 echo 'Lector listo. Ejecutá ./lector.'
