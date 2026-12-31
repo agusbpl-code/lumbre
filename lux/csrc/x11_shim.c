@@ -1763,10 +1763,18 @@ int32_t lux_x11_present_focus(
             double tb_w = total_w;
             if (tb_w > max_tb_w) tb_w = max_tb_w;
             double mid_x = (min_x + max_x) * 0.5;
+            double min_tx = 8.0;
+            double max_tx = (double)(stage_w - 8) - tb_w;
+            if ((double)img_w >= tb_w + 16.0) {
+                double p_min = (double)dst_x + 8.0;
+                double p_max = (double)(dst_x + img_w) - 8.0 - tb_w;
+                if (p_min > min_tx) min_tx = p_min;
+                if (p_max < max_tx) max_tx = p_max;
+            }
+            if (max_tx < min_tx) max_tx = min_tx;
             double tx = mid_x - tb_w * 0.5;
-            if (tx < 8.0) tx = 8.0;
-            if (tx + tb_w > (double)(stage_w - 8)) tx = (double)(stage_w - 8) - tb_w;
-            if (tx < 8.0) tx = 8.0;
+            if (tx < min_tx) tx = min_tx;
+            if (tx > max_tx) tx = max_tx;
 
             double ty = min_y - 42.0;
             if (ty < (double)(top_off + 6)) {
